@@ -1342,7 +1342,6 @@ struct AddCommand {
     compression_level: Option<u8>,
     dictionary_size: Option<usize>,
     memory_limit: Option<usize>,
-    max_memory: Option<usize>,
     temp_dir: Option<PathBuf>,
     solid: bool,
     header_encryption: bool,
@@ -1415,7 +1414,6 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
         compression_level,
         dictionary_size: args.dict_size,
         memory_limit: args.memory_limit,
-        max_memory: args.max_memory,
         temp_dir: args.temp_dir,
         solid: args.solid,
         header_encryption: args.encrypt_headers,
@@ -1455,7 +1453,6 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         compression_level,
         dictionary_size,
         memory_limit,
-        max_memory,
         temp_dir,
         solid,
         header_encryption,
@@ -1585,7 +1582,6 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         (rars::WriterOption::ArchiveMetadata, archive_name.is_some()),
         (rars::WriterOption::Password, password.is_some()),
         (rars::WriterOption::MemoryLimit, memory_limit.is_some()),
-        (rars::WriterOption::MaxMemory, max_memory.is_some()),
         (rars::WriterOption::TempDir, temp_dir.is_some()),
     ];
     let request = add_plan::Request {
@@ -1718,12 +1714,9 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         .filter(|parent| !parent.as_os_str().is_empty());
     let mut resources = rars::WriterResources::default();
     if let Some(limit) = memory_limit {
-        // Raising the limit only lets more jobs run at once; each job stays
-        // planned within the default, so the archive does not change.
+        // Each job stays planned within the default, so raising the limit does
+        // not change the archive.
         resources = resources.with_memory_limit(limit as u64);
-    }
-    if let Some(limit) = max_memory {
-        resources = resources.with_max_memory_bytes(limit as u64);
     }
     if let Some(directory) = temp_dir.as_deref().or(default_temp) {
         resources = resources.with_temp_dir(directory);

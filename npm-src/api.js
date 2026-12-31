@@ -6,7 +6,7 @@ const ARCHIVE_VERSIONS = Object.freeze([
 // Unknown keys are refused, so a misspelt or renamed setting can't be silently ignored.
 const WRITER_OPTIONS = Object.freeze([
   "version", "level", "solid", "password", "encryptHeaders", "blake2sp", "comment",
-  "recoveryPercent", "maxMemoryBytes", "volumeSize",
+  "recoveryPercent", "memoryLimit", "volumeSize",
 ]);
 
 export function createApi(runtime) {
@@ -430,7 +430,8 @@ export function createApi(runtime) {
     for (const key of Object.keys(options)) {
       if (!WRITER_OPTIONS.includes(key)) {
         throw new TypeError(`unknown writer option ${JSON.stringify(key)}`
-          + (key === "format" ? "; it is now called version" : ""));
+          + (key === "format" ? "; it is now called version"
+            : key === "maxMemoryBytes" ? "; it is now called memoryLimit" : ""));
       }
     }
     const version = options.version ?? "rar50";
@@ -483,8 +484,8 @@ export function createApi(runtime) {
         throw invalid(`${version} cannot write an archive comment in a volume set`);
       }
     }
-    if (options.maxMemoryBytes != null && !modern) {
-      throw invalid(`${version} cannot write to a memory limit; only rar50 and rar70 can`);
+    if (options.memoryLimit != null && options.volumeSize !== undefined && ["rar13", "rar14"].includes(version)) {
+      throw invalid(`${version} cannot write a volume set to a memory limit`);
     }
     return { ...options, version, level };
   }

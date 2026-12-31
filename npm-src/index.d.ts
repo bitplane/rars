@@ -179,8 +179,13 @@ export interface RarWriterOptions {
   blake2sp?: boolean;
   comment?: string | Uint8Array;
   recoveryPercent?: number;
-  /** Hard RAR5/7 managed writer capacity; caller inputs and runtime overhead are excluded. */
-  maxMemoryBytes?: number | bigint;
+  /**
+   * Bytes a write may use. RAR 5 and 7 fail rather than allocate past it, not counting
+   * your inputs or runtime overhead; below 256 MiB they also plan smaller jobs, which can
+   * change the archive. Older versions run fewer entries at once to keep to it, and RAR 1.3
+   * and 1.4 volume sets refuse it.
+   */
+  memoryLimit?: number | bigint;
   /** Split into volumes of at most this many bytes; write them with `volumes()` or `writeTo()`. */
   volumeSize?: number;
 }

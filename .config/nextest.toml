@@ -61,7 +61,6 @@ not (
     (binary_id(rars::integration) & test(=rar50_ledger_auto_threads::filtered_runs_under_a_ledger_write_alike_at_any_thread_count)) |
     (binary_id(rars::integration) & test(=rar50_memory_ceiling::a_ceiling_changes_how_many_jobs_run_and_not_the_archive)) |
     (binary_id(rars::integration) & test(=stdin_volume_sets::a_set_from_stdin_is_decoded_as_its_volumes_arrive)) |
-    (binary_id(rars::integration) & test(=writer_memory_spools::a_spool_past_the_threshold_goes_to_disk)) |
-    (binary_id(rars::integration) & test(=writer_memory_spools::a_tight_budget_sends_spools_to_disk_and_stays_within_it))
+    (binary_id(rars::integration) & test(=writer_memory_spools::a_spool_past_the_threshold_goes_to_disk))
 )
 """

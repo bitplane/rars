@@ -728,28 +728,6 @@ fn legacy_builder_rejects_modern_streaming_outputs_before_creating_files() {
         Err(rars::Error::InvalidArgument("volume_size is required"))
     ));
     assert!(sink.take().is_empty());
-    let quota = resources.clone().with_max_memory_bytes(1024);
-    let builder = builder.volume_size(Some(1024));
-    assert!(matches!(
-        builder.write_volumes_to(&mut sink, &quota, None),
-        Err(rars::Error::UnsupportedFamilyFeature {
-            feature: "aggregate managed-memory limit",
-            ..
-        })
-    ));
-    assert!(sink.take().is_empty());
-
-    let root = scratch::case("builder-legacy-memory-quota");
-    let destination = root.join("archive.rar");
-    let limited = resources.with_max_memory_bytes(1024);
-    assert!(matches!(
-        builder.write_to_path_with_resources(&destination, &limited, None),
-        Err(rars::Error::UnsupportedFamilyFeature {
-            feature: "aggregate managed-memory limit",
-            ..
-        })
-    ));
-    assert!(!destination.exists());
 }
 
 #[test]

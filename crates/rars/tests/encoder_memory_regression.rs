@@ -54,7 +54,7 @@ impl Data {
 fn resources(root: &std::path::Path, limit: u64) -> WriterResources {
     WriterResources::new(512 * MIB)
         .with_temp_dir(root)
-        .with_max_memory_bytes(limit)
+        .with_memory_limit(limit)
 }
 
 struct Observe<'a> {
@@ -76,7 +76,7 @@ impl<'a> Observe<'a> {
 impl WriteProgress for Observe<'_> {
     fn report(&self, event: WriteProgressEvent<'_>) {
         let used = self.resources.managed_memory_in_use();
-        assert!(used <= self.resources.max_memory_bytes().unwrap());
+        assert!(used <= self.resources.memory_limit());
         self.peak.fetch_max(used, Ordering::Relaxed);
         if matches!(
             event,
@@ -206,12 +206,7 @@ fn default_builder_and_explicit_dictionaries_fit_fixed_managed_ceilings() {
                         assert!(observe.peak.load(Ordering::Relaxed) > 0);
                         assert_eq!(resources.managed_memory_in_use(), 0);
                         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-                        assert_archive(
-                            &bytes,
-                            &data,
-                            Some(dictionary.unwrap_or(256 * KIB as u64)),
-                            matches!(kind, Data::Repetitive),
-                        );
+                        assert_archive(&bytes, &data, dictionary, matches!(kind, Data::Repetitive));
                         if let Some(serial) = &serial {
                             assert_eq!(
                                 &bytes, serial,
@@ -275,7 +270,7 @@ fn solid_multirun_history_fits_fixed_ceiling_and_extracts() {
 }
 
 #[test]
-fn codec_refusal_and_spool_refusal_preserve_destination_and_release_capacity() {
+fn codec_refusal_and_spool_failure_preserve_destination_and_release_capacity() {
     let root = scratch::case("encoder-memory-refusal");
     let path = root.join("archive.rar");
     let original = b"existing published archive";
@@ -291,28 +286,20 @@ fn codec_refusal_and_spool_refusal_preserve_destination_and_release_capacity() {
             )
             .unwrap();
         // 1 MiB is below the codec's estimated workspace, so the job is refused
-        // before it starts. A zero-byte spool limit instead refuses packed
-        // output after encoding.
-        for (limit, spool_limit) in [(MIB, None), (SMALL_LIMIT, Some(0))] {
+        // before it starts. A missing spool directory instead fails the packed
+        // output.
+        for (limit, no_spools) in [(MIB, false), (SMALL_LIMIT, true)] {
             let mut resources = resources(&root, limit);
-            if let Some(spool_limit) = spool_limit {
-                resources = resources.with_max_spool_bytes(spool_limit);
+            if no_spools {
+                resources = resources.with_temp_dir(root.join("missing"));
             }
             for _ in 0..2 {
                 let observe = Observe::new(&resources);
                 let error = builder
                     .write_to_path_with_resources(&path, &resources, Some(&observe))
                     .unwrap_err();
-                assert_eq!(error.kind(), ErrorKind::ResourceLimit);
-                if spool_limit.is_some() {
-                    assert!(matches!(
-                        error.root_cause(),
-                        rars::Error::WriterSpoolLimitExceeded { limit: 0, .. }
-                    ));
-                    assert!(
-                        observe.advanced.load(Ordering::Relaxed),
-                        "refusal must follow codec work"
-                    );
+                if no_spools {
+                    assert_eq!(error.kind(), ErrorKind::Io);
                 } else {
                     assert!(
                         matches!(error.root_cause(), rars::Error::MemoryLimitExceeded { .. }),
@@ -322,7 +309,7 @@ fn codec_refusal_and_spool_refusal_preserve_destination_and_release_capacity() {
                 assert_eq!(resources.managed_memory_in_use(), 0);
                 assert_eq!(std::fs::read(&path).unwrap(), original);
                 assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-                // Reuse the same quota group for an operation requiring neither
+                // Reuse the same resources for an operation requiring neither
                 // a codec nor a nonempty spool; stale reservations would fail.
                 let empty = Builder::new(version).store(true);
                 empty.write_to(&mut Vec::new(), &resources, None).unwrap();
@@ -377,7 +364,7 @@ fn cancellation_during_codec_work_cleans_up_and_allows_reuse() {
             let mut bytes = Vec::new();
             builder.write_to(&mut bytes, &resources, None).unwrap();
             assert_eq!(resources.managed_memory_in_use(), 0);
-            assert_archive(&bytes, &data, Some(256 * KIB as u64), true);
+            assert_archive(&bytes, &data, None, true);
         }
     }
 }

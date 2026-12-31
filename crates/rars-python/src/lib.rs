@@ -546,45 +546,35 @@ impl CancellationToken {
 #[pyclass(frozen, module = "rars")]
 #[derive(Debug, Clone, Default)]
 struct WriterResources {
-    /// Hard ceiling on the RAR 5 writer's managed allocations; exceeding it
-    /// raises `LimitExceeded`. `RarBuilder` refuses it for older versions.
+    /// The memory a write may use, in bytes; the CLI's `--memory-limit`. RAR 5
+    /// raises `LimitExceeded` rather than allocate past it. Older versions only
+    /// run fewer members at once to keep to it, and `RarBuilder` refuses it for
+    /// RAR 1.3 and 1.4 volume sets, which hold one member. Below 256 MiB it
+    /// also plans smaller jobs, which can change the archive written. Without
+    /// it there is no ceiling, and members compressing at once plan to use
+    /// 256 MiB plus 160 MiB for each thread past the first, up to a quarter of
+    /// memory on Linux.
     #[pyo3(get)]
-    max_memory_bytes: Option<u64>,
-    /// How much the members compressing at once may plan to use, for every
-    /// version; the CLI's `--memory-limit`. The default is 256 MiB plus 160 MiB
-    /// for each thread past the first, up to a quarter of memory on Linux.
-    /// Lowering it runs fewer members at once; below 256 MiB it also plans
-    /// smaller jobs, which can change the archive written. `RarBuilder` refuses
-    /// it for RAR 1.3 and 1.4 volume sets, which hold one member.
-    #[pyo3(get)]
-    max_workspace_bytes: Option<u64>,
+    memory_limit: Option<u64>,
 }
 
 #[pymethods]
 impl WriterResources {
     #[new]
-    #[pyo3(signature = (*, max_memory_bytes = None, max_workspace_bytes = None))]
-    fn new(max_memory_bytes: Option<u64>, max_workspace_bytes: Option<u64>) -> PyResult<Self> {
-        if max_workspace_bytes == Some(0) {
-            return Err(PyValueError::new_err(
-                "max_workspace_bytes must be more than 0",
-            ));
+    #[pyo3(signature = (*, memory_limit = None))]
+    fn new(memory_limit: Option<u64>) -> PyResult<Self> {
+        if memory_limit == Some(0) {
+            return Err(PyValueError::new_err("memory_limit must be more than 0"));
         }
-        Ok(Self {
-            max_memory_bytes,
-            max_workspace_bytes,
-        })
+        Ok(Self { memory_limit })
     }
 }
 
 impl WriterResources {
     fn core(&self) -> rars_rs::WriterResources {
-        let mut resources = rars_rs::WriterResources::default();
-        if let Some(limit) = self.max_workspace_bytes {
-            resources = resources.with_memory_limit(limit);
-        }
-        match self.max_memory_bytes {
-            Some(limit) => resources.with_max_memory_bytes(limit),
+        let resources = rars_rs::WriterResources::default();
+        match self.memory_limit {
+            Some(limit) => resources.with_memory_limit(limit),
             None => resources,
         }
     }
@@ -3284,10 +3274,7 @@ impl RarBuilder {
         if comment.is_some() {
             refuse_unless(rars_rs::write_plan::WriterOption::ArchiveComment)?;
         }
-        if resources.is_some_and(|resources| resources.max_memory_bytes.is_some()) {
-            refuse_unless(rars_rs::write_plan::WriterOption::MaxMemory)?;
-        }
-        if resources.is_some_and(|resources| resources.max_workspace_bytes.is_some()) {
+        if resources.is_some_and(|resources| resources.memory_limit.is_some()) {
             refuse_unless(rars_rs::write_plan::WriterOption::MemoryLimit)?;
         }
         if volume_size == Some(0) {
@@ -3588,20 +3575,6 @@ impl RarBuilder {
             return Err(PyValueError::new_err(
                 "volume_size is set, so write the set to files with write()",
             ));
-        }
-        if self.resources.max_memory_bytes().is_none() {
-            let bytes = self.detached(
-                py,
-                progress,
-                cancellation,
-                Path::new("."),
-                |builder, progress| {
-                    let mut output = Vec::new();
-                    builder.write_to(&mut output, &self.resources, progress)?;
-                    Ok(output)
-                },
-            )?;
-            return Ok(PyBytes::new(py, &bytes).unbind());
         }
         let output = self.detached(
             py,

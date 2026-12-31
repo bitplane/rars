@@ -683,10 +683,6 @@ impl FileHeader {
             | Error::Rar50DictionaryLimitExceeded { .. }
             | Error::Rar50BufferedDecodeLimitExceeded { .. }
             | Error::MemoryLimitExceeded { .. }
-            | Error::WriterSpoolLimitExceeded { .. }
-            | Error::WriterSpoolMemoryLimitExceeded { .. }
-            | Error::WriterPreparedHeaderLimitExceeded { .. }
-            | Error::WriterPreparationLimitExceeded { .. }
             | Error::Rar50ScratchLimitExceeded { .. }
             | Error::RewriteStagingLimitExceeded { .. }
             | Error::UnrewritableEntry { .. }

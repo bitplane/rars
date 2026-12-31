@@ -7521,16 +7521,16 @@ fn legacy_name_encoding_rejects_undefined_bytes_and_preserves_unicode() {
 }
 
 #[test]
-fn aggregate_memory_policy_refuses_without_replacing_output() {
+fn a_memory_limit_refusal_does_not_replace_output() {
     let root = scratch("aggregate-memory");
     fs::write(root.join("input"), vec![42; 8192]).unwrap();
-    // Empty, so `rars a` creates an archive over it rather than adding to it.
-    fs::write(root.join("archive.rar"), b"").unwrap();
     for (format, limit, success) in [
         ("rar50", "0", false),
-        ("rar29", "16m", false),
         ("rar50", "16m", true),
+        ("rar29", "1", true),
     ] {
+        // Empty, so `rars a` creates an archive over it rather than adding to it.
+        fs::write(root.join("archive.rar"), b"").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_rars"))
             .current_dir(&*root)
             .args([
@@ -7540,7 +7540,7 @@ fn aggregate_memory_policy_refuses_without_replacing_output() {
                 "--format",
                 format,
                 "--store",
-                "--max-memory",
+                "--memory-limit",
                 limit,
             ])
             .output()

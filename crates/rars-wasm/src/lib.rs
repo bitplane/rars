@@ -1876,8 +1876,11 @@ export interface RarBuilderOptions {
   recoveryPercent?: number;
   /** Split into volumes of at most this many bytes; use `toVolumes()`. */
   volumeSize?: number;
-  /** Hard managed writer capacity, excluding inputs and runtime/allocator overhead. */
-  maxMemoryBytes?: number | bigint;
+  /**
+   * Bytes a write may use: a ceiling for RAR 5 and 7, excluding inputs and
+   * runtime overhead; older versions run fewer entries at once to keep to it.
+   */
+  memoryLimit?: number | bigint;
 }
 
 export interface RarEntryOptions {
@@ -1983,8 +1986,8 @@ impl RarBuilder {
             .map(|level| level as u8)
             .unwrap_or(3);
         let mut resources = rars_rs::WriterResources::default();
-        if let Some(limit) = read_limit(&options, "maxMemoryBytes")? {
-            resources = resources.with_max_memory_bytes(limit);
+        if let Some(limit) = read_limit(&options, "memoryLimit")? {
+            resources = resources.with_memory_limit(limit);
         }
         Ok(Self {
             resources,
@@ -2269,14 +2272,6 @@ impl RarBuilder {
     }
 
     fn to_bytes_reporting(&self, builder: &Builder) -> Result<js_sys::Uint8Array, JsValue> {
-        if self.resources.max_memory_bytes().is_none()
-            && builder.format().family() != rars_rs::ArchiveFamily::Rar50Plus
-        {
-            let bytes = builder
-                .to_bytes_with_progress(Self::reporter())
-                .map_err(js_error)?;
-            return Ok(js_sys::Uint8Array::from(bytes.as_slice()));
-        }
         let output = builder
             .to_output(&self.resources, Self::reporter())
             .map_err(js_error)?;
@@ -2286,11 +2281,9 @@ impl RarBuilder {
     }
 
     fn to_volumes_reporting(&self, builder: &Builder) -> Result<js_sys::Array, JsValue> {
-        if self.resources.max_memory_bytes().is_none()
-            && builder.format().family() != rars_rs::ArchiveFamily::Rar50Plus
-        {
+        if builder.format().family() != rars_rs::ArchiveFamily::Rar50Plus {
             return Ok(builder
-                .build_volumes(Self::reporter())
+                .build_volumes_with_resources(&self.resources, Self::reporter())
                 .map_err(js_error)?
                 .iter()
                 .map(|volume| js_sys::Uint8Array::from(volume.as_slice()))
@@ -2695,26 +2688,6 @@ mod host_tests {
                 limit,
                 required,
                 dictionary_size: used,
-            },
-            Error::WriterPreparationLimitExceeded {
-                limit,
-                required,
-                used,
-            },
-            Error::WriterPreparedHeaderLimitExceeded {
-                limit,
-                required,
-                used,
-            },
-            Error::WriterSpoolMemoryLimitExceeded {
-                limit,
-                required,
-                used,
-            },
-            Error::WriterSpoolLimitExceeded {
-                limit,
-                required,
-                used,
             },
             Error::TotalOutputLimitExceeded {
                 limit,

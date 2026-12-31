@@ -16,7 +16,7 @@ pub struct WriterOutput {
 impl WriterOutput {
     pub(crate) fn new(resources: &WriterResources) -> Self {
         Self {
-            bytes: Bytes::output(resources),
+            bytes: Bytes::new(resources),
             resources: resources.clone(),
         }
     }
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn refused_adapter_copy_keeps_source_charged_and_never_calls_adapter() {
-        let resources = WriterResources::default().with_max_memory_bytes(4096);
+        let resources = WriterResources::default().with_memory_limit(4096);
         let mut output = WriterOutput::new(&resources);
         output.write_all(&[42; 4096]).unwrap();
         assert_eq!(resources.managed_memory_in_use(), 4096);
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn adapter_copy_charges_source_and_destination_until_handoff() {
-        let resources = WriterResources::default().with_max_memory_bytes(8192);
+        let resources = WriterResources::default().with_memory_limit(8192);
         let mut output = WriterOutput::new(&resources);
         output.write_all(&[42; 4096]).unwrap();
         let copied = output

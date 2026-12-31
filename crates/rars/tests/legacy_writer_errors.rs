@@ -293,62 +293,6 @@ fn legacy_dictionary_size_is_validated_before_member_io() {
 }
 
 #[test]
-fn legacy_resource_limits_fail_before_opening_a_member_or_writing_output() {
-    let entries = [rar15_40::StreamingEntry::new(
-        b"member".to_vec(),
-        EntrySource::from_opener(1, || panic!("unsupported limit opened the source")),
-    )];
-    let options = rar15_40::WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
-    for (resources, expected_feature) in [
-        (
-            WriterResources::default().with_max_preparation_bytes(1),
-            "preparation memory quota",
-        ),
-        (
-            WriterResources::default().with_max_memory_bytes(1),
-            "aggregate managed-memory limit",
-        ),
-        (
-            WriterResources::default()
-                .with_max_preparation_bytes(1)
-                .with_max_memory_bytes(1),
-            "aggregate managed-memory limit",
-        ),
-    ] {
-        let error = rar15_40::write_volumes_to(
-            &entries,
-            options,
-            MemberCoding::Stored,
-            1024,
-            &mut rar15_40::CollectedVolumes::new(),
-            &resources,
-            None,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, Error::UnsupportedFamilyFeature { feature, .. } if feature == expected_feature),
-            "{error}"
-        );
-        let mut output = Vec::new();
-        let error = rar15_40::write_streaming_archive_to(
-            &entries,
-            options,
-            MemberCoding::Stored,
-            None,
-            &resources,
-            None,
-            &mut output,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, Error::UnsupportedFamilyFeature { feature, .. } if feature == expected_feature),
-            "{error}"
-        );
-        assert!(output.is_empty());
-    }
-}
-
-#[test]
 fn legacy_source_length_failure_identifies_the_member_before_output() {
     let root = scratch::case("legacy-missing-source-length");
     let entries = [rar15_40::StreamingEntry::new(

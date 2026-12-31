@@ -53,7 +53,7 @@ fn write(
     // directory, which is read-only on the buildds.
     let mut resources = WriterResources::default().with_temp_dir(&*root);
     if let Some(ceiling) = ceiling {
-        resources = resources.with_max_memory_bytes(ceiling);
+        resources = resources.with_memory_limit(ceiling);
     }
     let mut features = FeatureSet::store_only();
     features.solid = solid;

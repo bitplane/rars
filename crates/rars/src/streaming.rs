@@ -306,26 +306,32 @@ impl WriteCancellation {
 /// budget has that memory free, charged to the budget as it grows; past either it
 /// moves to a temporary file. A job that needs the room moves held spools to disk
 /// rather than waiting for them, so spools never delay or refuse work.
-/// The workspace limit is not a total process-RAM or temporary-disk quota. On bare
-/// WebAssembly (`wasm32-unknown-unknown`), spools stay in memory and their retained
-/// payloads are additional to this limit. `with_max_spool_bytes` separately caps
-/// logical spool contents on both backends. `with_max_spool_memory_bytes` caps
-/// bare-WASM spool payload and index capacity, excluding other writer memory.
+/// On bare WebAssembly (`wasm32-unknown-unknown`), spools always stay in memory.
+///
+/// The default budget only decides how much work runs at once. One set with
+/// [`WriterResources::new`] or [`WriterResources::with_memory_limit`] is also a
+/// ceiling on what a RAR 5 or 7 writer allocates.
 pub struct WriterResources {
     memory_limit: u64,
     planning_limit: u64,
     routing_limit: u64,
     temp_dir: Option<Arc<PathBuf>>,
     budget: Arc<MemoryBudget>,
-    spool_budget: Option<Arc<StorageBudget>>,
-    spool_memory_budget: Option<Arc<StorageBudget>>,
-    prepared_header_budget: Option<Arc<StorageBudget>>,
-    preparation_budget: Option<Arc<StorageBudget>>,
     cancellation: Option<WriteCancellation>,
     pub(crate) execution: Option<crate::codec::workspace::Limited>,
     /// Starts every spool on disk, for tests that watch spool files.
     #[cfg(test)]
     spools_on_disk: bool,
+    /// The bytes live spools hold, for tests of what is spooled.
+    #[cfg(test)]
+    spooled: Arc<Spooled>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Spooled {
+    live: AtomicU64,
+    peak: AtomicU64,
 }
 
 impl Default for WriterResources {
@@ -339,34 +345,42 @@ impl Default for WriterResources {
 }
 
 impl WriterResources {
-    /// A budget of `memory_limit` whose jobs are planned as a default writer's.
+    /// A budget of `memory_limit`, not a ceiling, whose jobs are planned as a
+    /// default writer's.
     pub(crate) fn with_default_planning(memory_limit: u64) -> Self {
-        let mut resources = Self::new(memory_limit);
+        let mut resources = Self::budgeting(memory_limit);
         resources.planning_limit = DEFAULT_WRITER_PLANNING_LIMIT.min(memory_limit);
         resources.routing_limit = DEFAULT_WRITER_ROUTING_LIMIT.min(memory_limit);
         resources
     }
 
-    /// A budget of `memory_limit`, with each job planned within the same limit.
+    /// A limit of `memory_limit`, with each job planned within it too; see
+    /// [`Self::with_memory_limit`] for what it covers.
     ///
     /// Unlike [`WriterResources::default`], which plans within
     /// [`DEFAULT_WRITER_PLANNING_LIMIT`] and caps whole-member coding and filter
     /// routing at 256 MiB, this uses `memory_limit` for both decisions.
     pub fn new(memory_limit: u64) -> Self {
         Self {
+            execution: Some(crate::codec::workspace::Allowance::limited(memory_limit)),
+            ..Self::budgeting(memory_limit)
+        }
+    }
+
+    /// As [`Self::new`], but only deciding how much runs at once.
+    pub(crate) fn budgeting(memory_limit: u64) -> Self {
+        Self {
             memory_limit,
             planning_limit: memory_limit,
             routing_limit: memory_limit,
             temp_dir: None,
             budget: Arc::new(MemoryBudget::new(memory_limit)),
-            spool_budget: None,
-            spool_memory_budget: None,
-            prepared_header_budget: None,
-            preparation_budget: None,
             cancellation: None,
             execution: None,
             #[cfg(test)]
             spools_on_disk: false,
+            #[cfg(test)]
+            spooled: Arc::default(),
         }
     }
 
@@ -376,47 +390,43 @@ impl WriterResources {
         self
     }
 
-    /// Replace the compression workspace budget, keeping the rest of the policy.
+    /// The most bytes live spools have held at once.
+    #[cfg(test)]
+    pub(crate) fn spool_peak(&self) -> u64 {
+        self.spooled.peak.load(Ordering::Relaxed)
+    }
+
+    /// Limits the memory a write uses, keeping the rest of the policy.
+    ///
+    /// RAR 5 and 7 writers fail rather than allocate past it: it covers active
+    /// work, retained spools and headers, conversion and owned output, but not
+    /// caller-owned inputs, external sinks, stacks or allocator overhead. Their
+    /// spools start in temporary files rather than borrow from it. Earlier
+    /// formats don't count every allocation, so there it only decides how much
+    /// runs at once, and a member that needs more runs alone.
     ///
     /// Unlike [`WriterResources::new`], each job is still planned within the
     /// limit it had, or within `limit` when that is lower. On a default writer,
-    /// a budget at or above [`DEFAULT_WRITER_MEMORY_LIMIT`] therefore changes
-    /// only how many jobs run at once, never the archive written; a lower one
-    /// also plans smaller jobs.
-    /// Configure before execution; clones share the new budget.
+    /// a limit at or above [`DEFAULT_WRITER_MEMORY_LIMIT`] therefore never
+    /// changes the archive written; a lower one also plans smaller jobs.
+    /// Configure before execution; clones share the new limit.
     pub fn with_memory_limit(mut self, limit: u64) -> Self {
         self.planning_limit = self.planning_limit.min(limit);
         self.routing_limit = self.routing_limit.min(limit);
-        self.set_workspace_budget(limit);
-        self
-    }
-
-    /// Budgets the jobs run at once within `limit`, and within the hard
-    /// ceiling when there is one, so that jobs admitted side by side by their
-    /// estimates fit under it together. Planning is left as it was, so the
-    /// archive written does not change.
-    fn set_workspace_budget(&mut self, limit: u64) {
-        self.memory_limit = self
-            .execution
-            .as_ref()
-            .map_or(limit, |ceiling| limit.min(ceiling.limit()));
-        self.budget = Arc::new(MemoryBudget::new(self.memory_limit));
-    }
-
-    /// Set a hard ceiling on managed writer allocation capacity for RAR5/7.
-    /// Includes active work, retained spools/headers, conversion and owned output.
-    /// Caller-owned inputs and external sinks, allocator/runtime overhead, stacks
-    /// and OS memory are excluded. This is not a process-RAM limit.
-    /// Legacy writers refuse this policy. Jobs run side by side only while their
-    /// estimated workspace fits under this as well as the workspace budget, so
-    /// [`Self::memory_limit`] reports the lower of the two; the archive written
-    /// does not change. Spools start in temporary files under this ceiling rather
-    /// than borrowing workspace memory. Configure before execution; clones share
-    /// the new ledger.
-    pub fn with_max_memory_bytes(mut self, limit: u64) -> Self {
+        self.memory_limit = limit;
+        self.budget = Arc::new(MemoryBudget::new(limit));
         self.execution = Some(crate::codec::workspace::Allowance::limited(limit));
-        self.set_workspace_budget(self.memory_limit);
         self
+    }
+
+    /// These resources as a `family` writer can honour them: only the RAR 5
+    /// writer charges all it allocates, so only there is the limit a ceiling.
+    pub(crate) fn for_family(&self, family: crate::ArchiveFamily) -> Self {
+        let mut resources = self.clone();
+        if family != crate::ArchiveFamily::Rar50Plus {
+            resources.execution = None;
+        }
+        resources
     }
 
     /// What every writer allocation is charged to: the hard ceiling when one
@@ -425,13 +435,9 @@ impl WriterResources {
         self.execution.clone().unwrap_or_default()
     }
 
-    pub fn max_memory_bytes(&self) -> Option<u64> {
-        self.execution
-            .as_ref()
-            .map(crate::codec::workspace::Limited::limit)
-    }
-
-    /// Live managed capacity plus reservations for admitted workers.
+    /// What is charged to the ceiling now, 0 without one. Tests watch it for
+    /// leaks and peaks.
+    #[doc(hidden)]
     pub fn managed_memory_in_use(&self) -> u64 {
         self.execution
             .as_ref()
@@ -439,130 +445,18 @@ impl WriterResources {
     }
 
     pub(crate) fn execution_charge(&self) -> Option<CapacityCharge> {
-        CapacityCharge::new(self, &None)
-    }
-
-    /// Cap the sum of live logical spool lengths, including reserved growth.
-    /// Native spools use the workspace budget's free memory, then files; bare-WASM
-    /// spools use memory. This does not cap
-    /// filesystem allocation, Vec capacity, codec workspace or final output.
-    /// Zero allows empty spools only. Growth fails immediately rather than waiting.
-    ///
-    /// Configuring this creates a fresh quota group; subsequent clones share it.
-    /// Configure before dispatching work. Parking a spool or returning from a
-    /// write does not release storage still owned by an EntrySource or reader.
-    /// Failed native cleanup retains its charge conservatively in this group.
-    pub fn with_max_spool_bytes(mut self, limit: u64) -> Self {
-        self.spool_budget = Some(StorageBudget::new(StorageResource::LogicalBytes, limit));
-        self
-    }
-
-    /// The optional logical spool quota, independent of `memory_limit()`.
-    pub fn max_spool_bytes(&self) -> Option<u64> {
-        self.spool_budget.as_ref().map(|budget| budget.limit)
-    }
-
-    /// Cap shared in-memory spool payload and index capacity on bare WASM.
-    /// Bounded spools allocate zeroed 4096-byte blocks and a boxed index. Growth
-    /// reserves both old and replacement indexes before allocation. Allocator
-    /// overhead, codec workspace and output are not included.
-    /// This is not an aggregate managed-memory or process-RAM ceiling.
-    ///
-    /// Native file spools have no in-memory payload charge. The default remains
-    /// an unbounded Vec backend on WASM; zero permits only empty memory spools.
-    /// Configuring creates a fresh group, shared by subsequent resource clones.
-    /// Logical spool lengths remain independently limited by `max_spool_bytes`.
-    pub fn with_max_spool_memory_bytes(mut self, limit: u64) -> Self {
-        self.spool_memory_budget = Some(StorageBudget::new(StorageResource::PayloadMemory, limit));
-        self
-    }
-
-    /// The optional memory-spool payload and index capacity quota.
-    pub fn max_spool_memory_bytes(&self) -> Option<u64> {
-        self.spool_memory_budget.as_ref().map(|budget| budget.limit)
-    }
-
-    /// Cap final RAR5/7 member and service header images retained by single-archive
-    /// preparation. Counts encryption IVs and padding, with admission before
-    /// allocation. Serializer scratch, main/end headers, volume fragment headers,
-    /// legacy headers and coordinator records are outside this quota.
-    /// Defaults to unlimited. Configuring creates a fresh group shared by clones.
-    pub fn with_max_prepared_header_bytes(mut self, limit: u64) -> Self {
-        self.prepared_header_budget =
-            Some(StorageBudget::new(StorageResource::PreparedHeaders, limit));
-        self
-    }
-
-    /// The optional quota for retained RAR5/7 prepared header images.
-    pub fn max_prepared_header_bytes(&self) -> Option<u64> {
-        self.prepared_header_budget
+        self.execution
             .as_ref()
-            .map(|budget| budget.limit)
-    }
-
-    pub(crate) fn reserve_prepared_header(&self, bytes: u64) -> Result<Option<StorageCharge>> {
-        self.prepared_header_budget
-            .as_ref()
-            .map(|budget| {
-                let mut charge = StorageCharge {
-                    budget: budget.clone(),
-                    bytes: 0,
-                };
-                charge.grow_to(bytes)?;
-                Ok(charge)
-            })
-            .transpose()
-    }
-
-    /// Bound RAR5/7 engine header scratch and images, including volume and
-    /// recovery headers. Capacity is reserved before allocation, including
-    /// old/replacement overlap on growth. Configuring creates a new ledger shared
-    /// by resource clones; default is unlimited. Legacy writers explicitly refuse
-    /// this policy.
-    ///
-    /// Coordinator bookkeeping, input/history and codec payload buffers,
-    /// codec/KDF/recovery workspace, input conversion, source/sink callbacks,
-    /// collectors, diagnostics and allocator overhead are outside this quota.
-    /// This is not a total writer-memory cap.
-    pub fn with_max_preparation_bytes(mut self, limit: u64) -> Self {
-        self.preparation_budget = Some(StorageBudget::new(StorageResource::Preparation, limit));
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn refuse_preparation_growth_at(
-        self,
-        fail_at: usize,
-    ) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
-        let mut resources = self.with_max_preparation_bytes(u64::MAX);
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        Arc::get_mut(resources.preparation_budget.as_mut().unwrap())
-            .unwrap()
-            .refusal = Some((attempts.clone(), fail_at));
-        (resources, attempts)
-    }
-
-    /// The optional shared RAR5/7 engine preparation capacity limit.
-    pub fn max_preparation_bytes(&self) -> Option<u64> {
-        self.preparation_budget.as_ref().map(|budget| budget.limit)
-    }
-
-    pub(crate) fn preparation_charge(&self) -> Option<CapacityCharge> {
-        CapacityCharge::new(self, &self.preparation_budget)
+            .map(|allowance| CapacityCharge(allowance.charge()))
     }
 
     /// Charges `bytes` of preparation capacity held elsewhere, as [`preparation::Bytes`] charges its own.
     pub(crate) fn reserve_preparation(&self, bytes: u64) -> Result<Option<CapacityCharge>> {
-        let mut charge = self.preparation_charge();
+        let mut charge = self.execution_charge();
         if let Some(charge) = &mut charge {
             charge.grow_to(bytes)?;
         }
         Ok(charge)
-    }
-
-    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
-    fn spool_capacity_charge(&self) -> Option<CapacityCharge> {
-        CapacityCharge::new(self, &self.spool_memory_budget)
     }
 
     /// Charges this writer's allocations to `allowance`.
@@ -639,13 +533,6 @@ impl WriterResources {
     }
 
     #[cfg(test)]
-    pub(crate) fn preparation_in_use(&self) -> u64 {
-        self.preparation_budget
-            .as_ref()
-            .map_or(0, |budget| *budget.used.lock().unwrap())
-    }
-
-    #[cfg(test)]
     pub(crate) fn acquire(&self, required: u64, dictionary_size: u64) -> Result<MemoryPermit> {
         self.acquire_cancellable(required, dictionary_size, &|| false)
     }
@@ -708,173 +595,19 @@ impl WriterResources {
     }
 }
 
-/// Live storage and reservations share one ledger across resource clones.
-/// No waiter can make progress by waiting for spools it must itself retain.
-#[derive(Debug, Clone, Copy)]
-enum StorageResource {
-    LogicalBytes,
-    PayloadMemory,
-    PreparedHeaders,
-    Preparation,
-}
-
+/// Capacity held against the writer's ceiling until dropped.
 #[derive(Debug)]
-struct StorageBudget {
-    resource: StorageResource,
-    limit: u64,
-    used: Mutex<u64>,
-    #[cfg(test)]
-    refusal: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
-}
-
-impl StorageBudget {
-    fn new(resource: StorageResource, limit: u64) -> Arc<Self> {
-        Arc::new(Self {
-            resource,
-            limit,
-            used: Mutex::new(0),
-            #[cfg(test)]
-            refusal: None,
-        })
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct StorageCharge {
-    budget: Arc<StorageBudget>,
-    bytes: u64,
-}
-
-impl StorageCharge {
-    fn new(resources: &WriterResources) -> Option<Self> {
-        resources.spool_budget.as_ref().map(|budget| Self {
-            budget: budget.clone(),
-            bytes: 0,
-        })
-    }
-
+pub(crate) struct CapacityCharge(crate::codec::workspace::Charge);
+impl CapacityCharge {
     pub(crate) fn grow_to(&mut self, bytes: u64) -> Result<()> {
-        let growth = bytes.saturating_sub(self.bytes);
-        if growth == 0 {
-            return Ok(());
+        if bytes > self.0.bytes() {
+            crate::codec::workspace::Limited::resize(&mut self.0, bytes)?;
         }
-        #[cfg(test)]
-        if let Some((attempts, fail_at)) = &self.budget.refusal {
-            if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == *fail_at {
-                return Err(Error::WriterFailure(
-                    "injected preparation admission failure",
-                ));
-            }
-        }
-        let mut used = self.budget.used.lock().expect("spool budget lock poisoned");
-        let required = used.checked_add(growth);
-        if required.is_none_or(|required| required > self.budget.limit) {
-            let required = required.unwrap_or(u64::MAX);
-            return Err(match self.budget.resource {
-                StorageResource::LogicalBytes => Error::WriterSpoolLimitExceeded {
-                    limit: self.budget.limit,
-                    required,
-                    used: *used,
-                },
-                StorageResource::Preparation => Error::WriterPreparationLimitExceeded {
-                    limit: self.budget.limit,
-                    required,
-                    used: *used,
-                },
-                StorageResource::PreparedHeaders => Error::WriterPreparedHeaderLimitExceeded {
-                    limit: self.budget.limit,
-                    required,
-                    used: *used,
-                },
-                StorageResource::PayloadMemory => Error::WriterSpoolMemoryLimitExceeded {
-                    limit: self.budget.limit,
-                    required,
-                    used: *used,
-                },
-            });
-        }
-        *used = required.unwrap();
-        self.bytes = bytes;
         Ok(())
     }
-
     fn shrink_to(&mut self, bytes: u64) {
-        let released = self.bytes - bytes;
-        if released != 0 {
-            let mut used = self.budget.used.lock().expect("spool budget lock poisoned");
-            *used -= released;
-            self.bytes = bytes;
-        }
-    }
-}
-
-impl Drop for StorageCharge {
-    fn drop(&mut self) {
-        self.shrink_to(0);
-    }
-}
-
-/// A capacity owner can satisfy its existing class quota and an execution
-/// reservation together. Failed admission rolls both ledgers back.
-#[derive(Debug)]
-pub(crate) enum CapacityCharge {
-    Storage(StorageCharge),
-    Execution {
-        storage: Option<StorageCharge>,
-        charge: crate::codec::workspace::Charge,
-    },
-}
-impl CapacityCharge {
-    fn new(_resources: &WriterResources, budget: &Option<Arc<StorageBudget>>) -> Option<Self> {
-        let storage = budget.as_ref().map(|budget| StorageCharge {
-            budget: budget.clone(),
-            bytes: 0,
-        });
-        if let Some(allowance) = &_resources.execution {
-            return Some(Self::Execution {
-                storage,
-                charge: allowance.charge(),
-            });
-        }
-        storage.map(Self::Storage)
-    }
-    fn bytes(&self) -> u64 {
-        match self {
-            Self::Storage(storage) => storage.bytes,
-            Self::Execution { charge, .. } => charge.bytes(),
-        }
-    }
-    pub(crate) fn grow_to(&mut self, bytes: u64) -> Result<()> {
-        if bytes <= self.bytes() {
-            return Ok(());
-        }
-        match self {
-            Self::Storage(storage) => storage.grow_to(bytes),
-            Self::Execution { storage, charge } => {
-                use crate::codec::workspace::Limited;
-                let old = charge.bytes();
-                Limited::resize(charge, bytes)?;
-                if let Some(storage) = storage {
-                    if let Err(error) = storage.grow_to(bytes) {
-                        Limited::resize(charge, old).expect("rolling back capacity cannot fail");
-                        return Err(error);
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-    fn shrink_to(&mut self, bytes: u64) {
-        match self {
-            Self::Storage(storage) => storage.shrink_to(bytes),
-            Self::Execution { storage, charge } => {
-                use crate::codec::workspace::Limited;
-                if let Some(storage) = storage {
-                    storage.shrink_to(bytes);
-                }
-                Limited::resize(charge, bytes).expect("releasing capacity cannot fail");
-            }
-        }
+        crate::codec::workspace::Limited::resize(&mut self.0, bytes)
+            .expect("releasing capacity cannot fail");
     }
 }
 
@@ -1172,14 +905,15 @@ pub(crate) struct Spool {
     file: SpoolStore,
     len: u64,
     pos: u64,
-    charge: Option<StorageCharge>,
+    #[cfg(test)]
+    spooled: Arc<Spooled>,
 }
 
 impl Spool {
     /// A spool held in memory against the workspace budget until it outgrows
     /// what one spool may hold or the budget refuses it, then a temporary file.
     ///
-    /// A managed allocation ceiling ([`WriterResources::with_max_memory_bytes`])
+    /// A managed allocation ceiling ([`WriterResources::with_memory_limit`])
     /// refuses rather than lends, so spools under one go straight to disk.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn create(resources: &WriterResources) -> Result<Self> {
@@ -1197,7 +931,8 @@ impl Spool {
             file: SpoolStore::writer(backing, None),
             len: 0,
             pos: 0,
-            charge: StorageCharge::new(resources),
+            #[cfg(test)]
+            spooled: resources.spooled.clone(),
         })
     }
 
@@ -1216,7 +951,7 @@ impl Spool {
         let (path, file, path_charge) = crate::temp_file::create_with_sequence(
             directory,
             |capacity| {
-                let mut charge = CapacityCharge::new(resources, &None);
+                let mut charge = resources.execution_charge();
                 if let Some(charge) = &mut charge {
                     charge.grow_to(capacity as u64)?;
                 }
@@ -1229,7 +964,8 @@ impl Spool {
             file: SpoolStore::writer(spool_store::Backing::on_disk(path), Some(file)),
             len: 0,
             pos: 0,
-            charge: StorageCharge::new(resources),
+            #[cfg(test)]
+            spooled: resources.spooled.clone(),
         })
     }
 
@@ -1240,7 +976,8 @@ impl Spool {
             file: memory_spool::MemorySpool::new(resources),
             len: 0,
             pos: 0,
-            charge: StorageCharge::new(resources),
+            #[cfg(test)]
+            spooled: resources.spooled.clone(),
         })
     }
 
@@ -1332,45 +1069,25 @@ impl Spool {
     }
 }
 
-impl Spool {
-    // Keep reservation/reconciliation identical for native and memory stores.
-    // The operation also permits deterministic short-write regression tests.
-    fn write_with(
-        &mut self,
-        buffer: &[u8],
-        write: impl FnOnce(&mut SpoolStore, &[u8]) -> std::io::Result<usize>,
-    ) -> std::io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        let end = self.pos.checked_add(buffer.len() as u64).ok_or_else(|| {
-            std::io::Error::other(Error::InvalidArgument("spool length overflows u64"))
-        })?;
-        if let Some(charge) = &mut self.charge {
-            charge
-                .grow_to(self.len.max(end))
-                .map_err(std::io::Error::other)?;
-        }
-        // Keep the reservation while the backing store grows. Release only the
-        // unwritten allowance on errors or short writes; overwrites cost nothing.
-        let result = self.file().and_then(|file| write(file, buffer));
-        match result {
-            Ok(written) if written != 0 => {
-                self.pos += written as u64;
-                self.len = self.len.max(self.pos);
-            }
-            _ => {}
-        }
-        if let Some(charge) = &mut self.charge {
-            charge.shrink_to(self.len);
-        }
-        result
-    }
-}
-
 impl Write for Spool {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.write_with(buffer, |file, bytes| file.write(bytes))
+        if self.pos.checked_add(buffer.len() as u64).is_none() {
+            return Err(std::io::Error::other(Error::InvalidArgument(
+                "spool length overflows u64",
+            )));
+        }
+        let written = self.file()?.write(buffer)?;
+        self.pos += written as u64;
+        if self.pos > self.len && written != 0 {
+            #[cfg(test)]
+            {
+                let growth = self.pos - self.len;
+                let live = self.spooled.live.fetch_add(growth, Ordering::Relaxed) + growth;
+                self.spooled.peak.fetch_max(live, Ordering::Relaxed);
+            }
+            self.len = self.pos;
+        }
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1450,6 +1167,8 @@ impl Seek for Spool {
 
 impl Drop for Spool {
     fn drop(&mut self) {
+        #[cfg(test)]
+        self.spooled.live.fetch_sub(self.len, Ordering::Relaxed);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         self.file.park();
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -1459,14 +1178,8 @@ impl Drop for Spool {
             .lock()
             .map_or(None, |mut backing| backing.close());
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if let Some(Err(error)) = path.map(std::fs::remove_file) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                // The backing file may still occupy storage. Keep that debt in
-                // the shared quota group instead of admitting replacement bytes.
-                if let Some(charge) = &mut self.charge {
-                    charge.bytes = 0;
-                }
-            }
+        if let Some(path) = path {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -1485,10 +1198,10 @@ impl Drop for MemoryPermit {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn the_default_budget_grows_with_threads_up_to_a_quarter_of_memory() {
-        use super::*;
-
         const MIB: u64 = 1024 * 1024;
         let one = DEFAULT_WRITER_MEMORY_LIMIT;
         assert_eq!(scaled_writer_memory_limit(1, None), one);
@@ -1507,8 +1220,6 @@ mod tests {
 
     #[test]
     fn a_new_budget_keeps_jobs_planned_as_before_unless_it_is_smaller() {
-        use super::*;
-
         const MIB: u64 = 1024 * 1024;
         let raised = WriterResources::default().with_memory_limit(4096 * MIB);
         assert_eq!(raised.memory_limit(), 4096 * MIB);
@@ -1541,16 +1252,25 @@ mod tests {
         assert_eq!(lowered.memory_limit(), 64 * MIB);
         assert_eq!(lowered.planning_memory_limit(), 64 * MIB);
         assert_eq!(lowered.routing_memory_limit(), 64 * MIB);
-        let quota = WriterResources::default()
-            .with_max_memory_bytes(MIB)
-            .with_memory_limit(512 * MIB);
-        assert_eq!(quota.max_memory_bytes(), Some(MIB));
+        // Only a limit someone asked for is a ceiling, and only where it can be kept.
+        assert!(WriterResources::default().execution.is_none());
+        for limited in [raised, WriterResources::new(MIB)] {
+            let ceiling = |family| {
+                let resources = limited.for_family(family);
+                assert_eq!(resources.memory_limit(), limited.memory_limit());
+                resources.execution.map(|allowance| allowance.limit())
+            };
+            assert_eq!(
+                ceiling(crate::ArchiveFamily::Rar50Plus),
+                Some(limited.memory_limit())
+            );
+            assert_eq!(ceiling(crate::ArchiveFamily::Rar15To40), None);
+            assert_eq!(ceiling(crate::ArchiveFamily::Rar13), None);
+        }
     }
 
     #[test]
     fn entry_source_length_helpers_handle_empty_data_and_length_errors() {
-        use super::*;
-
         let empty = EntrySource::from_bytes(Arc::<[u8]>::from(&b""[..]));
         assert!(empty.is_empty().unwrap());
         assert!(format!("{empty:?}").contains("len: Some(0)"));
@@ -1565,43 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn preparation_refusal_is_one_shot_and_releases_the_charge() {
-        use super::preparation::Bytes;
-        use super::*;
-        use std::sync::atomic::Ordering;
-
-        let (resources, attempts) = WriterResources::default().refuse_preparation_growth_at(0);
-        assert_eq!(
-            Bytes::zeroed(1, &resources).unwrap_err(),
-            Error::WriterFailure("injected preparation admission failure")
-        );
-        assert_eq!(attempts.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            *resources
-                .preparation_budget
-                .as_ref()
-                .unwrap()
-                .used
-                .lock()
-                .unwrap(),
-            0
-        );
-        drop(Bytes::zeroed(1, &resources).unwrap());
-        assert_eq!(
-            *resources
-                .preparation_budget
-                .as_ref()
-                .unwrap()
-                .used
-                .lock()
-                .unwrap(),
-            0
-        );
-    }
-    #[test]
     fn workspace_admission_reports_preexisting_cancellation_before_budget_checks() {
-        use super::*;
-
         let cancellation = WriteCancellation::new();
         cancellation.cancel();
         let resources = WriterResources::new(1).with_cancellation(cancellation);
@@ -1624,25 +1308,19 @@ mod tests {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[test]
-    fn spool_rejects_length_overflow_before_writing_or_charging() {
-        use super::*;
-
+    fn spool_rejects_length_overflow_before_writing() {
         let root = crate::scratch::case("spool-length-overflow");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(16);
+        let resources = WriterResources::default().with_temp_dir(&*root);
         let mut spool = Spool::create(&resources).unwrap();
         spool.pos = u64::MAX;
         let error = spool.write(b"ab").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
         assert_eq!(spool.len, 0);
-        assert_eq!(spool_used(&resources), 0);
     }
 
     #[test]
     fn writer_memory_reader_retains_payload_after_source_drop() {
-        use super::*;
-        let resources = WriterResources::default().with_max_memory_bytes(8192);
+        let resources = WriterResources::default().with_memory_limit(8192);
         let payload = Arc::new(vec![42; 4096]);
         let source = EntrySource::share_with_writer(&payload, &resources).unwrap();
         let retained = resources.managed_memory_in_use();
@@ -1661,10 +1339,9 @@ mod tests {
 
     #[test]
     fn shared_writer_payload_is_the_callers_buffer_with_or_without_a_quota() {
-        use super::*;
         for resources in [
             WriterResources::default(),
-            WriterResources::default().with_max_memory_bytes(8192),
+            WriterResources::default().with_memory_limit(8192),
         ] {
             let payload = Arc::new((0..4096).map(|byte| byte as u8).collect::<Vec<_>>());
             let source = EntrySource::share_with_writer(&payload, &resources).unwrap();
@@ -1677,17 +1354,6 @@ mod tests {
             assert_eq!(Arc::strong_count(&payload), 1);
             assert_eq!(resources.managed_memory_in_use(), 0);
         }
-    }
-
-    use super::*;
-    fn spool_used(resources: &WriterResources) -> u64 {
-        *resources
-            .spool_budget
-            .as_ref()
-            .unwrap()
-            .used
-            .lock()
-            .unwrap()
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -1723,128 +1389,11 @@ mod tests {
         assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 0);
     }
 
-    #[test]
-    fn spool_reservations_refuse_arithmetic_overflow() {
-        let resources = WriterResources::default().with_max_spool_bytes(u64::MAX);
-        let mut first = StorageCharge::new(&resources).unwrap();
-        let mut second = StorageCharge::new(&resources).unwrap();
-        first.grow_to(u64::MAX).unwrap();
-        assert_eq!(
-            second.grow_to(1).unwrap_err(),
-            Error::WriterSpoolLimitExceeded {
-                limit: u64::MAX,
-                required: u64::MAX,
-                used: u64::MAX,
-            }
-        );
-        drop(first);
-        second.grow_to(1).unwrap();
-        assert_eq!(spool_used(&resources), 1);
-    }
-
-    #[test]
-    fn spool_quota_counts_live_extents_across_parking_and_overwrites() {
-        let root = crate::scratch::case("spool-quota-extents");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(10);
-        let mut first = Spool::create(&resources).unwrap();
-        first.write_all(b"abcdef").unwrap();
-        first.park();
-        let mut second = Spool::create(&resources.clone()).unwrap();
-        second.write_all(b"1234").unwrap();
-        assert_eq!(spool_used(&resources), 10);
-        let error = Error::from(second.write(b"x").unwrap_err());
-        assert_eq!(
-            error,
-            Error::WriterSpoolLimitExceeded {
-                limit: 10,
-                required: 11,
-                used: 10
-            }
-        );
-        assert_eq!(second.len(), 4);
-        first.seek_to(1).unwrap();
-        first.write_all(b"XY").unwrap();
-        assert_eq!(spool_used(&resources), 10);
-        drop(second);
-        assert_eq!(spool_used(&resources), 6);
-        first.seek_to(9).unwrap();
-        assert_eq!(spool_used(&resources), 6);
-        first.write_all(b"Z").unwrap(); // charge the hole as well
-        assert_eq!(spool_used(&resources), 10);
-        let mut bytes = Vec::new();
-        first
-            .copy_to(&mut bytes, &crate::WriterResources::default())
-            .unwrap();
-        assert_eq!(bytes, b"aXYdef\0\0\0Z");
-        drop(first);
-        assert_eq!(spool_used(&resources), 0);
-    }
-
-    #[test]
-    fn spool_short_writes_hold_then_reconcile_the_growth_reservation() {
-        let root = crate::scratch::case("spool-quota-short-write");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(10);
-        let mut spool = Spool::create(&resources).unwrap();
-        let written = spool
-            .write_with(b"0123456789", |file, bytes| {
-                assert_eq!(spool_used(&resources), 10);
-                file.write(&bytes[..3])
-            })
-            .unwrap();
-        assert_eq!(written, 3);
-        assert_eq!(spool.len(), 3);
-        assert_eq!(spool_used(&resources), 3);
-        spool.seek_to(9).unwrap();
-        assert_eq!(
-            spool
-                .write_with(b"x", |_, _| {
-                    assert_eq!(spool_used(&resources), 10);
-                    Ok(0)
-                })
-                .unwrap(),
-            0
-        );
-        assert_eq!(spool.len(), 3);
-        assert_eq!(spool_used(&resources), 3);
-        assert!(spool
-            .write_with(b"xx", |_, _| panic!("refusal must precede backing I/O"))
-            .is_err());
-        assert_eq!(spool_used(&resources), 3);
-    }
-
-    #[test]
-    fn spool_zero_limit_allows_empty_writes_but_no_growth() {
-        let root = crate::scratch::case("spool-quota-zero");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(0);
-        let mut spool = Spool::create(&resources).unwrap();
-        spool.seek_to(100).unwrap();
-        assert_eq!(spool.write(b"").unwrap(), 0);
-        assert_eq!(spool.len(), 0);
-        assert_eq!(spool_used(&resources), 0);
-        assert!(matches!(
-            Error::from(spool.write(b"x").unwrap_err()),
-            Error::WriterSpoolLimitExceeded {
-                limit: 0,
-                required: 101,
-                used: 0
-            }
-        ));
-        assert_eq!(spool.len(), 0);
-    }
-
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[test]
-    fn failed_backing_write_releases_only_its_reservation() {
-        let root = crate::scratch::case("spool-quota-io");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(10);
+    fn a_failed_backing_write_leaves_the_length_and_can_be_retried() {
+        let root = crate::scratch::case("spool-failed-write");
+        let resources = WriterResources::default().with_temp_dir(&*root);
         let mut spool = Spool::create_on_disk(&resources).unwrap();
         spool.write_all(b"abc").unwrap();
         spool.park();
@@ -1852,94 +1401,15 @@ mod tests {
         read_only.seek(SeekFrom::Start(3)).unwrap();
         spool.file.replace_file(read_only);
         assert!(spool.write_all(b"1234567").is_err());
-        assert_eq!(spool_used(&resources), 3);
         assert_eq!(spool.len(), 3);
         spool.park();
         spool.write_all(b"1234567").unwrap();
-        assert_eq!(spool_used(&resources), 10);
+        assert_eq!(spool.len(), 10);
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[test]
-    fn spool_sources_and_readers_retain_their_charge() {
-        let root = crate::scratch::case("spool-quota-source");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(3);
-        let mut spool = Spool::create(&resources).unwrap();
-        spool.write_all(b"abc").unwrap();
-        let source = spool.into_source();
-        let mut reader = source.open().unwrap();
-        drop(source);
-        assert_eq!(spool_used(&resources), 3);
-        let mut another = Spool::create(&resources).unwrap();
-        assert!(another.write(b"x").is_err());
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"abc");
-        drop(reader);
-        another.write_all(b"xyz").unwrap();
-        assert_eq!(spool_used(&resources), 3);
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[test]
-    fn concurrent_spool_growth_cannot_overbook_shared_resources() {
-        let root = crate::scratch::case("spool-quota-concurrent");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(10);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let tx = tx.clone();
-                let resources = resources.clone();
-                scope.spawn(move || {
-                    let mut spool = Spool::create(&resources).unwrap();
-                    let result = spool.write_all(b"1234567").map_err(Error::from);
-                    tx.send((spool, result)).unwrap();
-                });
-            }
-        });
-        drop(tx);
-        let outcomes: Vec<_> = rx.into_iter().collect();
-        assert_eq!(
-            outcomes.iter().filter(|(_, result)| result.is_ok()).count(),
-            1
-        );
-        assert_eq!(spool_used(&resources), 7);
-        for (_, result) in &outcomes {
-            if let Err(error) = result {
-                assert_eq!(error.kind(), crate::ErrorKind::ResourceLimit);
-            }
-        }
-        drop(outcomes);
-        assert_eq!(spool_used(&resources), 0);
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[test]
-    fn spool_cleanup_failure_retains_debt_in_the_quota_group() {
-        let root = crate::scratch::case("spool-quota-cleanup");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(3);
-        let mut spool = Spool::create_on_disk(&resources).unwrap();
-        spool.write_all(b"abc").unwrap();
-        spool.park();
-        let original = spool.path().unwrap();
-        // Force removal to fail without relying on root/Windows permissions.
-        std::fs::rename(&original, root.join("orphan")).unwrap();
-        std::fs::create_dir(&original).unwrap();
-        drop(spool);
-        assert_eq!(spool_used(&resources), 3);
-        let mut another = Spool::create(&resources).unwrap();
-        assert!(another.write_all(b"x").is_err());
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[test]
-    fn spool_cleanup_failure_without_quota_does_not_panic() {
+    fn spool_cleanup_failure_does_not_panic() {
         let root = crate::scratch::case("spool-unlimited-cleanup");
         let resources = WriterResources::default().with_temp_dir(&*root);
         let mut spool = Spool::create_on_disk(&resources).unwrap();
@@ -2004,21 +1474,6 @@ mod tests {
         let missing = WriterResources::default().with_temp_dir(root.join("missing"));
         let error = Spool::create_with_sequence(&missing, || 0).err().unwrap();
         assert_eq!(error.kind(), crate::ErrorKind::Io);
-    }
-
-    #[test]
-    fn spool_quota_is_released_on_unwind() {
-        let root = crate::scratch::case("spool-quota-unwind");
-        let resources = WriterResources::default()
-            .with_temp_dir(&*root)
-            .with_max_spool_bytes(3);
-        let result = std::panic::catch_unwind(|| {
-            let mut spool = Spool::create(&resources).unwrap();
-            spool.write_all(b"abc").unwrap();
-            panic!("injected unwind");
-        });
-        assert!(result.is_err());
-        assert_eq!(spool_used(&resources), 0);
     }
 
     #[test]
@@ -2159,9 +1614,7 @@ mod tests {
         #[test]
         fn a_spool_past_the_limit_moves_to_disk_mid_write() {
             let root = crate::scratch::case("held-spool-large");
-            let resources = WriterResources::default()
-                .with_temp_dir(&*root)
-                .with_max_spool_bytes(u64::MAX);
+            let resources = WriterResources::default().with_temp_dir(&*root);
             let data: Vec<u8> = (0..MEMORY_SPOOL_LIMIT + 5000).map(|i| i as u8).collect();
             let mut spool = Spool::create(&resources).unwrap();
             let (head, tail) = data.split_at(MEMORY_SPOOL_LIMIT - 3000);
@@ -2171,7 +1624,6 @@ mod tests {
             spool.write_all(tail).unwrap();
             assert_eq!(files(&root), 1);
             assert_eq!(resources.workspace_in_use(), 0);
-            assert_eq!(spool_used(&resources), data.len() as u64);
             let mut copied = Vec::new();
             spool
                 .copy_to(&mut copied, &crate::WriterResources::default())
@@ -2179,14 +1631,13 @@ mod tests {
             assert!(copied == data);
             drop(spool);
             assert_eq!(files(&root), 0);
-            assert_eq!(spool_used(&resources), 0);
         }
 
         #[test]
         fn a_budget_refusing_growth_sends_the_spool_to_disk() {
             let root = crate::scratch::case("held-spool-tight");
             let limit = 8 * 1024;
-            let resources = WriterResources::new(limit).with_temp_dir(&*root);
+            let resources = WriterResources::budgeting(limit).with_temp_dir(&*root);
             let mut spool = Spool::create(&resources).unwrap();
             spool.write_all(&[1; 4096]).unwrap();
             assert_eq!(files(&root), 0);
@@ -2205,7 +1656,7 @@ mod tests {
 
         #[test]
         fn a_held_spool_does_not_grow_while_an_acquirer_waits() {
-            let resources = WriterResources::new(1 << 20);
+            let resources = WriterResources::budgeting(1 << 20);
             let budget = resources.budget.clone();
             let _waiting = Waiting::new(&budget.waiting);
             let root = crate::scratch::case("held-spool-waiter");
@@ -2220,7 +1671,7 @@ mod tests {
         fn acquirers_move_held_spools_to_disk_for_room() {
             let root = crate::scratch::case("held-spool-reclaim");
             let limit = 1 << 20;
-            let resources = WriterResources::new(limit).with_temp_dir(&*root);
+            let resources = WriterResources::budgeting(limit).with_temp_dir(&*root);
             let mut first = Spool::create(&resources).unwrap();
             first.write_all(&[3; 300 * 1024]).unwrap();
             let mut second = Spool::create(&resources).unwrap();
@@ -2263,7 +1714,7 @@ mod tests {
         fn a_growing_wave_moves_held_spools_to_disk_for_room() {
             let root = crate::scratch::case("held-spool-wave");
             let limit = 1 << 20;
-            let resources = WriterResources::new(limit).with_temp_dir(&*root);
+            let resources = WriterResources::budgeting(limit).with_temp_dir(&*root);
             let mut wave = resources.try_acquire(limit / 2).unwrap();
             let mut first = Spool::create(&resources).unwrap();
             first.write_all(&[5; 200 * 1024]).unwrap();

@@ -5203,9 +5203,7 @@ mod emission_ledger_tests {
                 b"missing.bin".to_vec(),
                 crate::EntrySource::from_path(&path),
             )];
-            let resources = WriterResources::new(128 * 1024 * 1024)
-                .with_max_memory_bytes(128 * 1024 * 1024)
-                .with_temp_dir(&*scratch);
+            let resources = WriterResources::new(128 * 1024 * 1024).with_temp_dir(&*scratch);
             let removed = AtomicBool::new(false);
             let callback = |event: crate::WriteProgressEvent<'_>| {
                 if matches!(
@@ -5795,7 +5793,7 @@ mod emission_ledger_tests {
         let scratch = crate::scratch::case("recovery-emission-ledger");
         let data = vec![7; 131072];
         for estimated_limit in [16384, 8 * 1024 * 1024] {
-            let base = WriterResources::new(estimated_limit).with_temp_dir(&*scratch);
+            let base = WriterResources::budgeting(estimated_limit).with_temp_dir(&*scratch);
             let mut prefix = Spool::create_on_disk(&base).unwrap();
             prefix.write_all(&data).unwrap();
             let mut expected = Vec::new();
@@ -6036,7 +6034,8 @@ mod emission_ledger_tests {
         let mut limit = 0;
         let mut refusals = 0;
         loop {
-            let resources = WriterResources::default().with_max_preparation_bytes(limit);
+            let resources =
+                WriterResources::default().with_execution_allowance(Allowance::limited(limit));
             let mut settings = plan(false);
             settings.compress.method = 0;
             settings.recovery_percent = None;
@@ -6052,17 +6051,17 @@ mod emission_ledger_tests {
                     assert!(!output.is_empty());
                     break;
                 }
-                Err(error) => match error.root_cause() {
-                    Error::WriterPreparationLimitExceeded {
+                Err(error) => match error.limit_detail() {
+                    Some(crate::LimitDetail {
                         limit: actual_limit,
                         required,
                         ..
-                    } => {
-                        assert_eq!(*actual_limit, limit);
-                        assert!(*required > limit);
+                    }) => {
+                        assert_eq!(actual_limit, limit);
+                        assert!(required > limit);
                         refusals += 1;
                         drop(Vec::<u8>::with_capacity(limit as usize));
-                        limit = *required;
+                        limit = required;
                         assert!(limit < 64 * 1024, "tiny archive used too much preparation");
                     }
                     _ => panic!("unexpected preparation failure: {error}"),
@@ -6081,7 +6080,8 @@ mod emission_ledger_tests {
         let mut limit = 0;
         let mut refusals = 0;
         loop {
-            let resources = WriterResources::default().with_max_preparation_bytes(limit);
+            let resources =
+                WriterResources::default().with_execution_allowance(Allowance::limited(limit));
             let mut settings = plan(false);
             settings.compress.method = 0;
             settings.recovery_percent = None;
@@ -6091,17 +6091,17 @@ mod emission_ledger_tests {
                     assert_eq!(volumes.take().len(), 1);
                     break;
                 }
-                Err(error) => match error.root_cause() {
-                    Error::WriterPreparationLimitExceeded {
+                Err(error) => match error.limit_detail() {
+                    Some(crate::LimitDetail {
                         limit: actual_limit,
                         required,
                         ..
-                    } => {
-                        assert_eq!(*actual_limit, limit);
-                        assert!(*required > limit);
+                    }) => {
+                        assert_eq!(actual_limit, limit);
+                        assert!(required > limit);
                         refusals += 1;
                         drop(Vec::<u8>::with_capacity(limit as usize));
-                        limit = *required;
+                        limit = required;
                         assert!(
                             limit < 1024 * 1024,
                             "tiny volumes used {limit} bytes of preparation"
@@ -6125,7 +6125,8 @@ mod emission_ledger_tests {
         let mut limit = 0;
         let mut refusals = 0;
         loop {
-            let resources = WriterResources::default().with_max_preparation_bytes(limit);
+            let resources =
+                WriterResources::default().with_execution_allowance(Allowance::limited(limit));
             let mut settings = plan(true);
             settings.compress.method = 0;
             settings.recovery_percent = None;
@@ -6140,14 +6141,14 @@ mod emission_ledger_tests {
                     assert!(!output.is_empty());
                     break;
                 }
-                Err(error) => match error.root_cause() {
-                    Error::WriterPreparationLimitExceeded { required, .. } => {
-                        assert!(*required > limit);
+                Err(error) => match error.limit_detail() {
+                    Some(crate::LimitDetail { required, .. }) => {
+                        assert!(required > limit);
                         refusals += 1;
                         drop(Vec::<u8>::with_capacity(limit as usize));
-                        limit = *required;
+                        limit = required;
                         assert!(
-                            limit < 64 * 1024,
+                            limit < 1024 * 1024,
                             "encrypted archive used too much preparation"
                         );
                     }
@@ -6168,14 +6169,12 @@ mod emission_ledger_tests {
             name: Some(&name),
             creation_time: Some(1),
         });
-        let resources = WriterResources::default().with_max_preparation_bytes(128);
+        let resources =
+            WriterResources::default().with_execution_allowance(Allowance::limited(128));
         let mut output = Vec::new();
         let error = write_archive(&[], settings, &resources, CallerOutput::stream(&mut output))
             .unwrap_err();
-        assert!(matches!(
-            error,
-            Error::WriterPreparationLimitExceeded { limit: 128, .. }
-        ));
+        assert_eq!(error.limit_detail().unwrap().limit, 128);
         assert!(output.is_empty());
         drop(Vec::<u8>::with_capacity(128));
     }
@@ -6200,7 +6199,8 @@ mod emission_ledger_tests {
                 let mut settings = plan(false);
                 settings.archive_comment = None;
                 settings.recovery_percent = None;
-                let resources = WriterResources::default().with_max_preparation_bytes(limit);
+                let resources =
+                    WriterResources::default().with_execution_allowance(Allowance::limited(limit));
                 let mut output = Vec::new();
                 let result = write_archive(
                     std::slice::from_ref(&entry),
@@ -6218,19 +6218,19 @@ mod emission_ledger_tests {
                     }
                     Err(error) => {
                         assert!(output.is_empty());
-                        let Error::WriterPreparationLimitExceeded {
+                        let Some(crate::LimitDetail {
                             required,
                             limit: actual,
                             ..
-                        } = error.root_cause()
+                        }) = error.limit_detail()
                         else {
                             panic!("unexpected preparation failure: {error}");
                         };
-                        assert_eq!(*actual, limit);
-                        assert!(*required > limit);
+                        assert_eq!(actual, limit);
+                        assert!(required > limit);
                         service_refused |= error.entry_context()
                             == Some((b"member".as_slice(), "preparing service"));
-                        limit = *required;
+                        limit = required;
                         assert!(limit < 64 * 1024);
                     }
                 }
@@ -6242,7 +6242,8 @@ mod emission_ledger_tests {
     #[cfg(feature = "encryption")]
     fn encrypted_service_rejects_oversized_name_after_extra_preparation() {
         let name = vec![b'n'; 4096];
-        let resources = WriterResources::default().with_max_preparation_bytes(512);
+        let resources =
+            WriterResources::default().with_execution_allowance(Allowance::limited(512));
         let error = encrypted_service_block(
             &name,
             b"payload",
@@ -6254,10 +6255,7 @@ mod emission_ledger_tests {
         )
         .err()
         .expect("the service name exceeds the preparation quota");
-        assert!(matches!(
-            error,
-            Error::WriterPreparationLimitExceeded { limit: 512, .. }
-        ));
+        assert_eq!(error.limit_detail().unwrap().limit, 512);
         drop(Vec::<u8>::with_capacity(512));
     }
 
@@ -6272,34 +6270,37 @@ mod emission_ledger_tests {
         last: usize,
         run: impl Fn(&WriterResources) -> Result<()>,
     ) {
-        let (resources, attempts) =
-            WriterResources::default().refuse_preparation_growth_at(usize::MAX);
+        let allowance = Allowance::refusing(usize::MAX);
+        let resources = WriterResources::default().with_execution_allowance(allowance.clone());
         if let Err(error) = run(&resources) {
             panic!("{label}: failed with nothing refused: {error:?}");
         }
-        let count = attempts.load(std::sync::atomic::Ordering::Relaxed);
+        let count = allowance.attempts();
         assert!(
             (min_attempts..200).contains(&count),
             "{label}: {count} preparation admissions"
         );
-        assert_eq!(resources.preparation_in_use(), 0, "{label}");
+        assert_eq!(allowance.used(), 0, "{label}");
 
+        let mut failed = 0;
         for index in count.saturating_sub(last)..count {
-            let (resources, _) = WriterResources::default().refuse_preparation_growth_at(index);
-            let Err(error) = run(&resources) else {
-                panic!("{label}: admission {index} refused, yet the run succeeded");
-            };
-            assert_eq!(
-                error.root_cause(),
-                &Error::WriterFailure("injected preparation admission failure"),
-                "{label}: admission {index}"
-            );
-            assert_eq!(
-                resources.preparation_in_use(),
-                0,
-                "{label}: admission {index}"
-            );
+            let allowance = Allowance::refusing(index);
+            let resources = WriterResources::default().with_execution_allowance(allowance.clone());
+            // The recovery record does with less when its first choice is refused.
+            if let Err(error) = run(&resources) {
+                failed += 1;
+                assert_eq!(
+                    error.root_cause(),
+                    &Error::Cancelled,
+                    "{label}: admission {index}"
+                );
+            }
+            assert_eq!(allowance.used(), 0, "{label}: admission {index}");
         }
+        assert!(
+            failed >= min_attempts.min(last),
+            "{label}: only {failed} refusals failed the run"
+        );
     }
 
     #[test]
@@ -6911,7 +6912,7 @@ mod stored_copy_pipeline_tests {
     fn large_members_are_copied_off_the_caller_unless_it_may_not_spawn() {
         let unlimited = WriterResources::default();
         // Room for the inline copy's block, not for the pipeline's four.
-        let tight = WriterResources::default().with_max_preparation_bytes(3 << 20);
+        let tight = WriterResources::default().with_memory_limit(3 << 20);
         for seekable in [false, true] {
             if crate::parallel::may_spawn() {
                 assert!(

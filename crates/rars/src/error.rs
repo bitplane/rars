@@ -64,10 +64,6 @@ pub enum LimitKind {
     Rar50Scratch,
     RewriteStaging,
     Rar50FilterMemory,
-    WriterSpool,
-    WriterSpoolMemory,
-    WriterPreparedHeader,
-    WriterPreparation,
     Memory,
     CodecWorkspace,
     RecoveryWorkspace,
@@ -87,10 +83,6 @@ impl LimitKind {
             Self::Rar50Scratch => "rar50_scratch",
             Self::RewriteStaging => "rewrite_staging",
             Self::Rar50FilterMemory => "rar50_filter_memory",
-            Self::WriterSpool => "writer_spool",
-            Self::WriterSpoolMemory => "writer_spool_memory",
-            Self::WriterPreparedHeader => "writer_prepared_header",
-            Self::WriterPreparation => "writer_preparation",
             Self::Memory => "memory",
             Self::CodecWorkspace => "codec_workspace",
             Self::RecoveryWorkspace => "recovery_workspace",
@@ -265,30 +257,6 @@ pub enum Error {
         limit: u64,
         required: u64,
     },
-    /// Aggregate logical spool storage, including in-flight growth reservations.
-    /// Diagnostic `required` saturates at u64::MAX on accounting overflow.
-    WriterSpoolLimitExceeded {
-        limit: u64,
-        required: u64,
-        used: u64,
-    },
-    /// Shared capacity of in-memory spool payloads and indexes, including reservations.
-    WriterSpoolMemoryLimitExceeded {
-        limit: u64,
-        required: u64,
-        used: u64,
-    },
-    /// Retained RAR5/7 prepared header image capacity, including reservations.
-    WriterPreparedHeaderLimitExceeded {
-        limit: u64,
-        required: u64,
-        used: u64,
-    },
-    WriterPreparationLimitExceeded {
-        limit: u64,
-        required: u64,
-        used: u64,
-    },
     MemoryLimitExceeded {
         limit: u64,
         required: u64,
@@ -450,14 +418,6 @@ impl std::fmt::Display for Error {
             ),
             Self::RewriteStagingLimitExceeded { limit, required } => write!(f, "rewrite staging limit {limit} bytes exceeded (requires {required})"),
             Self::Rar50FilterMemoryLimitExceeded { limit, required } => write!(f, "RAR 5 filter workspace limit {limit} bytes exceeded (requires {required})"),
-            Self::WriterSpoolLimitExceeded { limit, required, used } => write!(f,
-                "writer spool limit {limit} bytes exceeded (requires {required}; {used} bytes already retained or reserved)"),
-            Self::WriterPreparationLimitExceeded { limit, required, used } => write!(f,
-                "writer preparation limit {limit} bytes exceeded (requires {required}; {used} bytes already retained or reserved)"),
-            Self::WriterPreparedHeaderLimitExceeded { limit, required, used } => write!(f,
-                "writer prepared header limit {limit} bytes exceeded (requires {required}; {used} bytes already retained or reserved)"),
-            Self::WriterSpoolMemoryLimitExceeded { limit, required, used } => write!(f,
-                "writer spool memory limit {limit} bytes exceeded (requires {required}; {used} bytes already retained or reserved)"),
             Self::MemoryLimitExceeded {
                 limit,
                 required,
@@ -778,26 +738,6 @@ impl Error {
             Self::Rar50FilterMemoryLimitExceeded { limit, required } => {
                 detail(LimitKind::Rar50FilterMemory, limit, required, None)
             }
-            Self::WriterSpoolLimitExceeded {
-                limit,
-                required,
-                used,
-            } => detail(LimitKind::WriterSpool, limit, required, Some(used)),
-            Self::WriterSpoolMemoryLimitExceeded {
-                limit,
-                required,
-                used,
-            } => detail(LimitKind::WriterSpoolMemory, limit, required, Some(used)),
-            Self::WriterPreparedHeaderLimitExceeded {
-                limit,
-                required,
-                used,
-            } => detail(LimitKind::WriterPreparedHeader, limit, required, Some(used)),
-            Self::WriterPreparationLimitExceeded {
-                limit,
-                required,
-                used,
-            } => detail(LimitKind::WriterPreparation, limit, required, Some(used)),
             Self::MemoryLimitExceeded {
                 limit,
                 required,
@@ -862,10 +802,6 @@ impl Error {
             | Self::RewriteStagingLimitExceeded { .. }
             | Self::Rar50FilterMemoryLimitExceeded { .. }
             | Self::MemoryLimitExceeded { .. }
-            | Self::WriterSpoolLimitExceeded { .. }
-            | Self::WriterSpoolMemoryLimitExceeded { .. }
-            | Self::WriterPreparedHeaderLimitExceeded { .. }
-            | Self::WriterPreparationLimitExceeded { .. }
             | Self::MemberOutputLimitExceeded { .. }
             | Self::SolidSkipBudgetExceeded { .. }
             | Self::HeaderCountLimitExceeded { .. }
@@ -1088,28 +1024,18 @@ mod tests {
     fn resource_diagnostics_retain_required_used_and_limit_values() {
         let cases = [
             (
-                Error::Rar50ScratchLimitExceeded { limit: 11, required: 23 },
+                Error::Rar50ScratchLimitExceeded {
+                    limit: 11,
+                    required: 23,
+                },
                 "RAR 5 scratch limit 11 bytes exceeded (requires 23)",
             ),
             (
-                Error::Rar50FilterMemoryLimitExceeded { limit: 11, required: 23 },
+                Error::Rar50FilterMemoryLimitExceeded {
+                    limit: 11,
+                    required: 23,
+                },
                 "RAR 5 filter workspace limit 11 bytes exceeded (requires 23)",
-            ),
-            (
-                Error::WriterSpoolLimitExceeded { limit: 11, required: 23, used: 7 },
-                "writer spool limit 11 bytes exceeded (requires 23; 7 bytes already retained or reserved)",
-            ),
-            (
-                Error::WriterPreparationLimitExceeded { limit: 11, required: 23, used: 7 },
-                "writer preparation limit 11 bytes exceeded (requires 23; 7 bytes already retained or reserved)",
-            ),
-            (
-                Error::WriterPreparedHeaderLimitExceeded { limit: 11, required: 23, used: 7 },
-                "writer prepared header limit 11 bytes exceeded (requires 23; 7 bytes already retained or reserved)",
-            ),
-            (
-                Error::WriterSpoolMemoryLimitExceeded { limit: 11, required: 23, used: 7 },
-                "writer spool memory limit 11 bytes exceeded (requires 23; 7 bytes already retained or reserved)",
             ),
         ];
         for (error, expected) in cases {
@@ -1236,42 +1162,6 @@ mod tests {
                 LimitKind::Rar50FilterMemory,
                 two(1, 2),
             ),
-            (
-                Error::WriterSpoolLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                    used: 3,
-                },
-                LimitKind::WriterSpool,
-                three(1, 2, 3),
-            ),
-            (
-                Error::WriterSpoolMemoryLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                    used: 3,
-                },
-                LimitKind::WriterSpoolMemory,
-                three(1, 2, 3),
-            ),
-            (
-                Error::WriterPreparedHeaderLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                    used: 3,
-                },
-                LimitKind::WriterPreparedHeader,
-                three(1, 2, 3),
-            ),
-            (
-                Error::WriterPreparationLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                    used: 3,
-                },
-                LimitKind::WriterPreparation,
-                three(1, 2, 3),
-            ),
             (codec(1, 2, 3), LimitKind::CodecWorkspace, three(1, 2, 3)),
             (recovery(1, 2), LimitKind::RecoveryWorkspace, two(1, 2)),
         ];
@@ -1338,7 +1228,7 @@ mod tests {
         let error = Error::from(cause.clone()).at_archive_offset(42);
         assert_eq!(error.kind(), ErrorKind::ResourceLimit);
         assert!(matches!(error.root_cause(), Error::Codec(actual) if actual == &cause));
-        assert!(error.to_string().contains("codec workspace limit 12"));
+        assert!(error.to_string().contains("memory limit of 12 bytes"));
     }
 
     use super::*;

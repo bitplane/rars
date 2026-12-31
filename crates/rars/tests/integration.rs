@@ -119,9 +119,8 @@ mod volume_size_ceiling;
 mod walk_volumes;
 mod write_progress;
 mod writer_aggregate_limit;
+mod writer_memory_limit;
 mod writer_memory_spools;
-mod writer_preparation_limit;
-mod writer_spool_limit;
 mod writer_stored_residency;
 
 // With `autotests = false`, cargo builds a test file only if something names

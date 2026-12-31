@@ -1577,6 +1577,7 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<crate::WriterOutput> {
+        let resources = &resources.for_family(self.format.family());
         let mut output = crate::WriterOutput::new(resources);
         self.write_to(&mut output, resources, progress)?;
         Ok(output)
@@ -1602,7 +1603,6 @@ impl Builder {
     /// memory while it is coded. Legacy stored sources are read twice to
     /// prepare and verify checksums. [`write_to_path`](Self::write_to_path)
     /// reads them once and codes large members straight into the file.
-    /// Legacy managed-memory quotas are not supported.
     /// On failure, `output` may contain a partial archive. Use
     /// [`write_to_path`](Self::write_to_path) for atomic file publication.
     pub fn write_to(
@@ -1624,7 +1624,7 @@ impl Builder {
         if self.streams_rar50() {
             return self.write_rar50(output, resources, progress);
         }
-        crate::write_stream::refuse_managed_memory(resources, self.format.family())?;
+        let resources = &resources.for_family(self.format.family());
         let progress = ResourceProgress::new(resources, progress.map(ProgressReporter));
         let reporting = Some(ProgressReporter(&progress));
         check_cancelled(reporting)?;
@@ -1676,9 +1676,7 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
-        if self.format.family() != ArchiveFamily::Rar50Plus {
-            crate::write_stream::refuse_managed_memory(resources, self.format.family())?;
-        }
+        let resources = &resources.for_family(self.format.family());
         let (mut pending, output) = PendingArchive::with_resources(path, resources)?;
         // Close before rename or cleanup on platforms that disallow removing
         // open files. Declaration order also closes it first during unwinding.
@@ -1735,9 +1733,8 @@ impl Builder {
     /// Stream volumes to a caller-owned sink, each as it fills.
     ///
     /// Members are read from their sources as they are packed, so neither
-    /// the input nor the set is held. A RAR 5/7 set runs under the resource
-    /// policy; a legacy one refuses the managed-memory quotas. RAR 1.5-4.x
-    /// sets hold any number of members, a RAR 1.3 set one.
+    /// the input nor the set is held. RAR 1.5-4.x sets hold any number of
+    /// members, a RAR 1.3 set one.
     // The RAR 5 writers are deprecated as public API only.
     #[allow(deprecated)]
     pub fn write_volumes_to(
@@ -1976,7 +1973,7 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
-        crate::write_stream::refuse_managed_memory(resources, self.format.family())?;
+        let resources = &resources.for_family(self.format.family());
         let volume_size = self.volume_payload_size()?;
         if self.entries.iter().any(|entry| entry.copied.is_some()) {
             return Err(Error::InvalidArgument(
@@ -2519,7 +2516,7 @@ mod tests {
 
     #[test]
     fn converted_rar50_entries_charge_encrypted_comment_storage() {
-        let resources = crate::WriterResources::default().with_max_memory_bytes(1 << 20);
+        let resources = crate::WriterResources::default().with_memory_limit(1 << 20);
         let mut builder = crate::Builder::new(crate::ArchiveVersion::Rar50);
         builder
             .add_source(
@@ -2569,7 +2566,7 @@ mod tests {
         let payload = &builder.entries[0].data;
         for resources in [
             crate::WriterResources::default(),
-            crate::WriterResources::default().with_max_memory_bytes(1 << 20),
+            crate::WriterResources::default().with_memory_limit(1 << 20),
         ] {
             let baseline = empty.rar50_entries_with_resources(&resources).unwrap();
             let baseline_charge = resources.managed_memory_in_use();
@@ -2578,7 +2575,7 @@ mod tests {
             assert_eq!(Arc::strong_count(payload), 1);
             let converted = builder.rar50_entries_with_resources(&resources).unwrap();
             assert_eq!(Arc::strong_count(payload), 2);
-            if resources.max_memory_bytes().is_some() {
+            if resources.execution.is_some() {
                 assert_eq!(
                     resources.managed_memory_in_use() - baseline_charge,
                     PAYLOAD as u64
@@ -3714,7 +3711,7 @@ fn parentless_output_path_uses_default_resources_and_publishes_readable_archives
 fn converted_redirections_charge_targets_and_preserve_them_in_output() {
     let scratch = crate::scratch::case("converted-redirection-charge");
     let resources = WriterResources::default()
-        .with_max_memory_bytes(1 << 20)
+        .with_memory_limit(1 << 20)
         .with_temp_dir(&*scratch);
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     builder
@@ -3765,7 +3762,7 @@ fn pending_archive_accepts_maximum_sequence_without_a_destination_parent() {
         !expected.exists(),
         "unique maximum-sequence path is already occupied"
     );
-    let resources = WriterResources::default().with_max_memory_bytes(1 << 20);
+    let resources = WriterResources::default().with_memory_limit(1 << 20);
     let (pending, file) =
         PendingArchive::with_sequence(destination, &resources, || u64::MAX).unwrap();
     assert_eq!(pending.path.as_ref().unwrap(), &expected);

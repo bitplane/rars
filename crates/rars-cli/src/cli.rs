@@ -288,17 +288,16 @@ pub(crate) struct AddArgs {
     /// time and memory to search.
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub dict_size: Option<usize>,
-    /// Maximum total compression working memory (default: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)
+    /// Limit the memory compression uses (default: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)
     ///
-    /// At 256m or above, the budget only affects how much work runs at once.
-    /// Below 256m it can also change the archive by planning smaller jobs.
+    /// A RAR 5 or 7 write fails rather than allocate more than a limit given
+    /// here; the default only decides how much work runs at once, as any limit
+    /// does for older formats. Below 256m it can also change the archive by
+    /// planning smaller jobs.
     ///
     /// Not available for RAR 1.3 and 1.4 volume sets, which hold a single file.
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub memory_limit: Option<usize>,
-    /// Hard managed-allocation ceiling for RAR5/7, separate from estimated workspace
-    #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
-    pub max_memory: Option<usize>,
     /// Directory for temporary compressed payloads (not RAR 1.5-4.x volumes)
     #[arg(long, value_name = "PATH")]
     pub temp_dir: Option<std::path::PathBuf>,

@@ -28,7 +28,7 @@ struct BoundedSpool {
 
 impl MemorySpool {
     pub(super) fn new(resources: &WriterResources) -> Self {
-        let store = match resources.spool_capacity_charge() {
+        let store = match resources.execution_charge() {
             Some(charge) => Store::Bounded(BoundedSpool {
                 blocks: Box::default(),
                 block_count: 0,
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn impossible_spool_growth_is_rejected_before_allocation() {
-        let resources = WriterResources::default().with_max_spool_memory_bytes(u64::MAX);
+        let resources = limited(u64::MAX);
         let mut spool = MemorySpool::new(&resources);
         let Store::Bounded(bounded) = &mut spool.store else {
             panic!("memory limit must select bounded storage");
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn impossible_write_extent_keeps_position_and_capacity() {
-        let resources = WriterResources::default().with_max_spool_memory_bytes(u64::MAX);
+        let resources = limited(u64::MAX);
         let mut spool = MemorySpool::new(&resources);
         spool.seek(SeekFrom::Start(usize::MAX as u64)).unwrap();
         let error = spool.write(b"x").unwrap_err();
@@ -217,7 +217,7 @@ mod tests {
     #[cfg(target_pointer_width = "32")]
     #[test]
     fn position_wider_than_address_space_is_rejected_before_allocation() {
-        let resources = WriterResources::default().with_max_spool_memory_bytes(u64::MAX);
+        let resources = limited(u64::MAX);
         let mut spool = MemorySpool::new(&resources);
         let position = u64::from(u32::MAX) + 1;
         spool.seek(SeekFrom::Start(position)).unwrap();
@@ -253,52 +253,34 @@ mod tests {
         assert_eq!(ledger.used(), 0);
     }
 
-    #[test]
-    fn class_quota_refusal_rolls_back_execution_spool_growth() {
-        use crate::codec::workspace::Allowance;
-        let ledger = Allowance::limited(20000);
-        let resources = WriterResources::default()
-            .with_max_spool_memory_bytes(capacity(1))
-            .with_execution_allowance(ledger.clone());
-        let mut spool = MemorySpool::new(&resources);
-        spool.write_all(b"payload").unwrap();
-        spool.seek(SeekFrom::Start(BLOCK_BYTES as u64)).unwrap();
-        assert!(spool.write_all(b"overflow").is_err());
-        assert_eq!(ledger.used(), capacity(1));
-        drop(spool);
-        assert_eq!(ledger.used(), 0);
-        MemorySpool::new(&resources).write_all(b"retry").unwrap();
-        assert_eq!(ledger.used(), 0);
-    }
-
     fn capacity(blocks: usize) -> u64 {
         (blocks * BLOCK_BYTES + blocks.next_power_of_two() * INDEX_ENTRY_BYTES) as u64
     }
 
     fn used(resources: &WriterResources) -> u64 {
-        *resources
-            .spool_memory_budget
-            .as_ref()
-            .unwrap()
-            .used
-            .lock()
-            .unwrap()
+        resources.managed_memory_in_use()
+    }
+
+    fn limited(bytes: u64) -> WriterResources {
+        WriterResources::default().with_memory_limit(bytes)
+    }
+
+    fn refused(limit: u64, required: u64, used: u64) -> Error {
+        let error = crate::codec::WorkspaceLimitError {
+            limit,
+            required,
+            used,
+        };
+        Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(Box::new(error)))
     }
 
     #[test]
     fn quota_admits_payload_capacity_before_allocating_any_blocks() {
         for limit in [0, BLOCK_BYTES as u64, capacity(1) - 1] {
-            let resources = WriterResources::default().with_max_spool_memory_bytes(limit);
+            let resources = limited(limit);
             let mut spool = MemorySpool::new(&resources);
             let error = Error::from(spool.write(b"x").unwrap_err());
-            assert_eq!(
-                error,
-                Error::WriterSpoolMemoryLimitExceeded {
-                    limit,
-                    required: capacity(1),
-                    used: 0,
-                }
-            );
+            assert_eq!(error, refused(limit, capacity(1), 0));
             assert_eq!(error.kind(), ErrorKind::ResourceLimit);
             assert_eq!(used(&resources), 0);
             let Store::Bounded(bounded) = &spool.store else {
@@ -312,7 +294,7 @@ mod tests {
 
     #[test]
     fn spare_payload_capacity_is_shared_and_stays_charged_until_drop() {
-        let resources = WriterResources::default().with_max_spool_memory_bytes(capacity(1));
+        let resources = limited(capacity(1));
         let mut first = MemorySpool::new(&resources);
         first.write_all(b"x").unwrap();
         assert_eq!(used(&resources), capacity(1));
@@ -339,7 +321,7 @@ mod tests {
     fn index_replacement_requires_both_indexes_before_growth() {
         let peak = capacity(2) + INDEX_ENTRY_BYTES as u64;
         for limit in [peak - 1, peak] {
-            let resources = WriterResources::default().with_max_spool_memory_bytes(limit);
+            let resources = limited(limit);
             let mut spool = MemorySpool::new(&resources);
             spool.write_all(b"original").unwrap();
             spool.seek(SeekFrom::Start(BLOCK_BYTES as u64)).unwrap();
@@ -347,11 +329,7 @@ mod tests {
             if limit < peak {
                 assert_eq!(
                     Error::from(result.unwrap_err()),
-                    Error::WriterSpoolMemoryLimitExceeded {
-                        limit,
-                        required: peak,
-                        used: capacity(1),
-                    }
+                    refused(limit, peak, capacity(1))
                 );
                 assert_eq!(used(&resources), capacity(1));
                 assert_eq!(spool.stream_position().unwrap(), BLOCK_BYTES as u64);
@@ -372,7 +350,7 @@ mod tests {
 
     #[test]
     fn unused_index_slots_remain_charged_and_reused() {
-        let resources = WriterResources::default().with_max_spool_memory_bytes(capacity(4));
+        let resources = limited(capacity(4));
         let mut spool = MemorySpool::new(&resources);
         // Three payload blocks allocate four index slots.
         spool.write_all(&vec![7; BLOCK_BYTES * 3]).unwrap();
@@ -388,8 +366,7 @@ mod tests {
 
     #[test]
     fn block_boundaries_overwrites_and_holes_match_cursor_contents() {
-        let resources =
-            WriterResources::default().with_max_spool_memory_bytes((BLOCK_BYTES * 8) as u64);
+        let resources = limited((BLOCK_BYTES * 8) as u64);
         let mut actual = MemorySpool::new(&resources);
         let mut expected = Cursor::new(Vec::new());
         for (position, data) in [
@@ -428,7 +405,7 @@ mod tests {
 
     #[test]
     fn seek_and_empty_io_do_not_allocate_or_change_length() {
-        let resources = WriterResources::default().with_max_spool_memory_bytes(0);
+        let resources = limited(0);
         let mut spool = MemorySpool::new(&resources);
         spool.seek(SeekFrom::Start(u64::MAX)).unwrap();
         assert_eq!(spool.write(b"").unwrap(), 0);
@@ -443,7 +420,7 @@ mod tests {
 
     #[test]
     fn unwinding_releases_payload_blocks_and_their_charge() {
-        let resources = WriterResources::default().with_max_spool_memory_bytes(capacity(1));
+        let resources = limited(capacity(1));
         let failure = std::panic::catch_unwind(|| {
             let mut spool = MemorySpool::new(&resources);
             spool.write_all(b"payload").unwrap();

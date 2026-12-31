@@ -695,6 +695,7 @@ fn write_archive_to(
     explicit_header_password: Option<&[u8]>,
     archive_comment_password: Option<&[u8]>,
 ) -> Result<()> {
+    let resources = &resources.for_family(options.target.family());
     let writer = ArchiveWriter {
         options,
         coding,
@@ -873,7 +874,6 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
         output: &CancellableOutput<'_, '_>,
     ) -> Result<()> {
         let options = self.options;
-        crate::write_stream::refuse_managed_memory(self.resources, options.target.family())?;
         // A solid member continues the dictionary of the one before it, which a
         // copied member's packed data never filled.
         if options.features.solid && members.iter().any(|member| member.copied.is_some()) {

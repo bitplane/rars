@@ -1092,10 +1092,10 @@ await check("detect resolves legacy filenames across a volume set", async () => 
 await check("aggregate writer memory policy crosses the worker boundary", async () => {
   for (const format of ["rar50", "rar70"]) {
     const expected = await new RarWriter({ version: format, level: 0 }).add("member", LARGE).bytes();
-    const writer = new RarWriter({ version: format, level: 0, maxMemoryBytes: 16n << 20n }).add("member", LARGE);
+    const writer = new RarWriter({ version: format, level: 0, memoryLimit: 16n << 20n }).add("member", LARGE);
     assert.deepEqual(await writer.bytes(), expected);
     assert.deepEqual(await writer.bytes(), expected);
-    const denied = new RarWriter({ version: format, level: 0, maxMemoryBytes: 0 }).add("member", HELLO);
+    const denied = new RarWriter({ version: format, level: 0, memoryLimit: 0 }).add("member", HELLO);
     for (let i = 0; i < 2; i++) {
       await assert.rejects(denied.bytes(), (error) => {
         assert.equal(error.code, "RESOURCE_LIMIT");
@@ -1104,27 +1104,34 @@ await check("aggregate writer memory policy crosses the worker boundary", async 
         return true;
       });
     }
-    const volumes = await new RarWriter({ version: format, level: 0, maxMemoryBytes: 16n << 20n, volumeSize: 2048 })
+    const volumes = await new RarWriter({ version: format, level: 0, memoryLimit: 16n << 20n, volumeSize: 2048 })
       .add("member", LARGE).volumes();
     assert.ok(volumes.length > 1);
   }
   for (const format of ["rar13", "rar14", "rar15", "rar20", "rar29", "rar30", "rar40"]) {
-    assert.throws(() => new RarWriter({ version: format, level: 0, maxMemoryBytes: 0 }),
-      (error) => error instanceof RarError && error.code === "INVALID_OPTION");
+    const expected = await new RarWriter({ version: format, level: 0 }).add("member", HELLO).bytes();
+    const limited = await new RarWriter({ version: format, level: 0, memoryLimit: 1 }).add("member", HELLO).bytes();
+    assert.deepEqual(limited, expected);
   }
+  const parts = await new RarWriter({ version: "rar29", level: 0, memoryLimit: 1, volumeSize: 2048 })
+    .add("member", LARGE).volumes();
+  assert.ok(parts.length > 1);
+  assert.throws(() => new RarWriter({ version: "rar14", level: 0, memoryLimit: 0, volumeSize: 2048 }),
+    (error) => error instanceof RarError && error.code === "INVALID_OPTION");
+  assert.throws(() => new RarWriter({ maxMemoryBytes: 0 }), /now called memoryLimit/);
 });
 
 await check("bounded WASM encryption and recovery retain readable output", async () => {
   for (const encryptHeaders of [false, true]) {
     const writer = new RarWriter({ version: "rar50", level: 0, password: "secret",
-      encryptHeaders, recoveryPercent: 10, maxMemoryBytes: 32 * 1024 * 1024 })
+      encryptHeaders, recoveryPercent: 10, memoryLimit: 32 * 1024 * 1024 })
       .add("member", LARGE);
     const bytes = await writer.bytes();
     const archive = await RarArchive.open(bytes, { password: "secret" });
     assert.deepEqual(await archive.get("member").bytes(), LARGE);
     archive.close();
     const volumes = await new RarWriter({ version: "rar50", level: 0, password: "secret",
-      encryptHeaders, recoveryPercent: 10, maxMemoryBytes: 32 * 1024 * 1024, volumeSize: 2048 })
+      encryptHeaders, recoveryPercent: 10, memoryLimit: 32 * 1024 * 1024, volumeSize: 2048 })
       .add("member", LARGE).volumes();
     assert.ok(volumes.length > 1);
     const set = await RarArchive.open(volumes, { password: "secret" });
@@ -1140,7 +1147,7 @@ await check("bounded WASM compressed solid and filtered output preserves bytes",
   for (const solid of [false, true]) {
     const options = { version: "rar50", level: 3, solid };
     const expected = await new RarWriter(options).add("member-0", numeric).bytes();
-    const actual = await new RarWriter({ ...options, maxMemoryBytes: 256 * 1024 * 1024 })
+    const actual = await new RarWriter({ ...options, memoryLimit: 256 * 1024 * 1024 })
       .add("member-0", numeric).bytes();
     assert.deepEqual(actual, expected);
     const archive = await RarArchive.open(actual);

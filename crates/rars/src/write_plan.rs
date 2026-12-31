@@ -217,12 +217,9 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
         // from one volume to the next.
         WriterOption::Password => !(family_is(family, ArchiveFamily::Rar13) && shape.volumes),
         // Every writer compresses to a budget: RAR 5 sizes its blocks by
-        // it, and the older ones use it to decide how many members to have in
+        // it and stays under it, and the older ones use it to decide how many members to have in
         // flight. A RAR 1.3 set holds one member, so has nothing to decide.
         WriterOption::MemoryLimit => !(family_is(family, ArchiveFamily::Rar13) && shape.volumes),
-        // Only the RAR 5 writer charges its codec and source allocations to
-        // the ceiling, so only it can promise to stay under one.
-        WriterOption::MaxMemory => family == ArchiveFamily::Rar50Plus,
         // RAR 5 spools its members; RAR 1.5 to 4.x spool a large one when the
         // output cannot seek back to patch its header, RAR 1.3 whatever the
         // output, a volume set included. A RAR 1.5 to 4.x set can always seek.

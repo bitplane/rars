@@ -166,7 +166,7 @@ fn split_locked_members(
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
-    crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
+    let resources = &resources.for_family(options.target.family());
     let control =
         crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
     let progress = ProgressReporter(&control);

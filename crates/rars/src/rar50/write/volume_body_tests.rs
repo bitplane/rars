@@ -289,9 +289,7 @@ fn volumes_written_straight_out_match_spooled_ones() {
 #[test]
 fn stored_volumes_written_straight_out_need_no_spool() {
     let scratch = crate::scratch::case("volume-body-no-spool");
-    let resources = WriterResources::default()
-        .with_temp_dir(&*scratch)
-        .with_max_spool_bytes(0);
+    let resources = || WriterResources::default().with_temp_dir(&*scratch);
     let stored = cases()[1];
     let mut cases = vec![stored];
     if cfg!(feature = "encryption") {
@@ -302,12 +300,14 @@ fn stored_volumes_written_straight_out_need_no_spool() {
     }
     for case in cases {
         let mut seekable = CollectedVolumes::new();
-        case.write(&mut seekable, &resources, 4096).unwrap();
+        let unspooled = resources();
+        case.write(&mut seekable, &unspooled, 4096).unwrap();
+        assert_eq!(unspooled.spool_peak(), 0);
         read_back(case, &seekable.take());
-        let refused = case
-            .write(&mut Unseekable::default(), &resources, 4096)
-            .unwrap_err();
-        assert_eq!(refused.kind(), crate::ErrorKind::ResourceLimit, "{refused}");
+        let spooled = resources();
+        case.write(&mut Unseekable::default(), &spooled, 4096)
+            .unwrap();
+        assert!(spooled.spool_peak() > 0);
     }
 }
 
@@ -686,9 +686,7 @@ fn large_members_packed_into_the_volumes_match_spooled_ones() {
 #[test]
 fn large_members_packed_into_the_volumes_need_no_spool() {
     let scratch = crate::scratch::case("volume-in-place-no-spool");
-    let resources = WriterResources::default()
-        .with_temp_dir(&*scratch)
-        .with_max_spool_bytes(0);
+    let resources = || WriterResources::default().with_temp_dir(&*scratch);
     let in_place = large_cases()
         .into_iter()
         .filter(|case| !case.solid && !case.header_encryption);
@@ -699,6 +697,7 @@ fn large_members_packed_into_the_volumes_need_no_spool() {
             .filter(|entry| entry.source.len().unwrap() > ABOVE)
             .collect();
         let write = |sink: &mut dyn VolumeSink| {
+            let resources = resources();
             seeded(|| {
                 let _above = crate::write_stream::StreamAbove::set(ABOVE);
                 super::write_streaming_volumes_with_progress(
@@ -711,12 +710,13 @@ fn large_members_packed_into_the_volumes_need_no_spool() {
                     None,
                 )
             })
+            .unwrap_or_else(|error| panic!("{case:?}: {error}"));
+            resources.spool_peak()
         };
         let mut packed = CollectedVolumes::new();
-        write(&mut packed).unwrap_or_else(|error| panic!("{case:?}: {error}"));
+        assert_eq!(write(&mut packed), 0, "{case:?}");
         assert!(packed.take().len() > 4, "{case:?}");
-        let refused = write(&mut Unseekable::default()).unwrap_err();
-        assert_eq!(refused.kind(), crate::ErrorKind::ResourceLimit, "{refused}");
+        assert!(write(&mut Unseekable::default()) > 0, "{case:?}");
     }
 }
 
@@ -725,9 +725,7 @@ fn large_members_packed_into_the_volumes_need_no_spool() {
 #[test]
 fn recovery_volumes_written_straight_out_need_no_spool() {
     let scratch = crate::scratch::case("volume-recovery-no-spool");
-    let resources = WriterResources::default()
-        .with_temp_dir(&*scratch)
-        .with_max_spool_bytes(0);
+    let resources = || WriterResources::default().with_temp_dir(&*scratch);
     let stored = cases()
         .into_iter()
         .filter(|case| case.level == 0 && case.recovery.is_some());
@@ -735,13 +733,15 @@ fn recovery_volumes_written_straight_out_need_no_spool() {
     for case in stored {
         for volume_size in [4096, 64 * 1024] {
             let mut seekable = CollectedVolumes::new();
-            case.write(&mut seekable, &resources, volume_size).unwrap();
+            let unspooled = resources();
+            case.write(&mut seekable, &unspooled, volume_size).unwrap();
+            assert_eq!(unspooled.spool_peak(), 0);
             read_back(case, &seekable.take());
         }
-        let refused = case
-            .write(&mut Unseekable::default(), &resources, 4096)
-            .unwrap_err();
-        assert_eq!(refused.kind(), crate::ErrorKind::ResourceLimit, "{refused}");
+        let spooled = resources();
+        case.write(&mut Unseekable::default(), &spooled, 4096)
+            .unwrap();
+        assert!(spooled.spool_peak() > 0);
         tried += 1;
     }
     assert_eq!(tried > 0, cfg!(feature = "recovery"));

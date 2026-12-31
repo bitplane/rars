@@ -1,7 +1,7 @@
 #![cfg(all(feature = "write", feature = "recovery"))]
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, WriterOptions};
-use rars::{ArchiveVersion, Builder, EntrySource, Error, FeatureSet, WriterResources};
+use rars::{ArchiveVersion, Builder, EntrySource, FeatureSet, WriterResources};
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
 use crate::data;
@@ -116,21 +116,22 @@ fn on_two_threads<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 
 #[test]
 fn a_readable_output_needs_no_mirror_of_the_archive() {
-    // Too large to mirror under the cap, but the members in flight and the
-    // record fit.
-    let members: Vec<_> = (0..48)
+    // With nowhere to put a file, the members in flight are held in memory but
+    // a mirror would be too large to be.
+    let root = scratch::case("recovery-no-mirror");
+    let members: Vec<_> = (0..80)
         .map(|index| xorshift(64 * 1024, index | 1))
         .collect();
     let entries = entries(&members, None);
     // Stored members hashed on their copy are held as sources, so at level 0
-    // only a mirror can exceed the cap.
+    // only a mirror needs a file.
     for compression_level in [1, 0] {
         let options = options(false, false).with_compression_level(compression_level);
-        let resources = || WriterResources::default().with_max_spool_bytes(1024 * 1024);
+        let resources = || WriterResources::default().with_temp_dir(root.join("missing"));
         let archive =
             on_two_threads(|| write(To::Readable, &entries, options, extras(None), &resources()))
                 .unwrap();
-        assert!(archive.len() > 3 * 1024 * 1024);
+        assert!(archive.len() > 4 * 1024 * 1024);
         rars::ArchiveReader::read(&archive)
             .unwrap()
             .test(None)
@@ -139,8 +140,9 @@ fn a_readable_output_needs_no_mirror_of_the_archive() {
         let error =
             on_two_threads(|| write(To::WriteOnly, &entries, options, extras(None), &resources()))
                 .unwrap_err();
-        assert!(
-            matches!(error.root_cause(), Error::WriterSpoolLimitExceeded { .. }),
+        assert_eq!(
+            error.kind(),
+            rars::ErrorKind::Io,
             "level {compression_level}: {error}"
         );
     }
@@ -233,7 +235,7 @@ fn a_builder_writing_to_a_path_reads_its_record_back() {
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .compression_level(Some(1))
         .recovery_percent(Some(5));
-    for index in 0..48 {
+    for index in 0..80 {
         builder
             .add_bytes(
                 format!("member{index:02}.bin").into_bytes(),
@@ -243,7 +245,7 @@ fn a_builder_writing_to_a_path_reads_its_record_back() {
             )
             .unwrap();
     }
-    let resources = || WriterResources::default().with_max_spool_bytes(1024 * 1024);
+    let resources = || WriterResources::default().with_temp_dir(root.join("missing"));
     let destination = root.join("protected.rar");
     on_two_threads(|| builder.write_to_path_with_resources(&destination, &resources(), None))
         .unwrap();
@@ -254,8 +256,5 @@ fn a_builder_writing_to_a_path_reads_its_record_back() {
 
     let error =
         on_two_threads(|| builder.write_to(&mut Vec::new(), &resources(), None)).unwrap_err();
-    assert!(
-        matches!(error.root_cause(), Error::WriterSpoolLimitExceeded { .. }),
-        "{error}"
-    );
+    assert_eq!(error.kind(), rars::ErrorKind::Io, "{error}");
 }

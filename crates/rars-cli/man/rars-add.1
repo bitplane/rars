@@ -76,14 +76,11 @@ Dictionary size (e.g. 4m, 128k; RAR 1.5+)
 Left unset, the writer fits one to the data: the smallest size that reaches across the largest member, or the whole archive when \-\-solid shares one window. A larger dictionary can pack better and always costs time and memory to search.
 .TP
 \fB\-\-memory\-limit\fR \fI<SIZE>\fR
-Maximum total compression working memory (default: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)
+Limit the memory compression uses (default: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)
 
-At 256m or above, the budget only affects how much work runs at once. Below 256m it can also change the archive by planning smaller jobs.
+A RAR 5 or 7 write fails rather than allocate more than a limit given here; the default only decides how much work runs at once, as any limit does for older formats. Below 256m it can also change the archive by planning smaller jobs.
 
 Not available for RAR 1.3 and 1.4 volume sets, which hold a single file.
-.TP
-\fB\-\-max\-memory\fR \fI<SIZE>\fR
-Hard managed\-allocation ceiling for RAR5/7, separate from estimated workspace
 .TP
 \fB\-\-temp\-dir\fR \fI<PATH>\fR
 Directory for temporary compressed payloads (not RAR 1.5\-4.x volumes)

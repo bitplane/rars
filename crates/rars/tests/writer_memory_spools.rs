@@ -6,10 +6,8 @@ use crate::data;
 use crate::scratch;
 use data::xorshift;
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
 use rars::{
-    ArchiveReader, ArchiveVersion, Builder, EntrySource, FeatureSet, WriteProgress,
-    WriteProgressEvent, WriterResources,
+    ArchiveReader, ArchiveVersion, Builder, WriteProgress, WriteProgressEvent, WriterResources,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -147,7 +145,7 @@ fn spools_in_memory_write_the_archive_spools_on_disk_do() {
     // A managed allocation ceiling starts every spool on disk.
     let root = scratch::case("memory-spools-parity");
     let in_memory = WriterResources::default().with_temp_dir(&*root);
-    let on_disk = in_memory.clone().with_max_memory_bytes(u64::MAX / 2);
+    let on_disk = in_memory.clone().with_memory_limit(u64::MAX / 2);
     for target in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
         for solid in [false, true] {
             let mut builder = Builder::new(target).solid(solid);
@@ -164,63 +162,6 @@ fn spools_in_memory_write_the_archive_spools_on_disk_do() {
 }
 
 #[test]
-fn a_tight_budget_sends_spools_to_disk_and_stays_within_it() {
-    let root = scratch::case("memory-spools-tight");
-    let entries: Vec<_> = (1..=4)
-        .map(|seed| {
-            let data = nibbles(1024 * 1024, seed);
-            ArchiveEntry::new(format!("member{seed}"), EntrySource::from_bytes(data))
-        })
-        .collect();
-    // A named dictionary and no filters plan the same jobs under any budget,
-    // so only the budget differs between the writes below. One thread runs one
-    // job at a time, and each member is handed on before the next job starts.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let write = |resources: &WriterResources| {
-        let (archive, saw_file) = watched(&root, |output, progress| {
-            pool.install(|| {
-                rar50::write_streaming_archive_with_progress(
-                    &entries,
-                    WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
-                        .with_compression_level(1)
-                        .with_dictionary_size(1024 * 1024),
-                    ArchiveExtras::default().with_filter_policy(FilterPolicy::None),
-                    resources,
-                    Some(progress),
-                    output,
-                )
-            })
-        });
-        (archive, saw_file, resources.workspace_peak())
-    };
-    // With room to spare, the budget is at its fullest while a job runs and
-    // its member's spool grows beside it.
-    let roomy = WriterResources::new(256 * 1024 * 1024).with_temp_dir(&*root);
-    let (roomy, spilled, peak) = write(&roomy);
-    assert!(!spilled, "a spool went to disk with room to spare");
-    // One byte short of that, the budget still admits each job, but not the
-    // job and its spool's last growth together.
-    let limit = peak - 1;
-    let tight = WriterResources::new(limit).with_temp_dir(&*root);
-    let (archive, saw_file, tight_peak) = write(&tight);
-    assert!(saw_file, "every spool stayed in memory");
-    assert!(tight_peak <= limit);
-    let on_disk = WriterResources::new(limit)
-        .with_temp_dir(&*root)
-        .with_max_memory_bytes(u64::MAX / 2);
-    let (expected, _, _) = write(&on_disk);
-    assert!(archive == expected, "the archive changed");
-    assert!(archive == roomy, "the archive changed with the budget");
-    ArchiveReader::read_owned(archive)
-        .unwrap()
-        .test(None)
-        .unwrap();
-}
-
-#[test]
 fn volume_sets_spool_small_members_in_memory() {
     let root = scratch::case("memory-spools-volumes");
     let password = cfg!(feature = "encryption").then(|| b"secret".to_vec());
@@ -230,7 +171,7 @@ fn volume_sets_spool_small_members_in_memory() {
     small_members(&mut builder);
     let in_memory = WriterResources::default().with_temp_dir(&*root);
     // A managed allocation ceiling starts every spool on disk.
-    let on_disk = in_memory.clone().with_max_memory_bytes(u64::MAX / 2);
+    let on_disk = in_memory.clone().with_memory_limit(u64::MAX / 2);
     for (resources, spools_on_disk) in [(in_memory, false), (on_disk, true)] {
         let saw_file = Arc::new(AtomicBool::new(false));
         let progress = {

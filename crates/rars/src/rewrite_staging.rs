@@ -435,7 +435,7 @@ mod native {
                 pass: 1,
             })?;
         }
-        let resources = WriterResources::new(0).with_temp_dir(&staging.directory);
+        let resources = WriterResources::budgeting(0).with_temp_dir(&staging.directory);
         let used = delivery.map_or_else(
             || Arc::new(AtomicU64::new(0)),
             |delivery| delivery.used().clone(),
@@ -607,7 +607,7 @@ mod native {
         #[test]
         fn runtime_limit_counts_all_sinks_and_refuses_before_writing() {
             let root = crate::scratch::case("rewrite-runtime-limit");
-            let resources = WriterResources::new(0).with_temp_dir(&*root);
+            let resources = WriterResources::budgeting(0).with_temp_dir(&*root);
             let used = Arc::new(AtomicU64::new(0));
             let make_sink = || Sink {
                 spool: Rc::new(RefCell::new(Spool::create(&resources).unwrap())),
@@ -633,7 +633,7 @@ mod native {
         #[test]
         fn spool_write_failure_releases_the_provisional_staging_charge() {
             let root = crate::scratch::case("rewrite-spool-write-failure");
-            let resources = WriterResources::new(0).with_temp_dir(&*root);
+            let resources = WriterResources::budgeting(0).with_temp_dir(&*root);
             let used = Arc::new(AtomicU64::new(0));
             let mut sink = Sink {
                 spool: Rc::new(RefCell::new(Spool::create_on_disk(&resources).unwrap())),

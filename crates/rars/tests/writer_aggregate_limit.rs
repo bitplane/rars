@@ -38,7 +38,7 @@ fn aggregate_limit_preserves_output_and_releases_execution_owners() {
             let expected = builder.to_bytes().unwrap();
             let resources = WriterResources::default()
                 .with_temp_dir(&*root)
-                .with_max_memory_bytes(256 << 20);
+                .with_memory_limit(256 << 20);
             for _ in 0..2 {
                 let output = builder.to_output(&resources, None).unwrap();
                 assert_eq!(output.as_bytes(), expected);
@@ -63,7 +63,7 @@ fn failed_writes_release_the_group_and_preserve_published_files() {
     std::fs::write(&path, b"original").unwrap();
     let resources = WriterResources::default()
         .with_temp_dir(&*root)
-        .with_max_memory_bytes(1024);
+        .with_memory_limit(1024);
     for _ in 0..3 {
         let error = builder(ArchiveVersion::Rar50)
             .write_to_path_with_resources(&path, &resources, None)
@@ -81,7 +81,7 @@ fn retained_volumes_count_until_copy_and_handoff() {
     let builder = builder(ArchiveVersion::Rar50).volume_size(Some(2048));
     let expected = builder.build_volumes(None).unwrap();
     let resources = WriterResources::default()
-        .with_max_memory_bytes(16 << 20)
+        .with_memory_limit(16 << 20)
         .with_temp_dir(&*root);
     let output = builder.to_volume_output(&resources, None).unwrap();
     let retained = resources.managed_memory_in_use();
@@ -107,40 +107,6 @@ fn retained_volumes_count_until_copy_and_handoff() {
 }
 
 #[test]
-fn legacy_families_refuse_before_emission_even_with_zero_budget() {
-    for version in [
-        ArchiveVersion::Rar13,
-        ArchiveVersion::Rar14,
-        ArchiveVersion::Rar15,
-        ArchiveVersion::Rar20,
-        ArchiveVersion::Rar29,
-        ArchiveVersion::Rar30,
-        ArchiveVersion::Rar40,
-    ] {
-        let builder = builder(version);
-        for resources in [
-            WriterResources::default().with_max_memory_bytes(0),
-            WriterResources::default().with_max_preparation_bytes(0),
-        ] {
-            let mut bytes = Vec::new();
-            let error = builder.write_to(&mut bytes, &resources, None).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::UnsupportedFeature);
-            assert!(bytes.is_empty());
-            assert_eq!(
-                builder
-                    .clone()
-                    .volume_size(Some(2048))
-                    .build_volumes_with_resources(&resources, None)
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::UnsupportedFeature
-            );
-            assert_eq!(resources.managed_memory_in_use(), 0);
-        }
-    }
-}
-
-#[test]
 #[cfg(feature = "encryption")]
 fn managed_builder_handles_encrypted_file_comment_and_releases_its_charge() {
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
@@ -156,7 +122,7 @@ fn managed_builder_handles_encrypted_file_comment_and_releases_its_charge() {
 
     let root = scratch::case("aggregate-managed-builder");
     let resources = WriterResources::default()
-        .with_max_memory_bytes(16 << 20)
+        .with_memory_limit(16 << 20)
         .with_temp_dir(&*root);
     let output = builder.to_output(&resources, None).unwrap();
     assert!(resources.managed_memory_in_use() >= output.as_bytes().len() as u64);
@@ -168,4 +134,25 @@ fn managed_builder_handles_encrypted_file_comment_and_releases_its_charge() {
     drop(archive);
     drop(output);
     assert_eq!(resources.managed_memory_in_use(), 0);
+}
+
+#[test]
+fn earlier_formats_schedule_by_the_limit_and_are_not_refused() {
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar30,
+        ArchiveVersion::Rar40,
+    ] {
+        let builder = builder(version);
+        let resources = WriterResources::default().with_memory_limit(1);
+        assert_eq!(
+            builder.to_bytes_with_resources(&resources, None).unwrap(),
+            builder.to_bytes().unwrap(),
+            "{version}"
+        );
+    }
 }

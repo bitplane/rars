@@ -89,7 +89,7 @@ impl std::fmt::Display for Error {
             ),
             Self::WorkspaceLimitExceeded(details) => {
                 write!(f,
-                "codec workspace limit {} bytes exceeded (requires {}; {} bytes already in use)",
+                "memory limit of {} bytes exceeded (requires {}; {} bytes already in use)",
                 details.limit, details.required, details.used)
             }
             Self::Io(error) => write!(f, "{error}"),
