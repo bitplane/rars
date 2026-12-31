@@ -1,10 +1,13 @@
 use super::volumes::{walk_selected_volumes, walk_volumes, Segment, VolumeSet, Volumes};
 use super::{restore_output_metadata, ExtractEngine, Warning};
-use crate::extract_dir::{ExtractedDir, SkippedLink};
+use crate::extract_dir::{ExtractError, ExtractedDir, SkippedLink};
+use crate::extraction_control::PasswordProof;
+use crate::member::Place;
 use crate::member_batches::Settles;
 use crate::output_links::{MakeLink, OpenOutput, Select, Settled};
 use crate::output_staging::OverwritePolicy;
 use crate::ExtractedLink;
+use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
@@ -33,6 +36,7 @@ pub struct DirExtraction<'a> {
     skipped_links: Arc<Mutex<Vec<SkippedLink>>>,
     /// Under `Always`: a member that replaced an earlier one is listed once.
     listed_once: bool,
+    drops_broken: bool,
     /// Asked for the member a hard link or file copy names, which this run may not extract itself.
     #[cfg(any(unix, windows))]
     link_target: Option<Box<LinkTarget>>,
@@ -85,6 +89,7 @@ impl<'a> DirExtraction<'a> {
             engine,
             skipped_links,
             listed_once: mode.overwrite == OverwritePolicy::Always,
+            drops_broken: false,
             #[cfg(any(unix, windows))]
             link_target: None,
         }
@@ -98,6 +103,11 @@ impl<'a> DirExtraction<'a> {
     /// See [`ExtractEngine::fail_refused_names_alone`]. For a run with a member error handler.
     pub fn fail_refused_names_alone(&mut self) {
         self.engine.fail_refused_names_alone();
+    }
+
+    /// Keeps nothing of a member that failed, even of a salvaged one.
+    pub(crate) fn drop_broken(&mut self) {
+        self.drops_broken = true;
     }
 
     /// The engine, to say how this run fits in with what is outside it.
@@ -118,7 +128,7 @@ impl<'a> DirExtraction<'a> {
 
     /// Members verified before a failure stay published, with their times and modes, and are
     /// reported with the error; the rest never reach their destinations.
-    pub fn finish(mut self, result: crate::Result<()>) -> Result<ExtractedDir, Stopped> {
+    pub fn finish(mut self, result: crate::Result<()>) -> Result<ExtractedDir, ExtractError> {
         let mut refused_metadata = Vec::new();
         let (ended, result) = match result.and_then(|()| self.engine.queued_failure()) {
             Err(error) => {
@@ -149,7 +159,7 @@ impl<'a> DirExtraction<'a> {
                     paths.push(path);
                 }
             }
-            return Err(Stopped {
+            return Err(ExtractError {
                 error,
                 written: paths,
             });
@@ -166,14 +176,6 @@ impl<'a> DirExtraction<'a> {
             refused_metadata,
         })
     }
-}
-
-/// An extraction that failed or was cancelled, and what it left on disk.
-#[derive(Debug)]
-pub struct Stopped {
-    pub error: crate::Error,
-    /// Listed as [`ExtractedDir::paths`] is, then the in-place outputs that never verified and were kept.
-    pub written: Vec<std::path::PathBuf>,
 }
 
 /// Where [`extract_archive`] writes: [`DirExtraction`], or a wrapper around an engine.
@@ -203,7 +205,7 @@ impl Outputs for DirExtraction<'_> {
         // One broken as well as refused by name has nothing to keep.
         let keeps = match outcome {
             Settled::Verified => true,
-            Settled::KeptBroken => !self.engine.next_refused_name(),
+            Settled::KeptBroken => !self.drops_broken && !self.engine.next_refused_name(),
             Settled::Failed => false,
         };
         self.engine.settle(keeps).map(drop)
@@ -278,7 +280,14 @@ pub fn extract_volumes(
 ) -> crate::Result<()> {
     if let Some(volumes) = set.opened() {
         if let Some(segments) = super::volumes::segments(volumes, &read) {
-            return extract_segments(volumes, segments, read, outputs);
+            return extract_segments(volumes, segments, read, outputs, |read, at, open, link| {
+                let run = crate::volume_extract::VolumeSelection {
+                    volume: at.volume,
+                    first_file: at.file,
+                    members: 1,
+                };
+                walk_run(volumes, &mut std::iter::empty(), run, read, open, link)
+            });
         }
     }
     settle_volumes(read, outputs, |read, open, link| {
@@ -318,6 +327,7 @@ pub(crate) fn extract_volume_runs(
     extract_run(volumes, arriving, last, read, outputs)
 }
 
+#[cfg(any(unix, windows))]
 fn extract_run(
     volumes: &[crate::ParsedFile],
     arriving: &mut (dyn Iterator<Item = crate::Result<crate::ParsedFile>> + Send),
@@ -326,41 +336,76 @@ fn extract_run(
     outputs: &Mutex<impl Outputs + Send>,
 ) -> crate::Result<()> {
     settle_volumes(read, outputs, |read, open, link| {
-        let (first, later) = volumes[run.volume..]
-            .split_first()
-            .ok_or(crate::Error::InvalidHeader("volume set is empty"))?;
-        first.extract_volume_feed(
-            later.iter().cloned().map(Ok).chain(arriving),
-            read,
-            open,
-            crate::extraction_links::Links::Emit(link),
-            None,
-            crate::volume_extract::VolumeInput::Selected(run),
-        )
+        walk_run(volumes, arriving, run, read, open, link)
     })
 }
 
-fn extract_segments(
+fn walk_run(
     volumes: &[crate::ParsedFile],
+    arriving: &mut (dyn Iterator<Item = crate::Result<crate::ParsedFile>> + Send),
+    run: crate::volume_extract::VolumeSelection,
+    read: crate::ArchiveReadOptions<'_>,
+    open: &mut OpenOutput<'_>,
+    link: &mut MakeLink<'_>,
+) -> crate::Result<()> {
+    let (first, later) = volumes[run.volume..]
+        .split_first()
+        .ok_or(crate::Error::InvalidHeader("volume set is empty"))?;
+    first.extract_volume_feed(
+        later.iter().cloned().map(Ok).chain(arriving),
+        read,
+        open,
+        crate::extraction_links::Links::Emit(link),
+        None,
+        crate::volume_extract::VolumeInput::Selected(run),
+    )
+}
+
+/// `walk_split` reads the one member at a place, which goes on into later volumes.
+pub(crate) fn extract_segments<V: Borrow<crate::ParsedFile>>(
+    volumes: &[V],
     segments: Vec<Segment>,
     read: crate::ArchiveReadOptions<'_>,
     outputs: &Mutex<impl Outputs + Send>,
+    walk_split: impl Fn(
+        crate::ArchiveReadOptions<'_>,
+        &Place,
+        &mut OpenOutput<'_>,
+        &mut MakeLink<'_>,
+    ) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let outputs = &Mutex::new(PublishInline(outputs));
+    // One walk would know the password by what it opened in the volumes before.
+    let proof = PasswordProof::default();
+    let read = crate::ArchiveReadOptions {
+        password_proof: Some(&proof),
+        ..read
+    };
     for segment in segments {
-        match segment {
-            Segment::Whole(archive) => extract_archive(&archive, read, None, outputs)?,
-            Segment::Split { volume, file } => extract_run(
-                volumes,
-                &mut std::iter::empty(),
-                crate::volume_extract::VolumeSelection {
-                    volume,
-                    first_file: file,
-                    members: 1,
-                },
-                read,
-                outputs,
-            )?,
+        let (Segment::Whole(_, first) | Segment::Split(first)) = &segment;
+        proof.seek(&read, read.member_errors.is_some(), |password| {
+            let volume = volumes[first.volume].borrow();
+            volume.drivers().password_fits(password, &read)
+        });
+        match &segment {
+            Segment::Whole(archive, first) => {
+                let handler = |member: &crate::ArchiveMember, error: &crate::Error| {
+                    let at = member.index();
+                    let member = member.clone();
+                    let member = member.at(first.index + at, first.volume, first.file + at);
+                    let caller = read.member_errors.expect("installed only over a handler");
+                    (caller.0)(&member, error)
+                };
+                read.volume_started(first.volume);
+                let read = read
+                    .tracked_from(first.index)
+                    .wrapping_member_errors(&handler);
+                extract_archive(archive, read, None, outputs)
+                    .map_err(|error| error.in_member_volume(first.volume))?;
+            }
+            Segment::Split(at) => settle_volumes(read, outputs, |read, open, link| {
+                walk_split(read, at, open, link)
+            })?,
         }
     }
     Ok(())
@@ -407,7 +452,7 @@ impl<O: Outputs> Outputs for PublishInline<'_, O> {
     }
 }
 
-fn settle_volumes(
+pub(crate) fn settle_volumes(
     read: crate::ArchiveReadOptions<'_>,
     outputs: &Mutex<impl Outputs + Send>,
     walk: impl for<'r> FnOnce(

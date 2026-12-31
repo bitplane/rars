@@ -1,7 +1,7 @@
 #![cfg(feature = "write")]
 
 use crate::data::half_noise;
-use crate::scratch::{self, Scratch};
+use crate::scratch;
 use crate::sinks::SyncCapture;
 
 use rars::rar15_40::{write_volumes_to, CollectedVolumes, EntrySource, StreamingEntry};
@@ -12,25 +12,25 @@ use rars::{
     WriterResources,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-type Member = (Vec<u8>, Vec<u8>);
+pub(crate) type Member = (Vec<u8>, Vec<u8>);
 
 // Sizes that leave some members inside one volume and split others over several.
 const SIZES: [usize; 9] = [300, 9_000, 120, 2_500, 40, 14_000, 700, 3_000, 90];
 
-struct Set {
-    label: String,
-    solid: bool,
-    members: Vec<Member>,
-    volumes: Vec<Vec<u8>>,
+pub(crate) struct Set {
+    pub(crate) label: String,
+    pub(crate) solid: bool,
+    pub(crate) members: Vec<Member>,
+    pub(crate) volumes: Vec<Vec<u8>>,
     // The volumes each member lies in.
-    spans: Vec<std::ops::Range<usize>>,
+    pub(crate) spans: Vec<std::ops::Range<usize>>,
 }
 
-fn members(sizes: &[usize]) -> Vec<Member> {
+pub(crate) fn members(sizes: &[usize]) -> Vec<Member> {
     sizes
         .iter()
         .enumerate()
@@ -44,7 +44,7 @@ fn members(sizes: &[usize]) -> Vec<Member> {
         .collect()
 }
 
-fn set(version: ArchiveVersion, stored: bool, solid: bool) -> Set {
+pub(crate) fn set(version: ArchiveVersion, stored: bool, solid: bool) -> Set {
     // RAR 1.4 volumes hold one member, split across all of them.
     let sizes: &[usize] = match version {
         ArchiveVersion::Rar13 => &[20_000],
@@ -131,7 +131,7 @@ fn set_with_a_clean_break(version: ArchiveVersion) -> Set {
         .unwrap_or_else(|| panic!("{version:?}: no size ends the volume"))
 }
 
-fn plain_sets() -> Vec<Set> {
+pub(crate) fn plain_sets() -> Vec<Set> {
     let mut sets = vec![set(ArchiveVersion::Rar13, true, false)];
     for version in [
         ArchiveVersion::Rar15,
@@ -144,7 +144,7 @@ fn plain_sets() -> Vec<Set> {
     sets
 }
 
-fn solid_sets() -> Vec<Set> {
+pub(crate) fn solid_sets() -> Vec<Set> {
     [
         ArchiveVersion::Rar15,
         ArchiveVersion::Rar20,
@@ -156,7 +156,7 @@ fn solid_sets() -> Vec<Set> {
 }
 
 impl Set {
-    fn paths(&self, dir: &Scratch) -> Vec<PathBuf> {
+    fn paths(&self, dir: &Path) -> Vec<PathBuf> {
         let first = ArchiveReader::read(&self.volumes[0]).unwrap();
         let name = match first.volume_naming() {
             rars::volume_name::VolumeNaming::Part => "set.part1.rar",
@@ -167,7 +167,7 @@ impl Set {
             .collect()
     }
 
-    fn write(&self, dir: &Scratch, there: std::ops::Range<usize>) -> Vec<PathBuf> {
+    pub(crate) fn write(&self, dir: &Path, there: std::ops::Range<usize>) -> Vec<PathBuf> {
         let paths = self.paths(dir);
         for index in there {
             std::fs::write(&paths[index], &self.volumes[index]).unwrap();
@@ -294,7 +294,7 @@ fn is_unread_solid<T>(result: rars::Result<T>) -> bool {
     matches!(result, Err(error) if *error.root_cause() == Error::SolidVolumesNotRead)
 }
 
-fn later(volumes: &[Vec<u8>]) -> Vec<rars::Result<Input>> {
+pub(crate) fn later(volumes: &[Vec<u8>]) -> Vec<rars::Result<Input>> {
     volumes[1..]
         .iter()
         .map(|bytes| Ok(Input::from(bytes.clone())))
@@ -946,7 +946,7 @@ fn a_solid_set_without_its_earlier_volumes_says_so_before_decoding() {
     }
 }
 
-fn single(members: &[(&[u8], &[u8])], version: ArchiveVersion) -> Vec<u8> {
+pub(crate) fn single(members: &[(&[u8], &[u8])], version: ArchiveVersion) -> Vec<u8> {
     let mut builder = Builder::new(version)
         .store(true)
         .allow_duplicate_names(true);

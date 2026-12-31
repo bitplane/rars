@@ -123,13 +123,15 @@ pub mod publish;
 #[doc(hidden)]
 pub mod publish_queue;
 mod read_control;
+mod read_progress;
 #[doc(hidden)]
 pub mod read_session;
 pub use read_control::ReadCancellation;
+pub use read_progress::{MemberOutcome, ReadProgress, ReadProgressEvent};
 mod extract_dir;
 pub use extract_dir::{
-    extract_volumes_to_dir, ExtractDirOptions, ExtractedDir, MetadataKind, RefusedMetadata,
-    SkippedLink, SymlinkPolicy,
+    extract_volumes_to_dir, ExtractDirOptions, ExtractError, ExtractOptions, ExtractedDir,
+    MetadataKind, RefusedMetadata, SkippedLink, SymlinkPolicy,
 };
 mod extraction_control;
 mod extraction_links;
@@ -412,6 +414,10 @@ pub struct ArchiveReadOptions<'a> {
     pub(crate) member_errors: Option<extraction_control::MemberErrorHandler<'a>>,
     /// Set by [`Self::with_member_verified`].
     pub(crate) member_verified: Option<extraction_control::MemberVerified<'a>>,
+    /// Shared by the parts of a set that are extracted one after another.
+    pub(crate) password_proof: Option<&'a extraction_control::PasswordProof>,
+    /// Set for a call that reports its progress.
+    pub(crate) tracking: Option<read_progress::Tracking<'a>>,
     /// Fail a RAR 5 member the password doesn't open before its output is
     /// opened: opening it in place would already have emptied the file there.
     pub(crate) password_before_open: bool,
@@ -607,6 +613,17 @@ impl<'a> ArchiveReadOptions<'a> {
         self
     }
 
+    /// Has `handler` asked in place of the caller's, where the caller gave one.
+    pub(crate) fn wrapping_member_errors<F>(self, handler: &'a F) -> Self
+    where
+        F: Fn(&ArchiveMember, &Error) -> Result<ExtractionErrorAction> + Sync,
+    {
+        match self.member_errors {
+            Some(_) => self.with_member_error_handler(handler),
+            None => self,
+        }
+    }
+
     pub(crate) fn tell_verified(&self) -> Result<()> {
         self.member_verified
             .map_or(Ok(()), |verified| (verified.0)())
@@ -794,11 +811,8 @@ impl ArchiveMember {
 
     pub(crate) fn at(mut self, index: usize, volume: usize, file: usize) -> Self {
         self.place = member::Place {
-            index,
-            volume,
-            last_volume: volume,
-            file,
-            archive: None,
+            size_unknown: self.place.size_unknown,
+            ..member::Place::new(index, volume, file)
         };
         self
     }
@@ -2083,7 +2097,10 @@ fn rar15_40_member(file: &rar15_40::FileHeader) -> ArchiveMember {
             extended_times: file.ext_time.clone(),
             has_file_comment: file.has_file_comment(),
         },
-        place: Default::default(),
+        place: member::Place {
+            size_unknown: file.known_unp_size().is_none(),
+            ..Default::default()
+        },
     }
 }
 
@@ -2113,7 +2130,10 @@ fn rar50_member(file: &rar50::FileHeader) -> ArchiveMember {
             redirection: file.redirection.clone(),
             file_times: file.file_times,
         },
-        place: Default::default(),
+        place: member::Place {
+            size_unknown: file.known_unpacked_size().is_none(),
+            ..Default::default()
+        },
     }
 }
 
@@ -2439,14 +2459,16 @@ pub(crate) fn extract_volumes_impl(
 }
 
 /// The set's first volume, once the set is known not to be empty, mixed or out of order.
-pub(crate) fn check_volume_set(archives: &[ParsedFile]) -> Result<&ParsedFile> {
-    let Some(first) = archives.first() else {
+pub(crate) fn check_volume_set<V: std::borrow::Borrow<ParsedFile>>(
+    archives: &[V],
+) -> Result<&ParsedFile> {
+    let Some(first) = archives.first().map(V::borrow) else {
         return Err(Error::InvalidHeader("volume set is empty"));
     };
     volume_order::check_set(archives)?;
     if archives
         .iter()
-        .any(|archive| archive.family() != first.family())
+        .any(|archive| archive.borrow().family() != first.family())
     {
         return Err(Error::InvalidHeader("mixed archive families in volume set"));
     }
@@ -2534,6 +2556,7 @@ pub fn volume_members(archives: &[ParsedFile]) -> Result<Vec<ArchiveMember>> {
 /// and a RAR5 one may leave its size unknown.
 pub(crate) fn take_whole_member_checks(merged: &mut ArchiveMember, last: ArchiveMember) {
     merged.meta.unpacked_size = last.meta.unpacked_size;
+    merged.place.size_unknown = last.place.size_unknown;
     match (&mut merged.detail, last.detail) {
         (
             ArchiveMemberDetail::Rar13 { file_checksum, .. },

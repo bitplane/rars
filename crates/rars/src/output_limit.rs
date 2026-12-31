@@ -56,6 +56,10 @@ impl OutputBudget {
         self.skip_limit.is_some()
     }
 
+    pub(crate) fn is_discarding(&self) -> bool {
+        self.discarding
+    }
+
     /// Sets whether the next member is decoded only to be discarded.
     pub(crate) fn set_discarding(&mut self, discarding: bool) {
         self.discarding = discarding && self.can_discard();

@@ -1,7 +1,7 @@
 use crate::version::{ArchiveFamily, ArchiveVersion};
 use std::sync::Arc;
 
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Stable error categories for callers and language bindings. Context wrappers
 /// do not change the category; display text remains a diagnostic, not a protocol.

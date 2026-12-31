@@ -6,6 +6,7 @@ use crate::extraction_links::Links;
 use crate::member_batches::{extract_member, Family, OpenOn, Sequential};
 use crate::output_limit::{LimitedWriter, OutputBudget};
 use crate::rar50::blake2sp;
+use crate::read_progress::Counted;
 use crate::source::{ArchiveSource, RangeReader};
 use std::io::{Read, Result, Write};
 use std::ops::Range;
@@ -405,6 +406,11 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         self.options
     }
 
+    /// Says which member the split one extracted next is.
+    fn at_member(&mut self, index: usize) {
+        self.options = self.options.at_member(index);
+    }
+
     /// Where the volume handed out last has the member at `index` of those handed out with it.
     fn place(&self, index: usize) -> FragmentPlace {
         let volume = self.current_index();
@@ -433,6 +439,7 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         let volume = volume.map_err(|error| error.in_volume(self.index))?;
         self.index += 1;
         if let Some(volume) = &volume {
+            self.options.volume_started(self.index - 1);
             let number = volume.volume_number();
             match &mut self.order {
                 None => self.order = Some(crate::volume_order::VolumeOrder::starting(number)),
@@ -562,7 +569,8 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
     }
     let mut next_member = feed.rules.first_member;
     let mut at_start = true;
-    let proof = PasswordProof::default();
+    let own = PasswordProof::default();
+    let proof = options.password_proof.unwrap_or(&own);
     loop {
         proof.seek(&options, options.member_errors.is_some(), |password| {
             volume.password_fits(password, &options)
@@ -605,6 +613,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                 Some(ExtractionDecision::Extract(writer)) => Some(writer),
                 None => None,
             };
+            options.member_started(member, links.mode(), budget.is_discarding());
             if F::is_split(file) {
                 volume.check_split(file, &options)?;
             }
@@ -618,12 +627,13 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                 let name = F::member(file).meta.name;
                 let error = crate::Error::MissingVolume.at_entry(name, "decoding");
                 goes_on = F::is_split_after(file);
-                Some(finish_split_member(options, member, solid, &proof, error)?)
+                Some(finish_split_member(options, member, solid, proof, error)?)
             } else if F::is_split_after(file) {
                 let mut open = |meta: &F::Meta| match selected.take() {
                     Some(writer) => Ok(writer),
                     None => open(meta),
                 };
+                feed.at_member(member_index);
                 let extracted = volume.extract_split(
                     file,
                     feed,
@@ -646,6 +656,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                 match told {
                     Ok(last) => {
                         proof.verified(&options, member);
+                        options.member_ended(member, crate::MemberOutcome::Verified);
                         resume = Some(last);
                         break;
                     }
@@ -657,7 +668,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                         last: Some(last),
                     }) => {
                         resume = Some(*last);
-                        Some(finish_split_member(options, member, solid, &proof, error)?)
+                        Some(finish_split_member(options, member, solid, proof, error)?)
                     }
                 }
             } else {
@@ -667,7 +678,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                 let result = extract_member(
                     &volume,
                     file,
-                    options,
+                    options.at_member(member_index),
                     &mut budget,
                     &mut session,
                     &mut links,
@@ -675,7 +686,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     open,
                 );
                 let result = tell_selector(&mut selector, result);
-                finish_member(&mut None, options, member, solid, &proof, result)?
+                finish_member(&mut None, options, member, solid, proof, result)?
             };
             match resumed {
                 Some(Resume::Fresh) => {
@@ -898,8 +909,9 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         budget: &mut OutputBudget,
         name: &[u8],
         writer: W,
-        work: impl FnOnce(&mut Self, &mut LimitedWriter<'_, W>) -> crate::Result<()>,
+        work: impl FnOnce(&mut Self, &mut LimitedWriter<'_, Counted<'o, W>>) -> crate::Result<()>,
     ) -> crate::Result<()> {
+        let writer = self.options.counted(writer);
         budget.run(name, writer, |writer| {
             work(self, writer).map_err(|error| self.explain(name, error))
         })

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 const NAME: &[u8] = b"data.txt";
 
 /// One member split across every volume of the set.
-fn build_set(version: ArchiveVersion, stored: bool, data: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn build_set(version: ArchiveVersion, stored: bool, data: &[u8]) -> Vec<Vec<u8>> {
     let mut builder = Builder::new(version).store(stored).volume_size(Some(4096));
     builder
         .add_bytes(NAME.to_vec(), data.to_vec(), None, None)
@@ -130,7 +130,7 @@ fn set_rar5_size(volume: &mut Vec<u8>, start: usize, size: Size) {
 
 /// Patches the set as `rar -si` writes it: every fragment that runs on has
 /// an unknown size.
-fn from_stdin(mut volumes: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+pub(crate) fn from_stdin(mut volumes: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let last = volumes.len() - 1;
     for volume in &mut volumes[..last] {
         set_size(volume, Size::Unknown);
@@ -160,7 +160,7 @@ fn extract(archives: &[ParsedFile]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     Ok(outputs)
 }
 
-fn cases() -> impl Iterator<Item = (ArchiveVersion, bool)> {
+pub(crate) fn cases() -> impl Iterator<Item = (ArchiveVersion, bool)> {
     [ArchiveVersion::Rar29, ArchiveVersion::Rar50]
         .into_iter()
         .flat_map(|version| [true, false].map(|stored| (version, stored)))

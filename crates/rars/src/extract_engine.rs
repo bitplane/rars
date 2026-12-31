@@ -12,8 +12,8 @@ use crate::output_staging::{ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
 pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
-    Stopped,
 };
+pub(crate) use dir::{extract_segments, settle_volumes};
 #[cfg(any(unix, windows))]
 pub(crate) use dir::{extract_volume_runs, LinkTarget};
 #[cfg(any(unix, windows))]
@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+pub(crate) use volumes::segments;
 pub use volumes::{
     walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSet, Volumes,
 };

@@ -136,6 +136,189 @@ impl<'a> ExtractDirOptions<'a> {
     }
 }
 
+/// How [`Archive::extract_all`](crate::Archive::extract_all) and
+/// [`Archive::extract`](crate::Archive::extract) write.
+///
+/// The password, limits, cancellation, error handler and progress are
+/// [`ReadOptions`](crate::ReadOptions).
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractOptions<'a> {
+    pub(crate) overwrite: OverwritePolicy,
+    pub(crate) members: Option<&'a [usize]>,
+    pub(crate) flatten: bool,
+    pub(crate) in_place: bool,
+    pub(crate) keep_broken: bool,
+    pub(crate) restore_times: bool,
+    pub(crate) restore_modes: bool,
+    pub(crate) symlinks: SymlinkPolicy,
+    pub(crate) mark_of_the_web: crate::MarkOfTheWeb,
+}
+
+impl Default for ExtractOptions<'_> {
+    fn default() -> Self {
+        Self {
+            overwrite: OverwritePolicy::Never,
+            members: None,
+            flatten: false,
+            in_place: false,
+            keep_broken: false,
+            restore_times: true,
+            restore_modes: true,
+            symlinks: SymlinkPolicy::Inside,
+            mark_of_the_web: crate::MarkOfTheWeb::default(),
+        }
+    }
+}
+
+impl<'a> ExtractOptions<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// What to do with a file already at a destination, whether it was there
+    /// before or an earlier member of the same name was written to it.
+    /// [`OverwritePolicy::Never`] unless set.
+    #[must_use]
+    pub fn overwrite(mut self, overwrite: OverwritePolicy) -> Self {
+        self.overwrite = overwrite;
+        self
+    }
+
+    /// Extracts only the members with these [indices](crate::ArchiveMember::index),
+    /// in archive order however they are listed.
+    ///
+    /// The set is listed first, as by [`Archive::members`](crate::Archive::members),
+    /// and then read only as far as the last of them. In a solid archive the
+    /// members before it are decoded too. An index past the last member is
+    /// refused with [`Error::InvalidArgument`] before anything is written. When
+    /// volumes are [arriving](crate::Archive::arriving) it can't be told until
+    /// they end, and then fails with [`Error::MissingVolume`].
+    #[must_use]
+    pub fn members(mut self, indices: &'a [usize]) -> Self {
+        self.members = Some(indices);
+        self
+    }
+
+    /// Writes every file straight into the directory under its base name, and
+    /// makes no directories. A symbolic link is made only when it points at a
+    /// bare name.
+    #[must_use]
+    pub fn flatten(mut self, flatten: bool) -> Self {
+        self.flatten = flatten;
+        self
+    }
+
+    /// Writes each file at its destination, rather than to private storage in
+    /// the directory from which it is moved once it verifies.
+    ///
+    /// An existing file keeps its identity and metadata, and the directory
+    /// needn't be writable. The file a failed member was being written to is
+    /// removed, even where it replaced one that was there. A link or special
+    /// file at a destination is still never written through, except that on
+    /// Windows a file's other hard links change with it.
+    #[must_use]
+    pub fn in_place(mut self, in_place: bool) -> Self {
+        self.in_place = in_place;
+        self
+    }
+
+    /// Keeps the file of each member that an
+    /// [error handler](crate::ReadOptions::on_member_error) carries on past,
+    /// under its own name and holding what was delivered of it, unless it
+    /// failed on its password.
+    ///
+    /// Refused with [`Error::InvalidArgument`] without that handler, which is
+    /// the only record of the files that are broken, or without
+    /// [`ReadOptions::salvage`](crate::ReadOptions::salvage).
+    #[must_use]
+    pub fn keep_broken(mut self, keep_broken: bool) -> Self {
+        self.keep_broken = keep_broken;
+        self
+    }
+
+    /// Whether each file and directory is given the modification time the
+    /// archive records, once extraction ends. On unless set. Symbolic links
+    /// keep their own times. One the file system refuses is listed in
+    /// [`ExtractedDir::refused_metadata`], as a refused mode is.
+    #[must_use]
+    pub fn restore_times(mut self, restore_times: bool) -> Self {
+        self.restore_times = restore_times;
+        self
+    }
+
+    /// Whether each file and directory is given the permissions the archive
+    /// records, on Unix. On unless set.
+    ///
+    /// A Unix mode is applied as stored, a directory's less the umask. A DOS
+    /// read-only file becomes `0o444`. Anything else keeps the default
+    /// permissions less the umask, as everything does with this off. Symbolic
+    /// links keep their own modes.
+    #[must_use]
+    pub fn restore_modes(mut self, restore_modes: bool) -> Self {
+        self.restore_modes = restore_modes;
+        self
+    }
+
+    /// Which symbolic links and junctions are made. [`SymlinkPolicy::Inside`]
+    /// unless set.
+    #[must_use]
+    pub fn symlinks(mut self, symlinks: SymlinkPolicy) -> Self {
+        self.symlinks = symlinks;
+        self
+    }
+
+    /// What of the archive's own Mark of the Web the files carry.
+    /// [`MarkOfTheWeb::Zone`](crate::MarkOfTheWeb::Zone) unless set. Only
+    /// Windows and macOS mark files; elsewhere this does nothing.
+    #[must_use]
+    pub fn mark_of_the_web(mut self, mark: crate::MarkOfTheWeb) -> Self {
+        self.mark_of_the_web = mark;
+        self
+    }
+}
+
+/// Why an extraction into a directory failed, and what it left there.
+///
+/// `?` turns it into an [`Error`] where `written` isn't needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExtractError {
+    pub error: Error,
+    /// The files, directories and links left on disk, listed as
+    /// [`ExtractedDir::paths`] is. They are whole, but for any that
+    /// [`ExtractOptions::keep_broken`] kept. With [`ExtractOptions::in_place`]
+    /// they are followed by any file that never verified and could not be
+    /// removed.
+    pub written: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for ExtractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ExtractError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+impl From<Error> for ExtractError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            written: Vec::new(),
+        }
+    }
+}
+
+impl From<ExtractError> for Error {
+    fn from(failed: ExtractError) -> Self {
+        failed.error
+    }
+}
+
 /// What [`ParsedFile::extract_to_dir`] or [`extract_volumes_to_dir`] wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -335,8 +518,30 @@ fn extract_into(
     options: &ExtractDirOptions<'_>,
     extract: impl FnOnce(ArchiveReadOptions<'_>, &Mutex<DirExtraction<'_>>) -> Result<()>,
 ) -> Result<ExtractedDir> {
-    options.read.check_cancelled()?;
-    let caller = options.read.member_errors;
+    let write = ExtractOptions {
+        overwrite: options.overwrite,
+        keep_broken: true,
+        restore_times: options.restore_times,
+        restore_modes: options.restore_modes,
+        symlinks: options.symlinks,
+        mark_of_the_web: options.motw,
+        ..ExtractOptions::default()
+    };
+    let hint = "; set ExtractDirOptions::overwrite to replace it or keep both";
+    write_into(dir, source, options.read, &write, hint, extract).map_err(Error::from)
+}
+
+/// `exists_hint` follows "`<path>` already exists", to name the option that allows it.
+pub(crate) fn write_into(
+    dir: &Path,
+    source: &ParsedFile,
+    read: ArchiveReadOptions<'_>,
+    options: &ExtractOptions<'_>,
+    exists_hint: &'static str,
+    extract: impl FnOnce(ArchiveReadOptions<'_>, &Mutex<DirExtraction<'_>>) -> Result<()>,
+) -> Result<ExtractedDir, ExtractError> {
+    read.check_cancelled()?;
+    let caller = read.member_errors;
     let handler = |member: &ArchiveMember, error: &Error| {
         let Some(caller) = caller else {
             return Ok(ExtractionErrorAction::Abort);
@@ -346,23 +551,23 @@ fn extract_into(
         }
         (caller.0)(member, error)
     };
-    let read = match caller {
-        Some(_) => options.read.with_member_error_handler(&handler),
-        None => options.read,
-    };
+    let read = read.wrapping_member_errors(&handler);
     let mode = DirMode {
         overwrite: options.overwrite,
-        in_place: false,
+        in_place: options.in_place,
         restore_times: options.restore_times,
         restore_modes: options.restore_modes,
         symlinks: options.symlinks,
-        flatten: false,
-        exists_hint: "; set ExtractDirOptions::overwrite to replace it or keep both",
+        flatten: options.flatten,
+        exists_hint,
     };
     let mut extraction = DirExtraction::new(dir, source.family(), read.legacy_name_encoding, mode);
-    extraction.mark_of_the_web(source, options.motw);
+    extraction.mark_of_the_web(source, options.mark_of_the_web);
     if caller.is_some() {
         extraction.fail_refused_names_alone();
+    }
+    if !options.keep_broken {
+        extraction.drop_broken();
     }
     let outputs = Mutex::new(extraction);
     let result = extract(read, &outputs);
@@ -370,5 +575,4 @@ fn extract_into(
         .into_inner()
         .expect("outputs lock poisoned")
         .finish(result)
-        .map_err(|stopped| stopped.error)
 }

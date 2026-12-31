@@ -52,6 +52,7 @@ use crate::error::{Error, Result};
 use crate::extraction_links::{LinkMode, Links};
 use crate::member_batches::{self, Plan};
 use crate::output_pipeline::{self, PipeError};
+use crate::read_progress::Counted;
 use crate::volume_extract::{LazyChain, VolumeFeed};
 use std::io::{Read, Write};
 use write_lane::Lane;
@@ -1193,7 +1194,7 @@ impl member_batches::Family for Archive {
         &self,
         file: &FileHeader,
         meta: &ExtractedEntryMeta,
-        writer: Box<dyn Write + Send>,
+        writer: Counted<'_, Box<dyn Write + Send>>,
         run: &member_batches::Run<'_>,
     ) -> Result<()> {
         write_opened_entry(self, file, meta, writer, run)
@@ -1202,6 +1203,7 @@ impl member_batches::Family for Archive {
     fn decode(
         &self,
         file: &FileHeader,
+        options: crate::ArchiveReadOptions<'_>,
         run: &member_batches::Run<'_>,
         allowance: &Allowance,
     ) -> Result<ParallelExtractedEntry> {
@@ -1209,7 +1211,7 @@ impl member_batches::Family for Archive {
             self,
             file,
             run.capacity,
-            run.options,
+            options,
             run.links,
             run.verification,
             allowance,
@@ -1373,7 +1375,7 @@ fn write_opened_entry(
     archive: &Archive,
     file: &FileHeader,
     meta: &ExtractedEntryMeta,
-    writer: Box<dyn Write + Send>,
+    writer: Counted<'_, Box<dyn Write + Send>>,
     run: &member_batches::Run<'_>,
 ) -> Result<()> {
     let (buffered_decode_limit, options, allowance) = (run.capacity, run.options, &run.allowance);
@@ -1441,6 +1443,7 @@ fn decode_parallel_entry(
         meta,
         |meta| &meta.name,
         verification,
+        &options,
         &mut budget,
         allowance,
         spares,
