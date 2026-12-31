@@ -337,6 +337,8 @@ class Cancelled(Exception):
 
 @final
 class ProgressEvent:
+    """What a `progress` callback is given. It is called on the thread that made the call,
+    while decoding waits, and must not read an archive itself."""
     @property
     def phase(self) -> ProgressPhase: ...
     @property

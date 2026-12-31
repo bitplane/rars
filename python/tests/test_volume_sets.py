@@ -361,3 +361,47 @@ def test_a_set_without_end_blocks_is_not_pulled_past_the_selected_member(tmp_pat
 
     with rars.RarFile(paths[0]) as archive:
         assert archive.read("large.bin", volumes=volumes()) == PAYLOAD
+
+
+@pytest.mark.parametrize("ending", ["missing", "damaged"])
+def test_extracting_members_never_meets_what_is_wrong_past_them(tmp_path, ending):
+    paths = write_mixed_set(tmp_path)
+    assert volume_ending(paths, "large.bin") < len(paths) - 1
+    if ending == "missing":
+        paths[-1].unlink()
+    else:
+        paths[-1].write_bytes(b"not a volume")
+    with rars.RarFile(paths[0]) as archive:
+        archive.extractall(tmp_path / "out", members=["large.bin", "head.txt"])
+        archive.extract("large.bin", tmp_path / "one")
+        assert archive.read("large.bin") == PAYLOAD
+    assert (tmp_path / "out" / "large.bin").read_bytes() == PAYLOAD
+    assert (tmp_path / "out" / "head.txt").read_bytes() == b"head"
+
+
+def test_detecting_an_encoding_asks_for_volumes_only_where_names_are_used(tmp_path):
+    paths = write_mixed_set(tmp_path)
+    detect = rars.ReadOptions(legacy_name_encoding="detect")
+
+    class Gone(Exception):
+        pass
+
+    def volumes():
+        raise Gone
+        yield
+
+    with rars.RarFile(paths[0]) as archive:
+        assert archive.read("head.txt", volumes=volumes(), options=detect) == b"head"
+        with pytest.raises(Gone) as raised:
+            archive.extract("head.txt", tmp_path / "out", volumes=volumes(), options=detect)
+    assert raised.value.written == []
+
+
+def test_volumes_that_cannot_be_used_still_say_what_was_written(tmp_path):
+    paths = write_mixed_set(tmp_path)
+    with pytest.raises(TypeError) as raised:
+        rars.RarFile(paths[0]).extractall(tmp_path / "out", volumes=42)
+    assert raised.value.written == []
+    with pytest.raises(ValueError, match="salvage=True") as raised:
+        rars.RarFile(paths[0], salvage=True).extractall(tmp_path / "out", volumes=paths[1:])
+    assert raised.value.written == []

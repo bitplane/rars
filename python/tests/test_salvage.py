@@ -439,3 +439,47 @@ def test_reading_a_member_in_a_later_volume_refuses_on_member_error(tmp_path):
     with pytest.raises(ValueError, match="later volume"):
         archive.read("tail.txt", on_member_error=print)
     assert archive.read("tail.txt") == b"tail"
+
+
+@pytest.mark.parametrize("format", FORMATS)
+def test_a_solid_set_that_begins_late_gives_what_still_decodes(tmp_path, format):
+    builder = rars.RarBuilder(version=format, solid=True, volume_size=4096)
+    members = {f"t{index}.txt": text(index, 9000) for index in range(5)}
+    for name, data in members.items():
+        builder.add_bytes(data, name)
+    paths = builder.write(tmp_path / "set.rar")
+    archive = rars.RarFile(paths[1], volumes=paths[2:], salvage=True)
+    names = archive.namelist()
+    assert names and archive.incomplete_members
+
+    failed = []
+    archive.extractall(tmp_path / "out", on_member_error=failed.append, keep_broken=True)
+    got = extracted(tmp_path / "out")
+    assert list(got) and set(got) <= set(names)
+    wrong = {name for name, data in got.items() if data != members[name]}
+    assert wrong <= {error.member for error in failed}
+
+
+@pytest.mark.parametrize("format", FORMATS)
+def test_a_salvaged_set_rewrites_the_members_it_has_whole(tmp_path, format):
+    builder = rars.RarBuilder(version=format, level=0, volume_size=4096)
+    for name, data in MEMBERS.items():
+        builder.add_bytes(data, name)
+    paths = builder.write(tmp_path / "set.rar")
+    paths[-1].unlink()
+    archive = rars.RarFile(paths[0], salvage=True)
+    names = archive.namelist()
+    assert names and archive.incomplete_members
+    rewritten = rars.RarFile(rars.RarBuilder.from_archive(archive, preserve=False).to_bytes())
+    assert rewritten.namelist() == names
+    assert rewritten.read_many(names) == [MEMBERS[name] for name in names]
+
+
+@pytest.mark.parametrize("format", ["rar29", "rar50"])
+def test_a_salvaged_set_that_opens_inside_an_encrypted_member_needs_a_password(tmp_path, format):
+    builder = rars.RarBuilder(version=format, level=0, volume_size=4096, password="secret")
+    builder.add_bytes(random.Random(1).randbytes(9000), "split.bin")
+    paths = builder.write(tmp_path / "set.rar")
+    archive = rars.RarFile(paths[0], salvage=True)
+    assert archive.needs_password
+    assert archive.getinfo("split.bin").file_size == 9000

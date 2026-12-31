@@ -123,3 +123,39 @@ def test_a_later_volume_rewrites_the_whole_set(tmp_path):
     paths = write_set(tmp_path)
     rewrite = rars.RarBuilder.from_archive(paths[1], preserve=False)
     assert rars.RarFile(rewrite.to_bytes()).read("large.bin") == LARGE
+
+
+@pytest.mark.parametrize("format, first", [("rar29", "set.rar"), ("rar50", "set.part1.rar")])
+def test_a_set_whose_start_is_missing_reads_on_from_the_volume_given(tmp_path, format, first):
+    builder = rars.RarBuilder(version=format, level=0, volume_size=4096)
+    members = {"cut.bin": LARGE[:6000], "whole.bin": LARGE[6000:12_000], "last.bin": b"last"}
+    for name, data in members.items():
+        builder.add_bytes(data, name)
+    paths = builder.write(tmp_path / first)
+    paths[0].unlink()
+    with rars.RarFile(paths[1]) as archive:
+        assert archive.namelist() == list(members)
+        assert archive.read("whole.bin") == members["whole.bin"]
+        assert archive.read("last.bin") == b"last"
+        # The volume missing is before the ones that have a number or a name here.
+        for read in [lambda: archive.read("cut.bin"), archive.testrar]:
+            with pytest.raises(rars.MissingVolume, match="cut.bin") as raised:
+                read()
+            assert raised.value.volume_index is None
+            assert raised.value.path is None
+        failed = []
+        written = archive.extractall(tmp_path / "out", on_member_error=failed.append)
+    assert [path.name for path in written] == ["whole.bin", "last.bin"]
+    assert [(type(error), error.member) for error in failed] == [(rars.MissingVolume, "cut.bin")]
+
+
+def test_a_solid_set_whose_start_is_missing_says_so(tmp_path):
+    builder = rars.RarBuilder(solid=True, volume_size=4096)
+    for name in ["a.bin", "b.bin"]:
+        builder.add_bytes(LARGE[:6000], name)
+    paths = builder.write(tmp_path / "set.part1.rar")
+    paths[0].unlink()
+    with rars.RarFile(paths[1]) as archive:
+        with pytest.raises(rars.MissingVolume, match="solid") as raised:
+            archive.testrar()
+    assert raised.value.volume_index is None
