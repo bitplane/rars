@@ -229,7 +229,7 @@ try {
       .add("late.txt", "late", { mtime, mode: 0o100200 })
       .bytes());
     const out = path.join(refusing, "out");
-    const names = ["dir", path.join("dir", "early.txt"), "late.txt"];
+    const names = [path.join("dir", "early.txt"), "late.txt"];
     assert.deepEqual(await archive.extractAll(out), names.map((name) => path.join(out, name)));
     assert.equal(await readFile(path.join(out, "dir", "early.txt"), "utf8"), "early");
     assert.equal(await readFile(path.join(out, "late.txt"), "utf8"), "late");
