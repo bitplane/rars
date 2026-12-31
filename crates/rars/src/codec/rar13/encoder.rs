@@ -380,7 +380,7 @@ impl Unpack15Encoder {
                 if self.options.stmode_literal_runs {
                     self.emit_stmode_literal_run(input, None, &mut pos, input.len(), false);
                 }
-                self.emit_stmode_exit();
+                self.emit_stmode_exit(false);
             }
         }
         std::mem::take(&mut self.bits).finish()
@@ -546,7 +546,7 @@ impl Unpack15Encoder {
                 return Ok(());
             }
             member.stmode_open = false;
-            self.emit_stmode_exit();
+            self.emit_stmode_exit(pos == input.len());
         }
         // Each flags group is planned on a copy of the adaptive state, then
         // coded for real once its flags byte is known.
@@ -658,7 +658,7 @@ impl Unpack15Encoder {
                     member.stmode_open = true;
                     break;
                 }
-                self.emit_stmode_exit();
+                self.emit_stmode_exit(pos == input.len());
             }
             if base + pos >= member.next_report {
                 if progress
@@ -1134,11 +1134,15 @@ impl Unpack15Encoder {
         cost.expect("distance codebooks represent every adaptive rank")
     }
 
-    fn emit_stmode_exit(&mut self) {
+    fn emit_stmode_exit(&mut self, member_ended: bool) {
         let (start_pos, dec_tab, pos_tab) = literal_codebook(self.avr_plc);
         emit_decode_num(&mut self.bits, 0, start_pos, dec_tab, pos_tab);
         self.bits.write_bits(1, 1);
-        self.num_huf = 0;
+        // A decoder stops at the member's last byte and never reads an exit
+        // after it, so its count carries on into the next solid member.
+        if !member_ended {
+            self.num_huf = 0;
+        }
     }
 
     fn init_huff(&mut self) {
