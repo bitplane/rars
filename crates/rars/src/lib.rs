@@ -46,9 +46,11 @@ mod volume_test_support;
 #[path = "../tests/support/read_errors.rs"]
 mod read_errors;
 
+mod archive;
 // Shared with the CLI and bindings; not part of the supported archive API.
 #[doc(hidden)]
 pub mod atomic64;
+pub use archive::{Archive, Input, MemberSink, ReadOptions, ReadSeek, Source, VolumeStart};
 #[cfg(feature = "write")]
 pub mod builder;
 #[doc(hidden)]
@@ -775,9 +777,51 @@ pub struct ArchiveMember {
     pub meta: ArchiveMemberMeta,
     /// Extra metadata that is meaningful only for one archive family.
     pub detail: ArchiveMemberDetail,
+    pub(crate) place: member::Place,
 }
 
 impl ArchiveMember {
+    /// Its position among the members of its [`Archive`], counting from 0.
+    /// Names can repeat, and this can't.
+    pub fn index(&self) -> usize {
+        self.place.index
+    }
+
+    /// The volume it starts in, counting the one the archive is read from as 0.
+    pub fn volume_index(&self) -> usize {
+        self.place.volume
+    }
+
+    pub(crate) fn at(mut self, index: usize, volume: usize, file: usize) -> Self {
+        self.place = member::Place {
+            index,
+            volume,
+            last_volume: volume,
+            file,
+            archive: None,
+        };
+        self
+    }
+
+    /// A listed member's header no longer says so once its fragments are put together.
+    pub(crate) fn runs_on(&self) -> bool {
+        self.meta.is_split_after || self.place.last_volume != self.place.volume
+    }
+
+    /// In an archive of one file.
+    pub(crate) fn numbered(self, index: usize) -> Self {
+        self.at(index, 0, index)
+    }
+
+    pub(crate) fn of(mut self, archive: &member::ArchiveId) -> Self {
+        self.place.archive = Some(archive.clone());
+        self
+    }
+
+    pub(crate) fn is_of(&self, archive: &member::ArchiveId) -> bool {
+        self.place.archive.as_ref() == Some(archive)
+    }
+
     /// The stored CRC-32 of the unpacked data. `None` for RAR 1.3/1.4, whose
     /// checksum is 16 bits, and for a RAR 5 member that stores only a BLAKE2sp
     /// hash.
@@ -1021,17 +1065,21 @@ pub enum ArchiveMemberHash {
 /// Lazy iterator returned by [`ParsedFile::members`].
 pub struct ArchiveMembers<'a> {
     inner: ArchiveMemberRefs<'a>,
+    next: usize,
 }
 
 impl Iterator for ArchiveMembers<'_> {
     type Item = ArchiveMember;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|member| member.to_owned())
+        self.nth(0)
     }
 
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        self.inner.nth(n).map(|member| member.to_owned())
+        let member = self.inner.nth(n)?;
+        let index = self.next + n;
+        self.next = index + 1;
+        Some(member.to_owned().numbered(index))
     }
 }
 
@@ -1308,6 +1356,7 @@ impl ParsedFile {
     pub fn members(&self) -> ArchiveMembers<'_> {
         ArchiveMembers {
             inner: self.member_refs(),
+            next: 0,
         }
     }
 
@@ -2001,6 +2050,7 @@ fn rar13_member(entry: &rar13::Entry) -> ArchiveMember {
             file_checksum: entry.header.file_crc,
             has_file_comment: entry.has_file_comment(),
         },
+        place: Default::default(),
     }
 }
 
@@ -2033,6 +2083,7 @@ fn rar15_40_member(file: &rar15_40::FileHeader) -> ArchiveMember {
             extended_times: file.ext_time.clone(),
             has_file_comment: file.has_file_comment(),
         },
+        place: Default::default(),
     }
 }
 
@@ -2062,6 +2113,7 @@ fn rar50_member(file: &rar50::FileHeader) -> ArchiveMember {
             redirection: file.redirection.clone(),
             file_times: file.file_times,
         },
+        place: Default::default(),
     }
 }
 

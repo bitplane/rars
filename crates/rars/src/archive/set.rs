@@ -1,0 +1,509 @@
+use super::input::{Input, Source};
+use super::options::{ReadOptions, VolumeStart};
+use crate::extraction_control::Selector;
+use crate::extraction_links::Links;
+use crate::member::{ArchiveId, Place};
+use crate::member_batches::OpenOn;
+use crate::partial_volumes::{find_incomplete_members, End};
+use crate::read_session::ReadSession;
+use crate::volume_extract::{
+    CutStart, FeedRules, FragmentPlace, SetFeed, VolumeInput, VolumeSelection,
+};
+use crate::volume_name::{self, VolumeNaming};
+use crate::volume_order::VolumeOrder;
+use crate::{
+    ArchiveMember, ArchiveReadOptions, Error, ExtractedEntryMeta, IncompleteMember, MissingPart,
+    ParsedFile, Result, VolumeMembers,
+};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+pub(super) type Later = Box<dyn Iterator<Item = Result<Input>> + Send>;
+
+/// Where the volumes after the first come from.
+enum Rest {
+    /// None are looked for: bytes and readers have no name to look beside.
+    Nowhere,
+    /// They were given with the first.
+    Given,
+    /// Named after this path, the first volume's.
+    Beside(PathBuf),
+}
+
+/// An archive's files, and what has been read of them so far.
+pub(super) struct VolumeSet {
+    pub(super) id: ArchiveId,
+    pub(super) start_volume: Arc<ParsedFile>,
+    pub(super) solid: bool,
+    rest: Rest,
+    start: VolumeStart,
+    salvage: bool,
+    /// Whether the set has volumes before `start_volume`, which are not read.
+    starts_late: bool,
+    /// The volumes after `start_volume`, as far as they have been read.
+    later: Mutex<Vec<Arc<ParsedFile>>>,
+    listing: OnceLock<Listing>,
+}
+
+pub(super) struct Listing {
+    pub(super) members: Vec<ArchiveMember>,
+    pub(super) incomplete: Vec<IncompleteMember>,
+    /// Indices of `members` in order of name, then of index.
+    by_name: OnceLock<Vec<usize>>,
+    /// How many volumes the members were listed from.
+    volumes: usize,
+    /// The fragments of a salvaged set's `incomplete` members.
+    left_out: Vec<FragmentPlace>,
+}
+
+impl Listing {
+    pub(super) fn last_named(&self, name: &[u8]) -> Option<&ArchiveMember> {
+        let name_of = |index: usize| self.members[index].meta.name.as_slice();
+        let by_name = self.by_name.get_or_init(|| {
+            let mut indices: Vec<_> = (0..self.members.len()).collect();
+            indices.sort_by_key(|&index| name_of(index));
+            indices
+        });
+        let end = by_name.partition_point(|&index| name_of(index) <= name);
+        let last = *by_name.get(end.checked_sub(1)?)?;
+        (name_of(last) == name).then(|| &self.members[last])
+    }
+}
+
+/// The stretch of members a walk reads.
+pub(super) struct Span {
+    from: Place,
+    members: usize,
+}
+
+impl VolumeSet {
+    pub(super) fn open(source: Source, options: &ReadOptions<'_>) -> Result<Self> {
+        let mut inputs = source.0.into_iter();
+        let input = inputs
+            .next()
+            .ok_or(Error::InvalidHeader("volume set is empty"))?;
+        let given = inputs.len() > 0;
+        let start = options.start;
+        if given && start == VolumeStart::OnlyThis {
+            return Err(Error::InvalidArgument(
+                "VolumeStart::OnlyThis takes one file, not a list of volumes",
+            ));
+        }
+        let read = options.as_read();
+        let mut session = ReadSession::new(read);
+        let mut path = match &input {
+            Input::Path(path) => Some(std::path::absolute(path)?),
+            _ => None,
+        };
+        let mut first = input.parse(&mut session)?;
+        let later = inputs
+            .enumerate()
+            .map(|(index, input)| {
+                let volume = input.parse(&mut session);
+                volume
+                    .map(Arc::new)
+                    .map_err(|error| error.in_volume(index + 1))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if !given && start == VolumeStart::Set {
+            let found = path.as_deref().map(|at| go_back(&mut session, &first, at));
+            if let Some((volume, at)) = found.transpose()?.flatten() {
+                first = volume;
+                path = Some(at);
+            }
+        }
+        let starts_late = starts_late(&first, path.as_deref());
+        let rest = match path {
+            _ if given => Rest::Given,
+            Some(path) if first.is_volume() && start != VolumeStart::OnlyThis => Rest::Beside(path),
+            _ => Rest::Nowhere,
+        };
+        Ok(Self {
+            id: ArchiveId::default(),
+            solid: first.is_solid(),
+            start_volume: Arc::new(first),
+            rest,
+            start,
+            salvage: read.salvage,
+            starts_late,
+            later: Mutex::new(later),
+            listing: OnceLock::new(),
+        })
+    }
+
+    /// Whether it is read as volumes, rather than as one plain archive.
+    pub(super) fn is_set(&self) -> bool {
+        self.start_volume.is_volume() || matches!(self.rest, Rest::Given)
+    }
+
+    pub(super) fn is_alone(&self) -> bool {
+        self.start == VolumeStart::OnlyThis
+    }
+
+    /// Refuses a solid set that starts late, whose every member needs history from the start.
+    pub(super) fn check_history(&self) -> Result<()> {
+        if self.starts_late && self.solid {
+            return Err(Error::SolidVolumesNotRead);
+        }
+        Ok(())
+    }
+
+    fn known(&self) -> MutexGuard<'_, Vec<Arc<ParsedFile>>> {
+        self.later.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The path volume `index` would have, counting the one the set is read from as 0.
+    fn volume_path(&self, path: &Path, index: usize) -> Option<PathBuf> {
+        if !self.starts_late {
+            return self.start_volume.volume_path(path, index);
+        }
+        // The headers name a set only from its first volume.
+        let name = volume_name::parse(path)?;
+        let index = name.index.filter(|&own| own > 0)? + index;
+        match name.naming {
+            VolumeNaming::Part => volume_name::part_style(path, index, name.width),
+            VolumeNaming::Old => volume_name::old_style(path, index),
+        }
+    }
+
+    /// Volume `index`, or None if there isn't one yet.
+    fn volume(
+        &self,
+        session: &mut ReadSession<'_>,
+        index: usize,
+    ) -> Option<Result<Arc<ParsedFile>>> {
+        let Some(at) = index.checked_sub(1) else {
+            return Some(Ok(Arc::clone(&self.start_volume)));
+        };
+        // One that turned up since would have members that the listing doesn't.
+        if self
+            .listing
+            .get()
+            .is_some_and(|listing| index >= listing.volumes)
+        {
+            return None;
+        }
+        if let Some(volume) = self.known().get(at) {
+            return Some(Ok(Arc::clone(volume)));
+        }
+        let Rest::Beside(path) = &self.rest else {
+            return None;
+        };
+        let path = self.volume_path(path, index)?;
+        if !path.is_file() {
+            return None;
+        }
+        let read = session.read_path(path).map(Arc::new);
+        if let Ok(volume) = &read {
+            let mut known = self.known();
+            if known.len() == at {
+                known.push(Arc::clone(volume));
+            }
+        }
+        Some(read)
+    }
+
+    /// Later volumes are read as the set was opened, whatever one call salvages.
+    fn session<'o>(&self, read: ArchiveReadOptions<'o>) -> ReadSession<'o> {
+        ReadSession::continuing(&self.start_volume, read.with_salvage(self.salvage))
+    }
+
+    fn volumes_from<'s>(
+        &'s self,
+        mut session: ReadSession<'s>,
+        volume: &ParsedFile,
+        mut next: usize,
+    ) -> impl Iterator<Item = Result<Arc<ParsedFile>>> + Send + 's {
+        // Volumes given are all read. A file found after the last volume is another set's.
+        let ends = |volume: &ParsedFile| {
+            matches!(self.rest, Rest::Beside(_)) && volume.has_next_volume() == Some(false)
+        };
+        let mut ended = ends(volume);
+        std::iter::from_fn(move || {
+            if ended {
+                return None;
+            }
+            let volume = self.volume(&mut session, next)?;
+            next += 1;
+            ended = volume.as_ref().map_or(true, |volume| ends(volume));
+            Some(volume)
+        })
+    }
+
+    pub(super) fn listing(&self, read: ArchiveReadOptions<'_>) -> Result<&Listing> {
+        if let Some(listing) = self.listing.get() {
+            return Ok(listing);
+        }
+        read.check_cancelled()?;
+        let listing = self.list(read)?;
+        Ok(self.listing.get_or_init(|| listing))
+    }
+
+    fn list(&self, read: ArchiveReadOptions<'_>) -> Result<Listing> {
+        let mut incomplete = Vec::new();
+        let mut left_out = Vec::new();
+        let mut members: Vec<_>;
+        let mut count = 1;
+        if self.is_set() && (self.salvage || !matches!(self.rest, Rest::Nowhere)) {
+            let volumes = self.every_volume(read)?;
+            count = volumes.len();
+            if self.salvage {
+                let fragments;
+                (incomplete, fragments) = find_incomplete_members(volumes.iter().map(Arc::as_ref));
+                left_out.extend(fragments.into_iter().map(|(volume, end)| FragmentPlace {
+                    volume,
+                    file: match end {
+                        End::First => 0,
+                        End::Last => volumes[volume].member_refs().count() - 1,
+                    },
+                }));
+            }
+            let mut set = VolumeMembers::from_any_volume();
+            for (index, volume) in volumes.iter().enumerate() {
+                let here = left_out.iter().filter(|place| place.volume == index);
+                let here: Vec<_> = here.map(|place| place.file).collect();
+                set.push_without(volume, &here)
+                    .map_err(|error| error.in_volume(index))?;
+            }
+            members = set
+                .finish()
+                .map_err(|error| error.in_volume(volumes.len()))?;
+        } else {
+            members = self.start_volume.members().collect();
+        }
+        if self.cut_start() == CutStart::LeftOut
+            && members
+                .first()
+                .is_some_and(|member| member.meta.is_split_before)
+        {
+            let cut = members.remove(0).meta;
+            incomplete.push(IncompleteMember {
+                name: cut.name,
+                volume: 0,
+                missing: if cut.is_split_after {
+                    MissingPart::Both
+                } else {
+                    MissingPart::Start
+                },
+            });
+        }
+        for (index, member) in members.iter_mut().enumerate() {
+            member.place.index = index;
+            member.place.archive = Some(self.id.clone());
+        }
+        Ok(Listing {
+            members,
+            incomplete,
+            by_name: OnceLock::new(),
+            volumes: count,
+            left_out,
+        })
+    }
+
+    /// The whole set, which may end early only when salvaged.
+    fn every_volume(&self, read: ArchiveReadOptions<'_>) -> Result<Vec<Arc<ParsedFile>>> {
+        let mut order = VolumeOrder::after(&self.start_volume);
+        let mut volumes = vec![Arc::clone(&self.start_volume)];
+        for volume in self.volumes_from(self.session(read), &self.start_volume, 1) {
+            let volume = volume.and_then(|volume| order.next(&volume).map(|()| volume));
+            volumes.push(volume.map_err(|error| error.in_volume(volumes.len()))?);
+        }
+        let goes_on = volumes.last().and_then(|last| last.has_next_volume()) == Some(true);
+        if goes_on && !self.salvage {
+            return Err(Error::MissingVolume.in_volume(volumes.len()));
+        }
+        Ok(volumes)
+    }
+
+    fn cut_start(&self) -> CutStart {
+        if !self.starts_late {
+            CutStart::Damage
+        } else if self.salvage || self.start == VolumeStart::Here {
+            CutStart::LeftOut
+        } else {
+            CutStart::Missing
+        }
+    }
+
+    /// What reading only `members`, which the set listed, has to walk.
+    pub(super) fn span(&self, members: &[&ArchiveMember]) -> Option<Span> {
+        let places = || members.iter().map(|member| &member.place);
+        let last = places().map(|place| place.index).max()?;
+        let from = if self.solid {
+            Place::default()
+        } else {
+            places().min_by_key(|place| place.index)?.clone()
+        };
+        Some(Span {
+            members: last - from.index + 1,
+            from,
+        })
+    }
+
+    /// Reads members in order, in one pass over the volumes: those `arriving`, or else the set's own.
+    pub(super) fn walk(
+        &self,
+        read: ArchiveReadOptions<'_>,
+        arriving: Option<Later>,
+        span: Option<Span>,
+        open: &mut OpenOn<'_, ExtractedEntryMeta>,
+        links: Links<'_>,
+        selector: Option<&mut Selector<'_>>,
+    ) -> Result<()> {
+        let _cap = crate::parallel::ThreadCap::set(read.threads);
+        read.check_cancelled()?;
+        self.check_history()?;
+        let wants_all = span.is_some();
+        let span = match span {
+            // Arriving volumes come from the start, whichever members are wanted.
+            Some(span) if arriving.is_some() => Span {
+                members: span.from.index + span.members,
+                from: Place::default(),
+            },
+            Some(span) => span,
+            None => Span {
+                members: usize::MAX,
+                from: Place::default(),
+            },
+        };
+        let left_out = if arriving.is_none() && self.salvage {
+            self.listing(read)?.left_out.clone()
+        } else {
+            Vec::new()
+        };
+        let mut selection = VolumeSelection {
+            volume: span.from.volume,
+            first_file: span.from.file,
+            members: span.members,
+        };
+        let mut rules = FeedRules {
+            stop_at_last: arriving.is_some(),
+            needs_last: arriving.is_some() || !self.salvage,
+            alone: self.is_alone(),
+            cut_start: self.cut_start(),
+            left_out,
+            first_member: span.from.index,
+            files_before: 0,
+            wants_all,
+        };
+        let mut session = self.session(read);
+        let mut first;
+        let mut later: Box<dyn Iterator<Item = Result<ParsedFile>> + Send + '_>;
+        if let Some(arriving) = arriving {
+            first = Arc::clone(&self.start_volume);
+            let given = match self.rest {
+                Rest::Given => self.known().clone(),
+                Rest::Nowhere | Rest::Beside(_) => Vec::new(),
+            };
+            let given = given.into_iter().map(|volume| Ok((*volume).clone()));
+            later = Box::new(given.chain(
+                arriving.map(move |input| input.and_then(|input| input.parse(&mut session))),
+            ));
+        } else {
+            first = self.volume_there(&mut session, selection.volume)?;
+            let volumes = self.volumes_from(session, &first, selection.volume + 1);
+            later = Box::new(volumes.map(|volume| volume.map(|volume| (*volume).clone())));
+            if !self.solid && selection.members == 1 {
+                // The walk copies the headers it starts from, too many to copy for each member read.
+                first = Arc::new(first.only_member(selection.first_file));
+                rules.files_before = std::mem::take(&mut selection.first_file);
+            }
+        }
+        first.drivers().volumes(
+            &mut *later,
+            read,
+            open,
+            links,
+            selector,
+            VolumeInput::Set(SetFeed {
+                selection,
+                rules,
+                is_set: self.is_set(),
+            }),
+        )
+    }
+
+    /// [`Self::walk`] where the selector gives every member read its writer.
+    pub(super) fn walk_chosen(
+        &self,
+        read: ArchiveReadOptions<'_>,
+        arriving: Option<Later>,
+        span: Option<Span>,
+        links: Links<'_>,
+        selector: &mut Selector<'_>,
+    ) -> Result<()> {
+        let open = &mut |_: &ExtractedEntryMeta| unreachable!("the selector gives every writer");
+        self.walk(read, arriving, span, open, links, Some(selector))
+    }
+
+    fn volume_there(&self, session: &mut ReadSession<'_>, index: usize) -> Result<Arc<ParsedFile>> {
+        self.volume(session, index)
+            .unwrap_or(Err(Error::MissingVolume))
+            .map_err(|error| error.in_volume(index))
+    }
+
+    pub(super) fn volume_of(
+        &self,
+        read: ArchiveReadOptions<'_>,
+        member: &ArchiveMember,
+    ) -> Result<Arc<ParsedFile>> {
+        self.volume_there(&mut self.session(read), member.place.volume)
+    }
+
+    /// Refuses a member that arriving volumes had whole, but a salvaged set of its own doesn't.
+    pub(super) fn check_whole(
+        &self,
+        read: ArchiveReadOptions<'_>,
+        member: &ArchiveMember,
+    ) -> Result<()> {
+        let place = FragmentPlace {
+            volume: member.place.volume,
+            file: member.place.file,
+        };
+        if self.salvage && self.listing(read)?.left_out.contains(&place) {
+            let name = member.meta.name.clone();
+            return Err(Error::MissingVolume.at_entry(name, "reading"));
+        }
+        Ok(())
+    }
+}
+
+/// The first volume of the set `given` is a later one of, and its path, if it can be reached.
+fn go_back(
+    session: &mut ReadSession<'_>,
+    given: &ParsedFile,
+    path: &Path,
+) -> Result<Option<(ParsedFile, PathBuf)>> {
+    if !starts_late(given, Some(path)) {
+        return Ok(None);
+    }
+    let Some(path) = volume_name::find_first(path) else {
+        return Ok(None);
+    };
+    let first = session
+        .read_path(&path)
+        .map_err(|error| error.in_volume(0))?;
+    // A file of another set may have the name.
+    let starts = first.is_volume()
+        && first.is_first_volume() != Some(false)
+        && first.family() == given.family();
+    Ok(starts.then_some((first, path)))
+}
+
+/// Whether `volume` is a later one, by its headers or, where they don't say, its name.
+fn starts_late(volume: &ParsedFile, path: Option<&Path>) -> bool {
+    let named_later = || {
+        let index = path.and_then(volume_name::parse)?.index?;
+        Some(index > 0)
+    };
+    // RAR 3.00 marks every volume as the first, so the mark means nothing without a number.
+    let numbered = volume
+        .as_rar15_40()
+        .is_none_or(|volume| volume.end_volume_number().is_some());
+    volume.is_volume()
+        && match volume.is_first_volume() {
+            Some(false) => true,
+            Some(true) if numbered => false,
+            _ => named_later().unwrap_or(false),
+        }
+}

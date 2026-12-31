@@ -253,7 +253,33 @@ pub(crate) fn holds_for_handler(options: &ArchiveReadOptions<'_>, error: &Error)
         && !crate::codec::workspace::is_refusal(error)
 }
 
-pub(crate) type Selector<'a> = dyn FnMut(&ArchiveMember) -> Result<ExtractionDecision> + 'a;
+/// Decides about each member before any of it is read. A closure is one.
+pub(crate) trait Select {
+    fn decide(&mut self, member: &ArchiveMember) -> Result<ExtractionDecision>;
+
+    /// Hears that the member last decided about verified; an error is the member's own.
+    fn verified(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<F: FnMut(&ArchiveMember) -> Result<ExtractionDecision>> Select for F {
+    fn decide(&mut self, member: &ArchiveMember) -> Result<ExtractionDecision> {
+        self(member)
+    }
+}
+
+pub(crate) type Selector<'a> = dyn Select + 'a;
+
+pub(crate) fn tell_selector(
+    selector: &mut Option<&mut Selector<'_>>,
+    result: Result<()>,
+) -> Result<()> {
+    result.and_then(|()| match selector {
+        Some(selector) => selector.verified(),
+        None => Ok(()),
+    })
+}
 
 /// Asks the selector about the next member. A solid member it skips is
 /// refused, or, with a solid skip budget, decoded into a sink that charges
@@ -271,7 +297,7 @@ pub(crate) fn select(
     };
     options.check_cancelled()?;
     let member = member();
-    let decision = selector(&member).map_err(|error| {
+    let decision = selector.decide(&member).map_err(|error| {
         if error.entry_context().is_none() {
             error.at_entry(member.meta.name.clone(), "selecting")
         } else {

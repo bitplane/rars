@@ -38,10 +38,21 @@ pub struct IncompleteMember {
 /// as a break in the set: the member before it is missing its end, and the
 /// continuation its start. Archives that are not volumes are left alone.
 pub fn drop_incomplete_members(volumes: &mut [ParsedFile]) -> Vec<IncompleteMember> {
+    let (incomplete, fragments) = find_incomplete_members(&*volumes);
+    for (index, end) in fragments {
+        remove_file(&mut volumes[index], end);
+    }
+    incomplete
+}
+
+/// What [`drop_incomplete_members`] removes: the members, and the volume and end of each fragment.
+pub(crate) fn find_incomplete_members<'v>(
+    volumes: impl IntoIterator<Item = &'v ParsedFile>,
+) -> (Vec<IncompleteMember>, Vec<(usize, End)>) {
     let mut incomplete = Vec::new();
     let mut drops = Vec::new();
     let mut running: Option<Chain> = None;
-    for (index, volume) in volumes.iter().enumerate() {
+    for (index, volume) in volumes.into_iter().enumerate() {
         let (first, last) = split_ends(volume);
         let carried = running.take().and_then(|mut chain| match &first {
             Some(first) if chain.key.continues_as(&first.key) => {
@@ -71,10 +82,7 @@ pub fn drop_incomplete_members(volumes: &mut [ParsedFile]) -> Vec<IncompleteMemb
     if let Some(chain) = running {
         chain.close(true, &mut incomplete, &mut drops);
     }
-    for (index, end) in drops {
-        remove_file(&mut volumes[index], end);
-    }
-    incomplete
+    (incomplete, drops)
 }
 
 /// Removes the fragment `volume` starts with, if it continues a member from the
@@ -90,7 +98,7 @@ pub fn drop_leading_fragment(volume: &mut ParsedFile) -> bool {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum End {
+pub(crate) enum End {
     First,
     Last,
 }

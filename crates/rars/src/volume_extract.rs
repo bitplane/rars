@@ -1,5 +1,7 @@
 use crate::crc32::Crc32;
-use crate::extraction_control::{finish_member, finish_split_member, PasswordProof, Resume};
+use crate::extraction_control::{
+    finish_member, finish_split_member, tell_selector, PasswordProof, Resume,
+};
 use crate::extraction_links::Links;
 use crate::member_batches::{extract_member, Family, OpenOn, Sequential};
 use crate::output_limit::{LimitedWriter, OutputBudget};
@@ -33,6 +35,66 @@ pub(crate) enum VolumeInput<'a> {
     /// Arriving, and ending after this many members without asking for a volume past them.
     ArrivingUpTo(usize),
     Selected(VolumeSelection),
+    /// As a [`crate::Archive`] reads its volumes.
+    Set(SetFeed),
+}
+
+pub(crate) struct SetFeed {
+    pub(crate) selection: VolumeSelection,
+    pub(crate) rules: FeedRules,
+    /// Whether errors name the volume, which one plain archive has no use for.
+    pub(crate) is_set: bool,
+}
+
+/// How a feed takes a set whose volumes may not all be there.
+pub(crate) struct FeedRules {
+    /// Volumes may still be arriving, so none is asked for past one marked as the last.
+    pub(crate) stop_at_last: bool,
+    /// Whether running out of volumes while the set goes on is an error.
+    pub(crate) needs_last: bool,
+    /// Whether the set's other volumes are left unread, so that they aren't missed.
+    pub(crate) alone: bool,
+    pub(crate) cut_start: CutStart,
+    /// The fragments of members that aren't all there.
+    pub(crate) left_out: Vec<FragmentPlace>,
+    /// The index of the selection's first member among the archive's.
+    pub(crate) first_member: usize,
+    /// Members left out of the copy of the volume the walk starts from.
+    pub(crate) files_before: usize,
+    /// Whether every member selected is known to be there, so ending before the last is an error.
+    pub(crate) wants_all: bool,
+}
+
+impl Default for FeedRules {
+    fn default() -> Self {
+        Self {
+            stop_at_last: false,
+            needs_last: false,
+            alone: false,
+            cut_start: CutStart::Damage,
+            left_out: Vec::new(),
+            first_member: 0,
+            files_before: 0,
+            wants_all: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FragmentPlace {
+    pub(crate) volume: usize,
+    /// Its position among the volume's members.
+    pub(crate) file: usize,
+}
+
+/// What becomes of a member that began before the volume a walk starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CutStart {
+    /// That is the set's first volume, so its headers are damaged.
+    Damage,
+    /// It fails with [`crate::Error::MissingVolume`].
+    Missing,
+    LeftOut,
 }
 
 impl<'a> VolumeInput<'a> {
@@ -59,11 +121,20 @@ impl<'a> VolumeInput<'a> {
             Self::Selected(selection) => {
                 VolumeFeed::complete(volumes, options).with_selection(selection)
             }
+            Self::Set(set) => {
+                let mut feed = VolumeFeed::complete(volumes, options).with_selection(set.selection);
+                feed.rules = set.rules;
+                feed
+            }
         }
     }
 
-    pub(crate) fn is_arriving(&self) -> bool {
-        matches!(self, Self::Arriving(_) | Self::ArrivingUpTo(_))
+    pub(crate) fn names_volumes(&self) -> bool {
+        match self {
+            Self::Arriving(_) | Self::ArrivingUpTo(_) => true,
+            Self::Complete | Self::Selected(_) => false,
+            Self::Set(set) => set.is_set,
+        }
     }
 }
 
@@ -248,7 +319,7 @@ pub(crate) struct VolumeFeed<'p, 'o, A> {
     index: usize,
     /// Checks each volume handed out after the first.
     order: Option<crate::volume_order::VolumeOrder>,
-    stop_at_last: bool,
+    rules: FeedRules,
     ended: bool,
     options: crate::ArchiveReadOptions<'o>,
     completion: Option<Box<VolumeCompletion<'p>>>,
@@ -263,7 +334,8 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         options: crate::ArchiveReadOptions<'o>,
     ) -> Self {
         let mut feed = Self::complete(volumes, options);
-        feed.stop_at_last = true;
+        feed.rules.stop_at_last = true;
+        feed.rules.needs_last = true;
         feed
     }
 
@@ -275,7 +347,7 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
             volumes,
             index: 0,
             order: None,
-            stop_at_last: false,
+            rules: FeedRules::default(),
             ended: false,
             options,
             completion: None,
@@ -333,6 +405,18 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         self.options
     }
 
+    /// Where the volume handed out last has the member at `index` of those handed out with it.
+    fn place(&self, index: usize) -> FragmentPlace {
+        let volume = self.current_index();
+        let starts = self
+            .selection
+            .is_none_or(|selection| selection.volume == volume);
+        FragmentPlace {
+            volume,
+            file: index + if starts { self.rules.files_before } else { 0 },
+        }
+    }
+
     /// Zero-based index of the volume most recently handed out.
     pub(crate) fn current_index(&self) -> usize {
         self.index.saturating_sub(1)
@@ -370,15 +454,12 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
     /// The volume after one whose members are all done, unless it says it was the last.
     pub(crate) fn after(&mut self, end: VolumeEnd) -> crate::Result<Option<A>> {
         self.finish_before(self.index);
-        if self.selection_finished() {
+        if self.selection_finished() || self.rules.alone {
             return Ok(None);
         }
-        if !self.stop_at_last {
-            return self.next();
-        }
         match end {
-            VolumeEnd::Last => Ok(None),
-            VolumeEnd::Unknown => self.next(),
+            VolumeEnd::Last if self.rules.stop_at_last => Ok(None),
+            VolumeEnd::Last | VolumeEnd::Unknown => self.next(),
             VolumeEnd::More => self.next_part(),
         }
     }
@@ -395,7 +476,7 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
     pub(crate) fn next_part(&mut self) -> crate::Result<Option<A>> {
         let index = self.index;
         match self.next()? {
-            None if self.stop_at_last => Err(crate::Error::InVolume {
+            None if self.rules.needs_last => Err(crate::Error::InVolume {
                 index,
                 source: Box::new(crate::Error::MissingVolume),
             }),
@@ -476,6 +557,11 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
     let mut session = volume.session(&options, &allowance, &budget.control);
     let mut skip = feed.first_file();
     let mut goes_on = false;
+    if skip == 0 && feed.rules.cut_start == CutStart::LeftOut {
+        (skip, goes_on) = passed_over(&volume);
+    }
+    let mut next_member = feed.rules.first_member;
+    let mut at_start = true;
     let proof = PasswordProof::default();
     loop {
         proof.seek(&options, options.member_errors.is_some(), |password| {
@@ -486,17 +572,29 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
         let count = files.len();
         for (index, &file) in files.iter().enumerate().skip(skip) {
             options.check_cancelled()?;
+            let place = feed.place(index);
+            if feed.rules.left_out.contains(&place) {
+                continue;
+            }
             if !feed.take_member() {
                 return Ok(());
             }
             let solid = volume.solid_member(file);
+            let member_index = next_member;
+            next_member += 1;
+            let member = || F::member(file).at(member_index, place.volume, place.file);
+            let may_be_cut =
+                std::mem::take(&mut at_start) && feed.rules.cut_start == CutStart::Missing;
             let mut selected = match crate::extraction_control::select(
                 &mut selector,
                 options,
                 &mut budget,
-                || F::member(file),
+                member,
                 solid,
             )? {
+                Some(ExtractionDecision::Skip) if F::is_split_after(file) && feed.rules.alone => {
+                    continue;
+                }
                 // The next member is in the volume this one ends in.
                 Some(ExtractionDecision::Skip) if F::is_split_after(file) => {
                     resume = Some(pass_split(feed)?);
@@ -510,13 +608,18 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
             if F::is_split(file) {
                 volume.check_split(file, &options)?;
             }
-            if F::split_before(file) {
+            if F::split_before(file) && !may_be_cut {
                 return Err(crate::Error::InvalidHeader(F::SPLIT_BEFORE));
             }
-            let resumed = if F::is_split_after(file) {
-                if index + 1 != count {
-                    return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
-                }
+            if F::is_split_after(file) && index + 1 != count {
+                return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
+            }
+            let resumed = if F::split_before(file) {
+                let name = F::member(file).meta.name;
+                let error = crate::Error::MissingVolume.at_entry(name, "decoding");
+                goes_on = F::is_split_after(file);
+                Some(finish_split_member(options, member, solid, &proof, error)?)
+            } else if F::is_split_after(file) {
                 let mut open = |meta: &F::Meta| match selected.take() {
                     Some(writer) => Ok(writer),
                     None => open(meta),
@@ -529,16 +632,20 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     &mut open,
                     &mut links,
                 );
-                let told = extracted.and_then(|last| match options.tell_verified() {
-                    Ok(()) => Ok(last),
-                    Err(error) => Err(SplitFailure {
-                        error,
-                        last: Some(Box::new(last)),
-                    }),
+                let told = extracted.and_then(|last| {
+                    match tell_selector(&mut selector, Ok(()))
+                        .and_then(|()| options.tell_verified())
+                    {
+                        Ok(()) => Ok(last),
+                        Err(error) => Err(SplitFailure {
+                            error,
+                            last: Some(Box::new(last)),
+                        }),
+                    }
                 });
                 match told {
                     Ok(last) => {
-                        proof.verified(&options, || F::member(file));
+                        proof.verified(&options, member);
                         resume = Some(last);
                         break;
                     }
@@ -550,13 +657,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                         last: Some(last),
                     }) => {
                         resume = Some(*last);
-                        Some(finish_split_member(
-                            options,
-                            || F::member(file),
-                            solid,
-                            &proof,
-                            error,
-                        )?)
+                        Some(finish_split_member(options, member, solid, &proof, error)?)
                     }
                 }
             } else {
@@ -573,14 +674,8 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     selected,
                     open,
                 );
-                finish_member(
-                    &mut None,
-                    options,
-                    || F::member(file),
-                    solid,
-                    &proof,
-                    result,
-                )?
+                let result = tell_selector(&mut selector, result);
+                finish_member(&mut None, options, member, solid, &proof, result)?
             };
             match resumed {
                 Some(Resume::Fresh) => {
@@ -609,6 +704,9 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     (0, false)
                 };
                 volume = next;
+            }
+            None if feed.rules.wants_all && !feed.selection_finished() => {
+                return Err(feed.missing_next());
             }
             None => break,
         }

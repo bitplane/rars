@@ -3,7 +3,6 @@
 use crate::{ArchiveReadOptions, ExtractionDecision, ParsedFile, Result, SharedBuffer};
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Bytes = Arc<Mutex<Option<Vec<u8>>>>;
@@ -17,8 +16,6 @@ struct SelectedBuffer {
 struct ReadBatch {
     buffers: BTreeMap<usize, SelectedBuffer>,
     length: usize,
-    /// Members the selector was asked about: one that fails is the last of them.
-    asked: AtomicUsize,
 }
 
 impl ReadBatch {
@@ -37,13 +34,7 @@ impl ReadBatch {
         Self {
             buffers,
             length: indices.len(),
-            asked: AtomicUsize::new(0),
         }
-    }
-
-    /// The index of the member the selector is asked about.
-    fn ask(&self) -> usize {
-        self.asked.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Calls `caller` about a member that failed, and empties its buffer, which
@@ -58,8 +49,7 @@ impl ReadBatch {
             return Ok(crate::ExtractionErrorAction::Abort);
         };
         let action = (caller.0)(member, error)?;
-        let index = self.asked.load(Ordering::Relaxed).checked_sub(1);
-        let buffer = index.and_then(|index| self.buffers.get(&index));
+        let buffer = self.buffers.get(&member.index());
         if let Some(buffer) = buffer.filter(|_| !options.salvage) {
             let mut bytes = buffer
                 .bytes
@@ -118,7 +108,6 @@ impl ParsedFile {
     }
 
     /// A copy holding only the member at `index`.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn only_member(&self, index: usize) -> Self {
         match self {
             Self::Rar13(archive) => Self::Rar13(archive.with_only_member(index)),
@@ -195,7 +184,6 @@ impl ParsedFile {
             None => options,
         };
         self.extract_with_control(read, |member| {
-            batch.ask();
             Ok(selector.decide(member, |index| {
                 wrap(
                     member,
@@ -250,11 +238,18 @@ impl<C: Fn(usize) -> bool> IndexSelector<C> {
             ExtractionDecision::Skip
         } else if (self.chosen)(index) {
             ExtractionDecision::Extract(open(index))
-        } else if self.solid {
-            ExtractionDecision::Extract(Box::new(std::io::sink()))
         } else {
-            ExtractionDecision::Skip
+            unchosen(member, self.solid)
         }
+    }
+}
+
+/// A solid archive's later members need the history of one that nobody asked for.
+pub(crate) fn unchosen(member: &crate::ArchiveMember, solid: bool) -> ExtractionDecision {
+    if solid && member.meta.has_payload() {
+        ExtractionDecision::Extract(Box::new(std::io::sink()))
+    } else {
+        ExtractionDecision::Skip
     }
 }
 
@@ -309,11 +304,37 @@ pub fn read_volume_members_at_with_options(
 ) -> Result<Vec<Option<Vec<u8>>>> {
     options.check_cancelled()?;
     crate::check_volume_set(archives)?;
-    let batch = ReadBatch::new(indices);
     let Some(&last) = indices.iter().max() else {
-        return Ok(batch.finish());
+        return Ok(Vec::new());
     };
     let solid = archives.first().is_some_and(ParsedFile::is_solid);
+    read_selected(indices, options, solid, |read, selector| {
+        crate::extract_volume_set(
+            archives,
+            read,
+            &mut |_| unreachable!("the selector supplies every writer"),
+            crate::extraction_links::Links::AsPayload,
+            Some(selector),
+            crate::volume_extract::VolumeInput::Selected(crate::volume_extract::VolumeSelection {
+                volume: 0,
+                first_file: 0,
+                members: last.saturating_add(1),
+            }),
+        )
+    })
+}
+
+/// In a `solid` archive the members between are decoded too, for their history.
+pub(crate) fn read_selected(
+    indices: &[usize],
+    options: ArchiveReadOptions<'_>,
+    solid: bool,
+    walk: impl FnOnce(
+        ArchiveReadOptions<'_>,
+        &mut crate::extraction_control::Selector<'_>,
+    ) -> Result<()>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let batch = ReadBatch::new(indices);
     let handler =
         |member: &crate::ArchiveMember, error: &crate::Error| batch.failed(&options, member, error);
     let read = match options.member_errors {
@@ -321,30 +342,13 @@ pub fn read_volume_members_at_with_options(
         None => options,
     };
     let mut selector = |member: &crate::ArchiveMember| {
-        let index = batch.ask();
-        let meta = &member.meta;
-        if meta.has_payload() {
-            if let Some(writer) = batch.writer(index) {
+        if member.meta.has_payload() {
+            if let Some(writer) = batch.writer(member.index()) {
                 return Ok(crate::ExtractionDecision::Extract(writer));
             }
         }
-        Ok(if solid && meta.has_payload() {
-            crate::ExtractionDecision::Extract(Box::new(std::io::sink()))
-        } else {
-            crate::ExtractionDecision::Skip
-        })
+        Ok(unchosen(member, solid))
     };
-    crate::extract_volume_set(
-        archives,
-        read,
-        &mut |_| unreachable!("the selector supplies every writer"),
-        crate::extraction_links::Links::AsPayload,
-        Some(&mut selector),
-        crate::volume_extract::VolumeInput::Selected(crate::volume_extract::VolumeSelection {
-            volume: 0,
-            first_file: 0,
-            members: last.saturating_add(1),
-        }),
-    )?;
+    walk(read, &mut selector)?;
     Ok(batch.finish())
 }

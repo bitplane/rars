@@ -468,6 +468,8 @@ enum Written<M> {
     Opened(M, Result<()>),
 }
 
+type Numbered<'f, F> = (usize, &'f <F as Family>::File);
+
 /// Runs `members` as [`Limited::batches`] does for an unlimited workspace,
 /// except that each member's output is opened on this thread as the member
 /// is admitted, in archive order, and written and closed on its worker;
@@ -477,7 +479,7 @@ enum Written<M> {
 /// sequential extraction.
 fn write_on_workers<F: Sequential>(
     family: &F,
-    members: &[(&F::File, u64)],
+    members: &[(Numbered<'_, F>, u64)],
     run: &Run<'_>,
     open: &mut OpenOn<'_, F::Meta>,
     mut links: Links<'_>,
@@ -513,7 +515,7 @@ fn write_on_workers<F: Sequential>(
     crate::parallel::map_ordered_with_tickets(
         members,
         window,
-        |(file, cost), idle| {
+        |((_, file), cost), idle| {
             let admitted = (idle || (!failed.get() && !family.is_link(file, run)))
                 && room.admit(cost, family.hint(file, run), idle);
             if !admitted {
@@ -523,9 +525,10 @@ fn write_on_workers<F: Sequential>(
             failed.set(ticket.failed());
             Some(ticket)
         },
-        |(file, cost)| room.finished(cost, family.hint(file, run), false),
+        |((_, file), cost)| room.finished(cost, family.hint(file, run), false),
         |_| {},
-        |(file, _), ticket| {
+        |(numbered, _), ticket| {
+            let (_, file) = numbered;
             let written = match ticket {
                 Ticket::Refused(error) => Written::Unopened(Err(error)),
                 Ticket::Linked(result) => Written::Unopened(result),
@@ -535,7 +538,7 @@ fn write_on_workers<F: Sequential>(
                 }
                 // Raised as the member settles, as when it was published.
                 Ticket::Opened(meta, Err(error)) => {
-                    return Ok((file, Written::Opened(meta, Err(error))))
+                    return Ok((numbered, Written::Opened(meta, Err(error))))
                 }
             };
             match written {
@@ -544,15 +547,16 @@ fn write_on_workers<F: Sequential>(
                 {
                     Err(error)
                 }
-                written => Ok((file, written)),
+                written => Ok((numbered, written)),
             }
         },
-        |(file, written)| {
+        |((index, file), written)| {
             let result = match written {
                 Written::Unopened(result) => result,
                 Written::Opened(meta, result) => settling.settle(&meta, result),
             };
-            finish_independent(options, || F::member(file), proof, result)
+            let member = || F::member(file).numbered(index);
+            finish_independent(options, member, proof, result)
         },
     )?;
     Ok(members.len())
@@ -834,9 +838,9 @@ where
     };
     let run = &run;
     self::run(
-        files,
+        files.into_iter().enumerate(),
         &mut (open, &mut links),
-        |file| family.plan(file, run),
+        |(_, file)| family.plan(file, run),
         |(open, links), members| {
             if let Some(settling) = on_workers {
                 return write_on_workers(
@@ -854,25 +858,27 @@ where
                 run.capacity,
                 !verification,
                 &mut (open, links),
-                |file| family.hint(file, run),
+                |(_, file)| family.hint(file, run),
                 || options.check_cancelled(),
-                |file, local| match family.decode(file, run, local) {
+                |(index, file), local| match family.decode(file, run, local) {
                     Err(error) if !holds_for_handler(&options, &error) => Err(error),
-                    decoded => Ok((file, decoded)),
+                    decoded => Ok(((index, file), decoded)),
                 },
-                |(open, links), (file, decoded)| {
+                |(open, links), ((index, file), decoded)| {
                     let published = decoded.and_then(|decoded| {
                         family.publish(file, decoded, run, &mut ***open, links.reborrow())
                     });
                     let settled = settled(settling, published);
-                    finish_independent(options, || F::member(file), proof, settled)
+                    let member = || F::member(file).numbered(index);
+                    finish_independent(options, member, proof, settled)
                 },
             )
         },
-        |(open, links), file| {
+        |(open, links), (index, file)| {
             let extracted = family.inline(file, run, &mut **open, links.reborrow());
             let settled = settled(settling, extracted);
-            finish_independent(options, || F::member(file), proof, settled)
+            let member = || F::member(file).numbered(index);
+            finish_independent(options, member, proof, settled)
         },
     )?;
     options.check_cancelled()
@@ -1088,7 +1094,7 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
         selector: Option<&mut crate::extraction_control::Selector<'_>>,
         input: crate::volume_extract::VolumeInput<'_>,
     ) -> Result<()> {
-        let arriving = input.is_arriving();
+        let names_volumes = input.names_volumes();
         let mut set = std::iter::once(Ok(self.clone())).chain(later.map(|volume| {
             F::of(volume?).ok_or(Error::InvalidHeader("mixed archive families in volume set"))
         }));
@@ -1101,7 +1107,7 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
             selector,
         )
         .map_err(|error| {
-            if arriving {
+            if names_volumes {
                 error.in_member_volume(feed.current_index())
             } else {
                 error
@@ -1182,7 +1188,7 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
     settling: Option<&Settling<'_, F::Meta>>,
     lane: impl FnOnce(&crate::output_limit::OutputBudget) -> Option<L>,
 ) -> Result<crate::ExtractionOutcome> {
-    use crate::extraction_control::select;
+    use crate::extraction_control::{select, tell_selector};
     use crate::ExtractionDecision;
     options.check_cancelled()?;
     let mut budget = crate::output_limit::OutputBudget::new(options);
@@ -1198,12 +1204,12 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
     proof.seek(&options, asks_handler, |password| {
         family.password_fits(password, &options)
     });
-    let mut finish = |file: &F::File,
+    let mut finish = |(index, file): (usize, &F::File),
                       result,
                       session: &mut F::Session<'o>,
                       budget: &crate::output_limit::OutputBudget| {
         use crate::extraction_control::{finish_member, Resume};
-        let member = || F::member(file);
+        let member = || F::member(file).numbered(index);
         match finish_member(&mut on_error, options, member, solid, &proof, result)? {
             Some(Resume::Fresh) => *session = fresh(&budget.control),
             Some(Resume::Solid) => F::passed_over(session),
@@ -1211,12 +1217,14 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
         }
         Ok::<_, Error>(())
     };
+    // The member before the one at hand is the only one the lane can hold.
+    let mut queued = 0;
     for (index, &file) in files.iter().enumerate() {
         let selected = match select(
             &mut selector,
             options,
             &mut budget,
-            || F::member(file),
+            || F::member(file).numbered(index),
             solid,
         )? {
             Some(ExtractionDecision::Skip) => continue,
@@ -1233,14 +1241,17 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
             });
         // The member on the lane settles before anything of this one is seen.
         if let Some((written, result)) = lane.as_mut().and_then(|lane| lane.settle(&budget)) {
-            finish(written, result, &mut session, &budget)?;
+            finish((queued, written), result, &mut session, &budget)?;
         }
         let result = match decoded {
             Some(decoded) => {
                 let lane = lane.as_mut().expect("decoded on the lane");
                 match lane.write(decoded, options, &budget) {
                     Some(result) => result,
-                    None => continue,
+                    None => {
+                        queued = index;
+                        continue;
+                    }
                 }
             }
             None => {
@@ -1254,13 +1265,13 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
                     selected,
                     open,
                 );
-                settled(settling, extracted)
+                settled(settling, tell_selector(&mut selector, extracted))
             }
         };
-        finish(file, result, &mut session, &budget)?;
+        finish((index, file), result, &mut session, &budget)?;
     }
     if let Some((written, result)) = lane.as_mut().and_then(|lane| lane.settle(&budget)) {
-        finish(written, result, &mut session, &budget)?;
+        finish((queued, written), result, &mut session, &budget)?;
     }
     options.check_cancelled()?;
     Ok(crate::ExtractionOutcome::Complete)
