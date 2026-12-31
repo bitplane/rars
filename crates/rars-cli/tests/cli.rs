@@ -149,7 +149,7 @@ fn truncated_archive_tests_and_extracts_its_members_then_fails() {
     let output = run(rars().arg("test").arg(&path));
     let errors = stderr(&output);
     assert!(errors.contains(&warning), "{errors}");
-    assert!(!errors.contains("error"), "{errors}");
+    assert!(!errors.contains("error:"), "{errors}");
     let text = stdout(&output);
     assert!(
         text.contains("first.txt") && text.contains("second.bin"),

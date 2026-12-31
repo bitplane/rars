@@ -8095,21 +8095,31 @@ fn volumes_added_while_closing_with_remove_leave_no_journal() {
             options.admin = options.admin.filter(|_| own_admin);
         });
         let added = std::sync::atomic::AtomicUsize::new(0);
+        let closing = std::sync::atomic::AtomicBool::new(false);
         let ordering = std::sync::atomic::Ordering::Relaxed;
         std::thread::scope(|scope| {
             for thread in 0..3 {
-                let (extraction, set, added) = (&extraction, &set, &added);
+                let (extraction, set, added, closing) = (&extraction, &set, &added, &closing);
                 scope.spawn(move || {
                     let path = |index| set.root.join(format!("{thread}-{index}.rar"));
                     let add = |index| extraction.volume(path(index), None, None, None);
-                    (0..).take_while(|&index| add(index).is_ok()).for_each(|_| {
+                    // Each volume holds a file open, so a close that is slow
+                    // to be scheduled mustn't leave these adding without end.
+                    for index in 0..round + 20 {
+                        while added.load(ordering) >= round && !closing.load(ordering) {
+                            std::thread::yield_now();
+                        }
+                        if add(index).is_err() {
+                            break;
+                        }
                         added.fetch_add(1, ordering);
-                    });
+                    }
                 });
             }
             while added.load(ordering) < round {
                 std::thread::yield_now();
             }
+            closing.store(true, ordering);
             extraction.close(true).unwrap();
         });
         assert_nothing_left(&set, &format!("round {round}"));
