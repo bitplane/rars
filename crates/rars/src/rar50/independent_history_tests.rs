@@ -131,9 +131,9 @@ fn independent_history_verification_keeps_only_the_ordered_verified_prefix() {
             let actual = extract(&archive, true, options);
             assert_eq!(actual.0, expected.0);
             assert!(actual.0.as_ref().unwrap_err().contains(if hash_failure {
-                "HashMismatch"
+                "Blake2sp"
             } else {
-                "Crc32Mismatch"
+                "Crc32"
             }));
             assert_eq!(actual.1, [(b"first".to_vec(), data.clone())]);
             // Existing sequential direct sinks open before verification;

@@ -49,7 +49,7 @@ impl ErrorKind {
     }
 }
 
-/// Which configured limit refused an operation; see [`Error::limit_detail`].
+/// Which configured limit refused an operation; see [`LimitDetail`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LimitKind {
@@ -90,8 +90,9 @@ impl LimitKind {
     }
 }
 
-/// The numbers a limit error carries, from [`Error::limit_detail`]. Bytes,
-/// except for [`LimitKind::HeaderCount`], which counts headers.
+/// The limit that refused an operation, and its numbers. Bytes, except for
+/// [`LimitKind::HeaderCount`], which counts headers. Sums too big for a `u64`
+/// are given as `u64::MAX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LimitDetail {
@@ -104,6 +105,112 @@ pub struct LimitDetail {
     pub used: Option<u64>,
     /// The dictionary a [`LimitKind::Memory`] refusal was sized for.
     pub dictionary_size: Option<u64>,
+}
+
+impl LimitDetail {
+    pub const fn new(kind: LimitKind, limit: u64, required: u64) -> Self {
+        Self {
+            kind,
+            limit,
+            required,
+            used: None,
+            dictionary_size: None,
+        }
+    }
+
+    pub const fn with_used(mut self, used: u64) -> Self {
+        self.used = Some(used);
+        self
+    }
+
+    pub const fn with_dictionary_size(mut self, dictionary_size: u64) -> Self {
+        self.dictionary_size = Some(dictionary_size);
+        self
+    }
+}
+
+impl std::fmt::Display for LimitDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            kind,
+            limit,
+            required,
+            used,
+            dictionary_size,
+        } = self;
+        match kind {
+            LimitKind::MemberOutput => write!(f, "member requires {required} output bytes, above the configured limit of {limit} bytes"),
+            LimitKind::SolidSkipBudget => write!(f, "skipping solid members requires decoding {required} bytes, above the solid skip budget of {limit} bytes"),
+            LimitKind::HeaderCount => write!(f, "parsing requires at least {required} headers, above the configured limit of {limit} headers"),
+            LimitKind::HeaderBytes => write!(f, "parsing requires at least {required} header bytes, above the configured limit of {limit} bytes"),
+            LimitKind::TotalOutput => {
+                write!(f, "extraction requires at least {required} total output bytes, above the configured limit of {limit} bytes")?;
+                match used {
+                    Some(used) => write!(f, " ({used} bytes already accepted)"),
+                    None => Ok(()),
+                }
+            }
+            LimitKind::Rar50Dictionary => write!(f, "RAR 5 member declares a {required}-byte dictionary, above the configured limit of {limit} bytes"),
+            LimitKind::Rar50BufferedDecode => write!(f, "RAR 5 filtered member requires buffered decoding of {required} bytes, above the configured limit of {limit} bytes"),
+            LimitKind::Rar50Scratch => write!(f, "RAR 5 scratch limit {limit} bytes exceeded (requires {required})"),
+            LimitKind::RewriteStaging => write!(f, "rewrite staging limit {limit} bytes exceeded (requires {required})"),
+            LimitKind::Rar50FilterMemory => write!(f, "RAR 5 filter workspace limit {limit} bytes exceeded (requires {required})"),
+            LimitKind::Memory => {
+                write!(f, "compression needs at least {required} bytes of working memory")?;
+                if let Some(size) = dictionary_size {
+                    write!(f, " for a {size}-byte dictionary")?;
+                }
+                write!(f, ", above the configured limit of {limit} bytes")
+            }
+            LimitKind::CodecWorkspace => {
+                write!(f, "memory limit of {limit} bytes exceeded (requires {required}")?;
+                if let Some(used) = used {
+                    write!(f, "; {used} bytes already in use")?;
+                }
+                f.write_str(")")
+            }
+            LimitKind::RecoveryWorkspace => write!(f, "RAR 5 recovery repair workspace limit {limit} bytes exceeded (requires {required})"),
+        }
+    }
+}
+
+impl From<&crate::codec::WorkspaceLimitError> for LimitDetail {
+    fn from(error: &crate::codec::WorkspaceLimitError) -> Self {
+        Self::new(LimitKind::CodecWorkspace, error.limit, error.required).with_used(error.used)
+    }
+}
+
+/// The checksum that data failed; see [`Error::ChecksumMismatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChecksumDetail {
+    /// The 16-bit sum of a RAR 1.3 member, or the low half of the CRC32 that
+    /// covers a RAR 1.5-4 header or recovery sector.
+    Sum16 {
+        expected: u16,
+        actual: u16,
+    },
+    Crc32 {
+        expected: u32,
+        actual: u32,
+    },
+    Blake2sp,
+}
+
+impl std::fmt::Display for ChecksumDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sum16 { expected, actual } => write!(
+                f,
+                "checksum mismatch: expected {expected:#06x}, got {actual:#06x}"
+            ),
+            Self::Crc32 { expected, actual } => write!(
+                f,
+                "checksum mismatch: expected {expected:#010x}, got {actual:#010x}"
+            ),
+            Self::Blake2sp => f.write_str("checksum mismatch: BLAKE2sp hashes differ"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -189,9 +296,14 @@ pub enum Error {
     /// A RAR 2.9-4.x member defines a filter program other than the six
     /// standard ones, and `ArchiveReadOptions::allow_rar3_vm_programs` is off.
     Rar3VmProgramRefused,
+    /// Something about an archive of this family that rars doesn't read or write.
     UnsupportedFeature {
-        version: ArchiveVersion,
+        family: ArchiveFamily,
         feature: &'static str,
+        /// The member's unpack version, when the feature is its compression or encryption.
+        unpack_version: Option<u8>,
+        /// The member's method byte, when the feature is its compression.
+        method: Option<u8>,
     },
     /// A writer option that would change the output, for a format that cannot
     /// honour it.
@@ -202,78 +314,13 @@ pub enum Error {
         /// archive", "levels run from 0 to 5". Rendered after the format.
         because: Option<&'static str>,
     },
-    /// `required` is the declared size or the minimum attempted output size.
-    MemberOutputLimitExceeded {
-        limit: u64,
-        required: u64,
-    },
-    /// Skipped solid members, decoded only to be discarded, would need
-    /// `required` bytes in all, above `ArchiveReadOptions::solid_skip_budget`.
-    SolidSkipBudgetExceeded {
-        limit: u64,
-        required: u64,
-    },
-    /// Cumulative top-level headers required; diagnostic sums saturate at u64::MAX.
-    HeaderCountLimitExceeded {
-        limit: u64,
-        required: u64,
-    },
-    /// Cumulative plaintext header bytes required, saturated at u64::MAX.
-    HeaderBytesLimitExceeded {
-        limit: u64,
-        required: u64,
-    },
-    /// Total logical output refusal. `used` is accepted output before refusal;
-    /// `required` is used plus the declared size or offered chunk, saturated at
-    /// u64::MAX (a lower bound if the attempted sum cannot be represented).
-    TotalOutputLimitExceeded {
-        limit: u64,
-        required: u64,
-        used: u64,
-    },
-    Rar50DictionaryLimitExceeded {
-        limit: u64,
-        required: u64,
-    },
-    Rar50BufferedDecodeLimitExceeded {
-        limit: u64,
-        required: u64,
-    },
-    Rar50ScratchLimitExceeded {
-        limit: u64,
-        required: u64,
-    },
+    /// A configured limit refused the operation. [`Error::limit_detail`] finds
+    /// this through context wrappers.
+    LimitExceeded(LimitDetail),
     /// A member a rewrite cannot carry over: a special file, or a link or
     /// directory whose type or contents the writer cannot reproduce.
     UnrewritableEntry {
         name: Vec<u8>,
-    },
-    /// Retained rewrite payload bytes, excluding decoder and writer workspace.
-    RewriteStagingLimitExceeded {
-        limit: u64,
-        required: u64,
-    },
-    Rar50FilterMemoryLimitExceeded {
-        limit: u64,
-        required: u64,
-    },
-    MemoryLimitExceeded {
-        limit: u64,
-        required: u64,
-        dictionary_size: u64,
-    },
-    UnsupportedFamilyFeature {
-        family: ArchiveFamily,
-        feature: &'static str,
-    },
-    UnsupportedCompression {
-        family: &'static str,
-        unpack_version: u8,
-        method: u8,
-    },
-    UnsupportedEncryption {
-        family: &'static str,
-        unpack_version: u8,
     },
     Io(IoError),
     NeedPassword,
@@ -289,17 +336,8 @@ pub enum Error {
     CorruptEncryptedData,
     /// The operation was cancelled by a token or progress callback.
     Cancelled,
-    CrcMismatch {
-        expected: u16,
-        actual: u16,
-    },
-    Crc32Mismatch {
-        expected: u32,
-        actual: u32,
-    },
-    HashMismatch {
-        hash_type: u64,
-    },
+    /// Data doesn't match the checksum the archive records for it.
+    ChecksumMismatch(ChecksumDetail),
     /// A member's stream ended before its declared size, and the bytes it
     /// did produce match its checksum. Reported only under
     /// `ArchiveReadOptions::strict_member_sizes`; otherwise such a member passes.
@@ -379,8 +417,20 @@ impl std::fmt::Display for Error {
             Self::BrokenSolidChain => {
                 write!(f, "an earlier member of this solid archive failed to extract")
             }
-            Self::UnsupportedFeature { version, feature } => {
-                write!(f, "feature {feature} is not supported by {version}")
+            Self::UnsupportedFeature {
+                family,
+                feature,
+                unpack_version,
+                method,
+            } => {
+                write!(f, "{family} {feature} is not supported")?;
+                if let Some(version) = unpack_version {
+                    write!(f, ": unpack version {version}")?;
+                }
+                if let Some(method) = method {
+                    write!(f, ", method {method:#04x}")?;
+                }
+                Ok(())
             }
             Self::UnsupportedWriterOption {
                 target,
@@ -392,57 +442,11 @@ impl std::fmt::Display for Error {
                 }
                 None => write!(f, "{} is not supported by {target}", option.name()),
             },
-            Self::MemberOutputLimitExceeded { limit, required } => write!(f,
-                "member requires {required} output bytes, above the configured limit of {limit} bytes"),
-            Self::SolidSkipBudgetExceeded { limit, required } => write!(f,
-                "skipping solid members requires decoding {required} bytes, above the solid skip budget of {limit} bytes"),
-            Self::HeaderCountLimitExceeded { limit, required } => write!(f,
-                "parsing requires at least {required} headers, above the configured limit of {limit} headers"),
-            Self::HeaderBytesLimitExceeded { limit, required } => write!(f,
-                "parsing requires at least {required} header bytes, above the configured limit of {limit} bytes"),
-            Self::TotalOutputLimitExceeded { limit, required, used } => write!(f,
-                "extraction requires at least {required} total output bytes, above the configured limit of {limit} bytes ({used} bytes already accepted)"),
-            Self::Rar50DictionaryLimitExceeded { limit, required } => write!(
-                f,
-                "RAR 5 member declares a {required}-byte dictionary, above the configured limit of {limit} bytes"
-            ),
-            Self::Rar50BufferedDecodeLimitExceeded { limit, required } => write!(
-                f,
-                "RAR 5 filtered member requires buffered decoding of {required} bytes, above the configured limit of {limit} bytes"
-            ),
-            Self::Rar50ScratchLimitExceeded { limit, required } => write!(f, "RAR 5 scratch limit {limit} bytes exceeded (requires {required})"),
+            Self::LimitExceeded(detail) => write!(f, "{detail}"),
             Self::UnrewritableEntry { name } => write!(
                 f,
                 "cannot rewrite special entry {:?}: its type or contents cannot be preserved",
                 String::from_utf8_lossy(name)
-            ),
-            Self::RewriteStagingLimitExceeded { limit, required } => write!(f, "rewrite staging limit {limit} bytes exceeded (requires {required})"),
-            Self::Rar50FilterMemoryLimitExceeded { limit, required } => write!(f, "RAR 5 filter workspace limit {limit} bytes exceeded (requires {required})"),
-            Self::MemoryLimitExceeded {
-                limit,
-                required,
-                dictionary_size,
-            } => write!(
-                f,
-                "compression needs at least {required} bytes of working memory for a {dictionary_size}-byte dictionary, above the configured limit of {limit} bytes"
-            ),
-            Self::UnsupportedFamilyFeature { family, feature } => {
-                write!(f, "feature {feature} is not supported by {family}")
-            }
-            Self::UnsupportedCompression {
-                family,
-                unpack_version,
-                method,
-            } => write!(
-                f,
-                "{family} compression is not supported: unpack version {unpack_version}, method {method:#04x}"
-            ),
-            Self::UnsupportedEncryption {
-                family,
-                unpack_version,
-            } => write!(
-                f,
-                "{family} encryption is not supported: unpack version {unpack_version}"
             ),
             Self::Io(error) => write!(f, "I/O error: {}", error.message),
             Self::NeedPassword => write!(f, "a password is required"),
@@ -456,21 +460,7 @@ impl std::fmt::Display for Error {
                 f.write_str("corrupt data, or encrypted with another password")
             }
             Self::Cancelled => f.write_str("operation cancelled"),
-            Self::CrcMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "checksum mismatch: expected {expected:#06x}, got {actual:#06x}"
-                )
-            }
-            Self::Crc32Mismatch { expected, actual } => {
-                write!(
-                    f,
-                    "checksum mismatch: expected {expected:#010x}, got {actual:#010x}"
-                )
-            }
-            Self::HashMismatch { hash_type } => {
-                write!(f, "hash mismatch for hash type {hash_type}")
-            }
+            Self::ChecksumMismatch(detail) => write!(f, "{detail}"),
             Self::MemberEndedEarly { declared, decoded } => write!(
                 f,
                 "its data ends after {decoded} of its declared {declared} bytes, though what is there matches its checksum"
@@ -538,6 +528,15 @@ impl std::error::Error for Error {
 const PUBLISHING: &str = "publishing";
 
 impl Error {
+    pub(crate) const fn unsupported(family: ArchiveFamily, feature: &'static str) -> Self {
+        Self::UnsupportedFeature {
+            family,
+            feature,
+            unpack_version: None,
+            method: None,
+        }
+    }
+
     /// The underlying library error, with archive/entry/volume context removed.
     /// The original error still owns and displays every context wrapper.
     pub fn root_cause(&self) -> &Self {
@@ -691,70 +690,16 @@ impl Error {
     }
 
     /// Which limit refused the operation and its numbers, looking through
-    /// context wrappers; None when the error isn't a limit's, or the limit
-    /// carries no numbers. For [`Error::RepairFallbackFailed`] and
+    /// context wrappers; None unless the error's kind is
+    /// [`ErrorKind::ResourceLimit`]. For [`Error::RepairFallbackFailed`] and
     /// [`Error::DamagedRecoveryVolumes`] they are those of the error that gave
     /// it its kind.
     pub fn limit_detail(&self) -> Option<LimitDetail> {
-        let detail = |kind, limit, required, used| {
-            Some(LimitDetail {
-                kind,
-                limit,
-                required,
-                used,
-                dictionary_size: None,
-            })
-        };
         match *self.root_cause() {
-            Self::MemberOutputLimitExceeded { limit, required } => {
-                detail(LimitKind::MemberOutput, limit, required, None)
+            Self::LimitExceeded(detail) => Some(detail),
+            Self::Codec(crate::codec::Error::WorkspaceLimitExceeded(ref error)) => {
+                Some(error.as_ref().into())
             }
-            Self::SolidSkipBudgetExceeded { limit, required } => {
-                detail(LimitKind::SolidSkipBudget, limit, required, None)
-            }
-            Self::HeaderCountLimitExceeded { limit, required } => {
-                detail(LimitKind::HeaderCount, limit, required, None)
-            }
-            Self::HeaderBytesLimitExceeded { limit, required } => {
-                detail(LimitKind::HeaderBytes, limit, required, None)
-            }
-            Self::TotalOutputLimitExceeded {
-                limit,
-                required,
-                used,
-            } => detail(LimitKind::TotalOutput, limit, required, Some(used)),
-            Self::Rar50DictionaryLimitExceeded { limit, required } => {
-                detail(LimitKind::Rar50Dictionary, limit, required, None)
-            }
-            Self::Rar50BufferedDecodeLimitExceeded { limit, required } => {
-                detail(LimitKind::Rar50BufferedDecode, limit, required, None)
-            }
-            Self::Rar50ScratchLimitExceeded { limit, required } => {
-                detail(LimitKind::Rar50Scratch, limit, required, None)
-            }
-            Self::RewriteStagingLimitExceeded { limit, required } => {
-                detail(LimitKind::RewriteStaging, limit, required, None)
-            }
-            Self::Rar50FilterMemoryLimitExceeded { limit, required } => {
-                detail(LimitKind::Rar50FilterMemory, limit, required, None)
-            }
-            Self::MemoryLimitExceeded {
-                limit,
-                required,
-                dictionary_size,
-            } => Some(LimitDetail {
-                kind: LimitKind::Memory,
-                limit,
-                required,
-                used: None,
-                dictionary_size: Some(dictionary_size),
-            }),
-            Self::Codec(crate::codec::Error::WorkspaceLimitExceeded(ref error)) => detail(
-                LimitKind::CodecWorkspace,
-                error.limit,
-                error.required,
-                Some(error.used),
-            ),
             Self::Codec(crate::codec::Error::Io(ref error))
             | Self::Rar5Recovery(crate::recovery::rar5::Error::TypedIo(ref error)) => {
                 error.limit_detail()
@@ -762,7 +707,11 @@ impl Error {
             Self::Rar5Recovery(crate::recovery::rar5::Error::RepairWorkspaceLimitExceeded {
                 limit,
                 required,
-            }) => detail(LimitKind::RecoveryWorkspace, limit, required, None),
+            }) => Some(LimitDetail::new(
+                LimitKind::RecoveryWorkspace,
+                limit,
+                required,
+            )),
             Self::RepairFallbackFailed { ref repair, .. } => repair.limit_detail(),
             Self::DamagedRecoveryVolumes { ref source, .. } => source.limit_detail(),
             _ => None,
@@ -784,32 +733,16 @@ impl Error {
             | Self::BrokenSolidChain
             | Self::Rar3VmProgramRefused
             | Self::UnsupportedFeature { .. }
-            | Self::UnsupportedFamilyFeature { .. }
-            | Self::UnsupportedCompression { .. }
-            | Self::UnsupportedEncryption { .. }
             | Self::UnsupportedWriterOption { .. }
             | Self::UnrewritableEntry { .. } => ErrorKind::UnsupportedFeature,
             Self::NeedPassword => ErrorKind::PasswordRequired,
             Self::WrongPasswordOrCorruptData
             | Self::WrongMemberPassword
             | Self::Rar50Crypto(crate::crypto::rar50::Error::BadPassword) => ErrorKind::BadPassword,
-            Self::CrcMismatch { .. } | Self::Crc32Mismatch { .. } | Self::HashMismatch { .. } => {
-                ErrorKind::ChecksumMismatch
-            }
+            Self::ChecksumMismatch(_) => ErrorKind::ChecksumMismatch,
             Self::Rar5Recovery(crate::recovery::rar5::Error::Cancelled) => ErrorKind::Cancelled,
             Self::Io(_) | Self::Rar5Recovery(crate::recovery::rar5::Error::Io(_)) => ErrorKind::Io,
-            Self::Rar50ScratchLimitExceeded { .. }
-            | Self::RewriteStagingLimitExceeded { .. }
-            | Self::Rar50FilterMemoryLimitExceeded { .. }
-            | Self::MemoryLimitExceeded { .. }
-            | Self::MemberOutputLimitExceeded { .. }
-            | Self::SolidSkipBudgetExceeded { .. }
-            | Self::HeaderCountLimitExceeded { .. }
-            | Self::HeaderBytesLimitExceeded { .. }
-            | Self::TotalOutputLimitExceeded { .. }
-            | Self::Rar50DictionaryLimitExceeded { .. }
-            | Self::Rar50BufferedDecodeLimitExceeded { .. }
-            | Self::Rar5Recovery(crate::recovery::rar5::Error::RebuildTooLarge)
+            Self::LimitExceeded(_)
             | Self::Rar5Recovery(crate::recovery::rar5::Error::RepairWorkspaceLimitExceeded {
                 ..
             }) => ErrorKind::ResourceLimit,
@@ -868,6 +801,9 @@ impl From<crate::codec::Error> for Error {
             crate::codec::Error::Cancelled => Self::Cancelled,
             crate::codec::Error::Rar3VmProgramRefused => Self::Rar3VmProgramRefused,
             crate::codec::Error::Io(error) => *error,
+            crate::codec::Error::WorkspaceLimitExceeded(error) => {
+                Self::LimitExceeded(error.as_ref().into())
+            }
             error => Self::Codec(error),
         }
     }
@@ -878,6 +814,13 @@ impl From<crate::recovery::rar5::Error> for Error {
         match error {
             crate::recovery::rar5::Error::Cancelled => Self::Cancelled,
             crate::recovery::rar5::Error::TypedIo(error) => *error,
+            crate::recovery::rar5::Error::RepairWorkspaceLimitExceeded { limit, required } => {
+                Self::LimitExceeded(LimitDetail::new(
+                    LimitKind::RecoveryWorkspace,
+                    limit,
+                    required,
+                ))
+            }
             error => Self::Rar5Recovery(error),
         }
     }
@@ -908,10 +851,7 @@ impl From<crate::crypto::rar50::Error> for Error {
             Crypto::FeatureDisabled => Self::FeatureDisabled {
                 feature: "encryption",
             },
-            Crypto::KdfCountTooLarge => Self::UnsupportedFeature {
-                version: ArchiveVersion::Rar50,
-                feature: "RAR 5 KDF count",
-            },
+            Crypto::KdfCountTooLarge => Self::unsupported(ArchiveFamily::Rar50Plus, "KDF count"),
             Crypto::BadPassword => Self::WrongPasswordOrCorruptData,
             Crypto::UnalignedInput => Self::InvalidHeader("RAR 5 AES input is not block aligned"),
         }
@@ -922,7 +862,7 @@ impl From<crate::crypto::rar50::Error> for Error {
 mod tests {
     #[test]
     fn context_accessors_find_the_innermost_volume_and_outermost_member() {
-        use super::Error;
+        use super::{ChecksumDetail, Error};
         let at_entry = |name: &[u8], source| Error::AtEntry {
             name: name.to_vec(),
             operation: "extracting",
@@ -944,10 +884,10 @@ mod tests {
                     b"a",
                     in_volume(
                         1,
-                        Error::Crc32Mismatch {
+                        Error::ChecksumMismatch(ChecksumDetail::Crc32 {
                             expected: 1,
                             actual: 2,
-                        },
+                        }),
                     ),
                 ),
                 Some(1),
@@ -959,10 +899,10 @@ mod tests {
                     3,
                     at_entry(
                         b"a",
-                        Error::Crc32Mismatch {
+                        Error::ChecksumMismatch(ChecksumDetail::Crc32 {
                             expected: 1,
                             actual: 2,
-                        },
+                        }),
                     ),
                 ),
                 Some(3),
@@ -1024,17 +964,11 @@ mod tests {
     fn resource_diagnostics_retain_required_used_and_limit_values() {
         let cases = [
             (
-                Error::Rar50ScratchLimitExceeded {
-                    limit: 11,
-                    required: 23,
-                },
+                Error::LimitExceeded(LimitDetail::new(LimitKind::Rar50Scratch, 11, 23)),
                 "RAR 5 scratch limit 11 bytes exceeded (requires 23)",
             ),
             (
-                Error::Rar50FilterMemoryLimitExceeded {
-                    limit: 11,
-                    required: 23,
-                },
+                Error::LimitExceeded(LimitDetail::new(LimitKind::Rar50FilterMemory, 11, 23)),
                 "RAR 5 filter workspace limit 11 bytes exceeded (requires 23)",
             ),
         ];
@@ -1061,143 +995,69 @@ mod tests {
     }
 
     #[test]
-    fn every_limit_error_gives_its_numbers() {
-        use super::{Error, LimitDetail, LimitKind};
-        let two = |limit, required| (limit, required, None);
-        let three = |limit, required, used| (limit, required, Some(used));
-        let codec = |limit, required, used| {
-            Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(Box::new(
-                crate::codec::WorkspaceLimitError {
-                    limit,
-                    required,
-                    used,
-                },
-            )))
-        };
-        let recovery = |limit, required| {
-            Error::Rar5Recovery(crate::recovery::rar5::Error::RepairWorkspaceLimitExceeded {
-                limit,
-                required,
-            })
-        };
+    fn every_limit_is_one_variant_that_reports_its_numbers() {
+        let plain = |kind| LimitDetail::new(kind, 1, 2);
         let cases = [
-            (
-                Error::MemberOutputLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::MemberOutput,
-                two(1, 2),
-            ),
-            (
-                Error::SolidSkipBudgetExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::SolidSkipBudget,
-                two(1, 2),
-            ),
-            (
-                Error::HeaderCountLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::HeaderCount,
-                two(1, 2),
-            ),
-            (
-                Error::HeaderBytesLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::HeaderBytes,
-                two(1, 2),
-            ),
-            (
-                Error::TotalOutputLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                    used: 3,
-                },
-                LimitKind::TotalOutput,
-                three(1, 2, 3),
-            ),
-            (
-                Error::Rar50DictionaryLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::Rar50Dictionary,
-                two(1, 2),
-            ),
-            (
-                Error::Rar50BufferedDecodeLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::Rar50BufferedDecode,
-                two(1, 2),
-            ),
-            (
-                Error::Rar50ScratchLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::Rar50Scratch,
-                two(1, 2),
-            ),
-            (
-                Error::RewriteStagingLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::RewriteStaging,
-                two(1, 2),
-            ),
-            (
-                Error::Rar50FilterMemoryLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
-                LimitKind::Rar50FilterMemory,
-                two(1, 2),
-            ),
-            (codec(1, 2, 3), LimitKind::CodecWorkspace, three(1, 2, 3)),
-            (recovery(1, 2), LimitKind::RecoveryWorkspace, two(1, 2)),
+            (plain(LimitKind::MemberOutput), "member requires 2 output bytes, above the configured limit of 1 bytes"),
+            (plain(LimitKind::SolidSkipBudget), "skipping solid members requires decoding 2 bytes, above the solid skip budget of 1 bytes"),
+            (plain(LimitKind::HeaderCount), "parsing requires at least 2 headers, above the configured limit of 1 headers"),
+            (plain(LimitKind::HeaderBytes), "parsing requires at least 2 header bytes, above the configured limit of 1 bytes"),
+            (plain(LimitKind::TotalOutput).with_used(3), "extraction requires at least 2 total output bytes, above the configured limit of 1 bytes (3 bytes already accepted)"),
+            (plain(LimitKind::Rar50Dictionary), "RAR 5 member declares a 2-byte dictionary, above the configured limit of 1 bytes"),
+            (plain(LimitKind::Rar50BufferedDecode), "RAR 5 filtered member requires buffered decoding of 2 bytes, above the configured limit of 1 bytes"),
+            (plain(LimitKind::Rar50Scratch), "RAR 5 scratch limit 1 bytes exceeded (requires 2)"),
+            (plain(LimitKind::RewriteStaging), "rewrite staging limit 1 bytes exceeded (requires 2)"),
+            (plain(LimitKind::Rar50FilterMemory), "RAR 5 filter workspace limit 1 bytes exceeded (requires 2)"),
+            (plain(LimitKind::Memory).with_dictionary_size(4), "compression needs at least 2 bytes of working memory for a 4-byte dictionary, above the configured limit of 1 bytes"),
+            (plain(LimitKind::CodecWorkspace).with_used(3), "memory limit of 1 bytes exceeded (requires 2; 3 bytes already in use)"),
+            (plain(LimitKind::RecoveryWorkspace), "RAR 5 recovery repair workspace limit 1 bytes exceeded (requires 2)"),
         ];
-        for (error, kind, (limit, required, used)) in cases {
-            let expected = LimitDetail {
-                kind,
-                limit,
-                required,
-                used,
-                dictionary_size: None,
-            };
-            assert_eq!(error.limit_detail(), Some(expected), "{error}");
+        for (detail, message) in cases {
+            let error = Error::LimitExceeded(detail);
+            assert_eq!(error.to_string(), message);
             let wrapped = error.at_entry(b"a".to_vec(), "extracting");
-            assert_eq!(wrapped.limit_detail(), Some(expected), "{wrapped}");
+            assert_eq!(wrapped.kind(), ErrorKind::ResourceLimit);
+            assert_eq!(wrapped.limit_detail(), Some(detail));
         }
-        let memory = Error::MemoryLimitExceeded {
-            limit: 1,
-            required: 2,
-            dictionary_size: 4,
-        };
-        let detail = memory.limit_detail().unwrap();
-        assert_eq!(
-            (detail.kind, detail.dictionary_size),
-            (LimitKind::Memory, Some(4))
-        );
-        let typed = Error::Rar5Recovery(crate::recovery::rar5::Error::TypedIo(Box::new(
-            Error::RewriteStagingLimitExceeded {
+        assert_eq!(Error::NeedPassword.limit_detail(), None);
+    }
+
+    #[test]
+    fn codec_and_recovery_limits_become_that_variant() {
+        use crate::recovery::rar5::Error as Recovery;
+        let codec = crate::codec::Error::WorkspaceLimitExceeded(Box::new(
+            crate::codec::WorkspaceLimitError {
                 limit: 1,
                 required: 2,
+                used: 3,
             },
-        )));
-        assert_eq!(
-            typed.limit_detail().unwrap().kind,
-            LimitKind::RewriteStaging
-        );
-        assert_eq!(Error::NeedPassword.limit_detail(), None);
+        ));
+        let recovery = Recovery::RepairWorkspaceLimitExceeded {
+            limit: 1,
+            required: 2,
+        };
+        let staging = LimitDetail::new(LimitKind::RewriteStaging, 1, 2);
+        for (converted, wrapped, detail) in [
+            (
+                Error::from(codec.clone()),
+                Error::Codec(codec),
+                LimitDetail::new(LimitKind::CodecWorkspace, 1, 2).with_used(3),
+            ),
+            (
+                Error::from(recovery.clone()),
+                Error::Rar5Recovery(recovery),
+                LimitDetail::new(LimitKind::RecoveryWorkspace, 1, 2),
+            ),
+            (
+                Error::from(Recovery::from(Error::LimitExceeded(staging))),
+                Error::Rar5Recovery(Recovery::from(Error::LimitExceeded(staging))),
+                staging,
+            ),
+        ] {
+            assert_eq!(converted, Error::LimitExceeded(detail));
+            assert_eq!(converted.to_string(), wrapped.to_string());
+            assert_eq!(wrapped.limit_detail(), Some(detail));
+        }
     }
 
     #[test]
@@ -1205,10 +1065,7 @@ mod tests {
         for cause in [
             Error::Cancelled,
             Error::NeedPassword,
-            Error::MemberOutputLimitExceeded {
-                limit: 1,
-                required: 2,
-            },
+            Error::LimitExceeded(LimitDetail::new(LimitKind::MemberOutput, 1, 2)),
         ] {
             let transported = crate::codec::Error::from(std::io::Error::other(cause.clone()));
             assert_eq!(Error::from(transported.clone()), cause);
@@ -1227,7 +1084,12 @@ mod tests {
         ));
         let error = Error::from(cause.clone()).at_archive_offset(42);
         assert_eq!(error.kind(), ErrorKind::ResourceLimit);
-        assert!(matches!(error.root_cause(), Error::Codec(actual) if actual == &cause));
+        assert_eq!(
+            error.limit_detail(),
+            Some(LimitDetail::new(LimitKind::CodecWorkspace, 12, 16).with_used(8))
+        );
+        let transported = std::io::Error::other(error.root_cause().clone());
+        assert_eq!(crate::codec::Error::from(transported), cause);
         assert!(error.to_string().contains("memory limit of 12 bytes"));
     }
 
@@ -1245,10 +1107,11 @@ mod tests {
                 ErrorKind::BadPassword,
             ),
             (
-                Error::UnsupportedCompression {
-                    family: "RAR",
-                    unpack_version: 99,
-                    method: 9,
+                Error::UnsupportedFeature {
+                    family: ArchiveFamily::Rar15To40,
+                    feature: "compression",
+                    unpack_version: Some(99),
+                    method: Some(9),
                 },
                 ErrorKind::UnsupportedFeature,
             ),
@@ -1267,19 +1130,15 @@ mod tests {
                 ErrorKind::Io,
             ),
             (
-                Error::MemoryLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                    dictionary_size: 1,
-                },
+                Error::LimitExceeded(
+                    LimitDetail::new(LimitKind::Memory, 1, 2).with_dictionary_size(1),
+                ),
                 ErrorKind::ResourceLimit,
             ),
             (
-                Error::TotalOutputLimitExceeded {
-                    limit: 100,
-                    required: 110,
-                    used: 60,
-                },
+                Error::LimitExceeded(
+                    LimitDetail::new(LimitKind::TotalOutput, 100, 110).with_used(60),
+                ),
                 ErrorKind::ResourceLimit,
             ),
             (
@@ -1287,17 +1146,11 @@ mod tests {
                 ErrorKind::Cancelled,
             ),
             (
-                Error::HeaderCountLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
+                Error::LimitExceeded(LimitDetail::new(LimitKind::HeaderCount, 1, 2)),
                 ErrorKind::ResourceLimit,
             ),
             (
-                Error::HeaderBytesLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                },
+                Error::LimitExceeded(LimitDetail::new(LimitKind::HeaderBytes, 1, 2)),
                 ErrorKind::ResourceLimit,
             ),
             (Error::Cancelled, ErrorKind::Cancelled),
@@ -1319,7 +1172,7 @@ mod tests {
                 ErrorKind::InvalidArchive,
             ),
             (
-                Error::HashMismatch { hash_type: 0 },
+                Error::ChecksumMismatch(ChecksumDetail::Blake2sp),
                 ErrorKind::ChecksumMismatch,
             ),
         ];
@@ -1372,10 +1225,10 @@ mod tests {
 
     #[test]
     fn entry_context_exposes_source_error() {
-        let error = Error::Crc32Mismatch {
+        let error = Error::ChecksumMismatch(ChecksumDetail::Crc32 {
             expected: 1,
             actual: 2,
-        }
+        })
         .at_entry(b"hello.txt".to_vec(), "verifying");
 
         assert_eq!(
@@ -1432,23 +1285,29 @@ mod tests {
 
     #[test]
     fn unsupported_codec_errors_are_not_reported_as_invalid_headers() {
-        assert_eq!(
-            Error::UnsupportedCompression {
-                family: "RAR 1.5-4.x",
-                unpack_version: 14,
-                method: 0x33,
-            }
-            .to_string(),
-            "RAR 1.5-4.x compression is not supported: unpack version 14, method 0x33"
-        );
-        assert_eq!(
-            Error::UnsupportedEncryption {
-                family: "RAR 1.5-4.x",
-                unpack_version: 14,
-            }
-            .to_string(),
-            "RAR 1.5-4.x encryption is not supported: unpack version 14"
-        );
+        let member = |feature, method| Error::UnsupportedFeature {
+            family: ArchiveFamily::Rar15To40,
+            feature,
+            unpack_version: Some(14),
+            method,
+        };
+        for (error, message) in [
+            (
+                member("compression", Some(0x33)),
+                "RAR 1.5-4 compression is not supported: unpack version 14, method 0x33",
+            ),
+            (
+                member("encryption", None),
+                "RAR 1.5-4 encryption is not supported: unpack version 14",
+            ),
+            (
+                Error::unsupported(ArchiveFamily::Rar13, "recovery repair"),
+                "RAR 1.3/1.4 recovery repair is not supported",
+            ),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::UnsupportedFeature);
+            assert_eq!(error.to_string(), message);
+        }
     }
 
     #[test]
@@ -1558,14 +1417,14 @@ mod tests {
             "wrong password or corrupt encrypted data"
         );
         assert_eq!(
-            Error::HashMismatch { hash_type: 7 }.to_string(),
-            "hash mismatch for hash type 7"
+            Error::ChecksumMismatch(ChecksumDetail::Blake2sp).to_string(),
+            "checksum mismatch: BLAKE2sp hashes differ"
         );
         assert_eq!(
-            Error::CrcMismatch {
+            Error::ChecksumMismatch(ChecksumDetail::Sum16 {
                 expected: 0xabcd,
                 actual: 0x1234
-            }
+            })
             .to_string(),
             "checksum mismatch: expected 0xabcd, got 0x1234"
         );
@@ -1574,18 +1433,7 @@ mod tests {
             "unsupported version: rar50"
         );
         assert_eq!(
-            Error::UnsupportedFeature {
-                version: ArchiveVersion::Rar50,
-                feature: "quantum compression",
-            }
-            .to_string(),
-            "feature quantum compression is not supported by rar50"
-        );
-        assert_eq!(
-            Error::Rar50BufferedDecodeLimitExceeded {
-                limit: 536_870_912,
-                required: 734_003_200,
-            }
+            Error::LimitExceeded(LimitDetail::new(LimitKind::Rar50BufferedDecode, 536_870_912, 734_003_200))
             .to_string(),
             "RAR 5 filtered member requires buffered decoding of 734003200 bytes, above the configured limit of 536870912 bytes"
         );
@@ -1653,18 +1501,6 @@ mod tests {
         assert_eq!(
             Error::from(crate::codec::Error::InvalidData("bad symbol")).to_string(),
             "bad symbol"
-        );
-    }
-
-    #[test]
-    fn unsupported_family_feature_display_renders_family_and_feature() {
-        assert_eq!(
-            Error::UnsupportedFamilyFeature {
-                family: ArchiveFamily::Rar13,
-                feature: "recovery repair for RAR 1.3/1.4 archives",
-            }
-            .to_string(),
-            "feature recovery repair for RAR 1.3/1.4 archives is not supported by RAR 1.3/1.4",
         );
     }
 }

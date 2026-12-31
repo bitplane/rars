@@ -1129,10 +1129,10 @@ impl Entry {
         if actual == self.header.file_crc {
             Ok(())
         } else {
-            Err(Error::CrcMismatch {
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
                 expected: self.header.file_crc,
                 actual,
-            })
+            }))
         }
     }
 
@@ -1228,11 +1228,7 @@ impl Entry {
             )
             && matches!(
                 error,
-                Error::InvalidHeader(_)
-                    | Error::Codec(_)
-                    | Error::CrcMismatch { .. }
-                    | Error::Crc32Mismatch { .. }
-                    | Error::HashMismatch { .. }
+                Error::InvalidHeader(_) | Error::Codec(_) | Error::ChecksumMismatch(_)
             ) {
             Error::WrongPasswordOrCorruptData
         } else {

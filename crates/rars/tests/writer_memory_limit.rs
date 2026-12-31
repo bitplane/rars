@@ -115,11 +115,9 @@ fn a_ceiling_keeps_the_archive_and_survives_failed_writes() {
 
 #[test]
 fn recovery_io_bridge_preserves_resource_error_context() {
-    let expected = Error::MemoryLimitExceeded {
-        limit: 10,
-        required: 12,
-        dictionary_size: 0,
-    }
+    let expected = Error::LimitExceeded(
+        rars::LimitDetail::new(rars::LimitKind::Memory, 10, 12).with_dictionary_size(0),
+    )
     .at_entry(b"\xff".to_vec(), "writing");
     let recovery = rars::recovery::rar5::Error::from(std::io::Error::other(expected.clone()));
     assert_eq!(Error::from(recovery), expected);

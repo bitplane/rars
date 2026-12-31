@@ -66,7 +66,10 @@ fn publishes_one_worker_window_before_a_later_decode_failure() {
                             Ok(Box::new(io::sink()))
                         })
                         .unwrap_err();
-                    assert!(matches!(error.root_cause(), Error::Crc32Mismatch { .. }));
+                    assert!(matches!(
+                        error.root_cause(),
+                        Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+                    ));
                     assert_eq!(
                         opened,
                         (0..workers)

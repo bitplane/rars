@@ -1720,10 +1720,10 @@ impl Builder {
         progress: Option<&dyn WriteProgress>,
     ) -> Result<crate::WriterVolumes> {
         if self.format.family() != ArchiveFamily::Rar50Plus {
-            return Err(Error::UnsupportedFamilyFeature {
-                family: self.format.family(),
-                feature: "streaming managed volume output",
-            });
+            return Err(Error::unsupported(
+                self.format.family(),
+                "streaming managed volume output",
+            ));
         }
         let mut sink = crate::streaming::output::VolumeCollector::new(resources)?;
         self.write_volumes_to(&mut sink, resources, progress)?;

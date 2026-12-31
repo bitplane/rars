@@ -111,6 +111,18 @@ impl From<std::io::Error> for Error {
         match crate::Error::from(error) {
             crate::Error::Cancelled => Self::Cancelled,
             crate::Error::Codec(error) => error,
+            // Decoders match on their own refusals, so give them back that error.
+            crate::Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::CodecWorkspace,
+                limit,
+                required,
+                used: Some(used),
+                ..
+            }) => Self::WorkspaceLimitExceeded(Box::new(WorkspaceLimitError {
+                limit,
+                required,
+                used,
+            })),
             error => Self::Io(Box::new(error)),
         }
     }

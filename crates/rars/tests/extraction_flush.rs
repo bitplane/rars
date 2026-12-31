@@ -621,8 +621,10 @@ fn bad_checksum_never_flushes_even_when_bytes_are_salvaged() {
 
 fn assert_checksum_error(error: &Error, hash: bool) {
     match error.root_cause() {
-        Error::HashMismatch { .. } if hash => {}
-        Error::CrcMismatch { .. } | Error::Crc32Mismatch { .. } if !hash => {}
+        Error::ChecksumMismatch(rars::ChecksumDetail::Blake2sp) if hash => {}
+        Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. })
+        | Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+            if !hash => {}
         _ => panic!("{error:?}"),
     }
     assert_eq!(error.entry_context().unwrap().0, FIRST);

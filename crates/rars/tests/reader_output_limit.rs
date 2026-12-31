@@ -71,7 +71,11 @@ fn rar5_output_admission_covers_modes_and_preserves_content() {
                             assert_eq!(err.entry_context().unwrap().0, b"file");
                             assert!(matches!(
                                 err.root_cause(),
-                                Error::MemberOutputLimitExceeded { required: 256, .. }
+                                Error::LimitExceeded(rars::LimitDetail {
+                                    kind: rars::LimitKind::MemberOutput,
+                                    required: 256,
+                                    ..
+                                })
                             ));
                             assert_eq!(opened, 0);
                         } else {
@@ -330,11 +334,12 @@ fn actual_stored_output_is_guarded_when_legacy_header_understates_size() {
             if total {
                 assert!(matches!(
                     err.root_cause(),
-                    Error::TotalOutputLimitExceeded {
-                        used: 8,
+                    Error::LimitExceeded(rars::LimitDetail {
+                        kind: rars::LimitKind::TotalOutput,
+                        used: Some(8),
                         required: 72,
                         ..
-                    }
+                    })
                 ));
             }
         }
@@ -473,7 +478,13 @@ fn filtered_output_is_counted_once_and_limits_remain_distinct() {
             .unwrap_err();
         assert!(matches!(
             err.root_cause(),
-            Error::MemberOutputLimitExceeded { .. } | Error::TotalOutputLimitExceeded { .. }
+            Error::LimitExceeded(rars::LimitDetail {
+                kind: rars::LimitKind::MemberOutput,
+                ..
+            }) | Error::LimitExceeded(rars::LimitDetail {
+                kind: rars::LimitKind::TotalOutput,
+                ..
+            })
         ));
         let streamed = Rc::new(RefCell::new(Vec::new()));
         a.extract_to_with_options(
@@ -567,9 +578,7 @@ fn total_quota_counts_members_in_order_across_all_families_and_modes() {
                                 let used = if limit == 0 { 0 } else { 32 };
                                 let err = result.unwrap_err();
                                 assert!(
-                                    matches!(err.root_cause(), Error::TotalOutputLimitExceeded {
-                                    limit:l, used:u, required:r
-                                } if *l == limit && *u == used && *r == used + 32)
+                                    matches!(err.root_cause(), Error::LimitExceeded(rars::LimitDetail { kind: rars::LimitKind::TotalOutput, limit:l, used: Some(u), required:r, .. }) if *l == limit && *u == used && *r == used + 32)
                                 );
                                 assert_eq!(opened.len(), (used / 32) as usize);
                                 assert_eq!(
@@ -642,11 +651,12 @@ fn typed_parallel_calls_admit_total_before_later_payload_errors() {
         assert_eq!(opened, 1);
         assert!(matches!(
             err.root_cause(),
-            Error::TotalOutputLimitExceeded {
-                used: 32,
+            Error::LimitExceeded(rars::LimitDetail {
+                kind: rars::LimitKind::TotalOutput,
+                used: Some(32),
                 required: 64,
                 ..
-            }
+            })
         ));
     }
 }
@@ -714,7 +724,10 @@ fn total_quota_persists_across_regular_split_and_following_volume_members() {
         .unwrap_err();
         assert!(matches!(
             err.root_cause(),
-            Error::TotalOutputLimitExceeded { .. }
+            Error::LimitExceeded(rars::LimitDetail {
+                kind: rars::LimitKind::TotalOutput,
+                ..
+            })
         ));
         for (limit, used, required, count) in [
             (2079, 32, 2080, 1),
@@ -736,7 +749,7 @@ fn total_quota_persists_across_regular_split_and_following_volume_members() {
             if limit < 2112 {
                 let err = result.unwrap_err();
                 assert!(
-                    matches!(err.root_cause(), Error::TotalOutputLimitExceeded {used:u,required:r,..} if *u==used && *r==required)
+                    matches!(err.root_cause(), Error::LimitExceeded(rars::LimitDetail { kind: rars::LimitKind::TotalOutput, used: Some(u), required:r, .. }) if *u==used && *r==required)
                 );
             } else {
                 result.unwrap();
@@ -806,7 +819,11 @@ fn total_admission_precedes_compressed_payload_decryption_including_split_stream
                         assert_eq!(opened, 0);
                         assert!(matches!(
                             result.unwrap_err().root_cause(),
-                            Error::TotalOutputLimitExceeded { used: 0, .. }
+                            Error::LimitExceeded(rars::LimitDetail {
+                                kind: rars::LimitKind::TotalOutput,
+                                used: Some(0),
+                                ..
+                            })
                         ));
                     } else {
                         result.unwrap();

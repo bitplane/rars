@@ -338,10 +338,12 @@ fn admission_fails_before_io_and_indices_include_directories() {
     };
     assert!(matches!(
         archive.stage_rewrite_sources(&[1], ArchiveReadOptions::default(), &staging),
-        Err(Error::RewriteStagingLimitExceeded {
+        Err(Error::LimitExceeded(rars::LimitDetail {
+            kind: rars::LimitKind::RewriteStaging,
             limit: 2,
-            required: 3
-        })
+            required: 3,
+            ..
+        }))
     ));
     assert!(matches!(
         archive.stage_rewrite_sources(&[1, 1], ArchiveReadOptions::default(), &staging),

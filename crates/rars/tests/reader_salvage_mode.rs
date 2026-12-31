@@ -313,7 +313,10 @@ fn a_member_that_fails_its_checksum_is_delivered_whole_with_the_failure() {
             assert!(archive.header_damage().is_empty(), "{case}");
             assert_eq!(failed.len(), 1, "{case}: {failed:?}");
             assert_eq!(failed[0].0, b"m2.txt", "{case}");
-            assert!(failed[0].1.contains("Crc32Mismatch"), "{case}: {failed:?}");
+            assert!(
+                failed[0].1.contains("ChecksumMismatch(Crc32"),
+                "{case}: {failed:?}"
+            );
             for (name, data) in &members {
                 assert_eq!(output(&outputs, name), data, "{case}: {name:?}");
             }
@@ -705,7 +708,10 @@ fn the_rar50_scratch_path_delivers_a_failed_member() {
         reseal(&mut bytes, header.start, true);
         let (_, outputs, failed) = salvage_on(&bytes, Rar50Path::Scratch, 100);
         assert_eq!(failed.len(), 1, "{case}: {failed:?}");
-        assert!(failed[0].1.contains("Crc32Mismatch"), "{case}: {failed:?}");
+        assert!(
+            failed[0].1.contains("ChecksumMismatch(Crc32"),
+            "{case}: {failed:?}"
+        );
         assert_eq!(outputs, members, "{case}");
     }
 
@@ -1061,8 +1067,8 @@ fn a_legacy_member_that_runs_past_its_declared_size_is_reported_as_such() {
             assert_eq!(failed.len(), 1, "{case}: {failed:?}");
             let expected = match version {
                 ArchiveVersion::Rar29 => "has trailing data",
-                ArchiveVersion::Rar13 => "CrcMismatch",
-                _ => "Crc32Mismatch",
+                ArchiveVersion::Rar13 => "ChecksumMismatch(Sum16",
+                _ => "ChecksumMismatch(Crc32",
             };
             assert!(failed[0].1.contains(expected), "{case}: {failed:?}");
 
@@ -1441,7 +1447,10 @@ fn a_split_rar50_member_that_runs_past_its_declared_size_is_reported_as_a_whole_
             volumes[middle][end - 1] ^= 1;
             let (_, failed) = extract_set_with(&volumes, options);
             assert_eq!(failed[0].0, b"m2.txt", "{case}");
-            assert!(failed[0].1.contains("Crc32Mismatch"), "{case}: {failed:?}");
+            assert!(
+                failed[0].1.contains("ChecksumMismatch(Crc32"),
+                "{case}: {failed:?}"
+            );
         }
     }
 }
@@ -1496,7 +1505,7 @@ fn a_wrong_password_for_a_split_rar50_member_is_not_put_down_to_a_damaged_volume
     volumes[0][packed.start + 20] ^= 1;
     for salvage in [false, true] {
         for (password, reported) in [
-            ("secret", "Crc32Mismatch"),
+            ("secret", "ChecksumMismatch(Crc32"),
             ("wrong", "WrongPasswordOrCorruptData"),
         ] {
             let (_, failed) = extract_set(&volumes, Some(password.as_bytes()), salvage);

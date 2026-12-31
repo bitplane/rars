@@ -2968,7 +2968,11 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             e.root_cause(),
-            crate::Error::HeaderBytesLimitExceeded { required: 64, .. }
+            crate::Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::HeaderBytes,
+                required: 64,
+                ..
+            })
         ));
         assert_eq!(reader.reads, [7]);
     }
@@ -3515,7 +3519,7 @@ mod tests {
         assert_eq!(truncated_comment.file_comment(), Err(Error::TooShort));
         assert!(matches!(
             archive.entries[0].verify_checksum(b"wrong data"),
-            Err(Error::CrcMismatch { .. })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 { .. }))
         ));
     }
 
@@ -4053,7 +4057,10 @@ mod tests {
             } => {
                 assert_eq!(name, b"plain.bin");
                 assert_eq!(operation, "extracting");
-                assert!(matches!(*source, Error::CrcMismatch { .. }));
+                assert!(matches!(
+                    *source,
+                    Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 { .. })
+                ));
             }
             other => panic!("expected AtEntry annotation, got {other:?}"),
         }
@@ -4097,8 +4104,11 @@ mod tests {
                 assert_eq!(name, b"split.bin");
                 assert_eq!(operation, "extracting");
                 assert!(
-                    matches!(*source, Error::CrcMismatch { .. }),
-                    "expected CrcMismatch source, got {source:?}"
+                    matches!(
+                        *source,
+                        Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 { .. })
+                    ),
+                    "expected a checksum mismatch, got {source:?}"
                 );
             }
             other => panic!("expected AtEntry annotation, got {other:?}"),

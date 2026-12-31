@@ -130,7 +130,10 @@ fn split_streaming_integrity_failure_can_follow_partial_emission() {
         })
         .unwrap_err();
         assert!(
-            matches!(error.root_cause(), Error::Crc32Mismatch { .. }),
+            matches!(
+                error.root_cause(),
+                Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+            ),
             "{error:?}"
         );
         if limit == 1 {

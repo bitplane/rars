@@ -342,9 +342,10 @@ impl Archive {
 pub fn rewrite_payload_bytes(payloads: &[RewritePayload]) -> Result<u64> {
     payloads.iter().try_fold(0u64, |sum, payload| {
         sum.checked_add(payload.size)
-            .ok_or(Error::RewriteStagingLimitExceeded {
-                limit: u64::MAX,
-                required: u64::MAX,
-            })
+            .ok_or(Error::LimitExceeded(crate::LimitDetail::new(
+                crate::LimitKind::RewriteStaging,
+                u64::MAX,
+                u64::MAX,
+            )))
     })
 }

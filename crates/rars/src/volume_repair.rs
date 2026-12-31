@@ -561,7 +561,10 @@ mod tests {
             repair.add(None, damaged).unwrap();
             assert!(matches!(
                 repair.damaged_recovery(),
-                [(1, Error::Crc32Mismatch { .. })]
+                [(
+                    1,
+                    Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
+                )]
             ));
             let error = repair
                 .repair_to(|_| panic!("nothing to write"))

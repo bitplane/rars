@@ -1726,8 +1726,9 @@ fn rejects_unsupported_stored_split_cipher_without_decoding_or_diagnostics() {
     .unwrap_err();
     assert!(matches!(
         error.root_cause(),
-        Error::UnsupportedEncryption {
-            unpack_version: 17,
+        Error::UnsupportedFeature {
+            unpack_version: Some(17),
+            method: None,
             ..
         }
     ));
@@ -1779,8 +1780,9 @@ fn extracts_stored_members_through_public_member_writer_for_each_cipher() {
                 let mut output = Vec::new();
                 assert!(matches!(
                     unsupported.write_to(&archive, password, &mut output),
-                    Err(Error::UnsupportedEncryption {
-                        unpack_version: 17,
+                    Err(Error::UnsupportedFeature {
+                        unpack_version: Some(17),
+                        method: None,
                         ..
                     })
                 ));
@@ -4913,7 +4915,7 @@ fn rejects_corrupt_rar15_40_header_checksum() {
 
     assert!(matches!(
         Archive::parse(&bytes),
-        Err(Error::CrcMismatch { .. })
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. }))
     ));
 }
 
@@ -4929,8 +4931,12 @@ fn rejects_corrupt_rar15_40_stored_payload_checksum() {
     let archive = Archive::parse(&bytes).unwrap();
 
     match collect_extract(&archive) {
-        Err(Error::Crc32Mismatch { .. }) => {}
-        Err(Error::AtEntry { source, .. }) if matches!(*source, Error::Crc32Mismatch { .. }) => {}
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })) => {}
+        Err(Error::AtEntry { source, .. })
+            if matches!(
+                *source,
+                Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+            ) => {}
         other => panic!("expected checksum error, got {other:?}"),
     }
 }
@@ -5443,7 +5449,7 @@ fn sfx_cut_inside_trailing_recovery_record_still_tests() {
     damaged[recovery_at + 9] ^= 0x01;
     assert!(matches!(
         Archive::parse(&damaged),
-        Err(Error::CrcMismatch { .. })
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. }))
     ));
 }
 
@@ -5726,8 +5732,9 @@ fn encrypted_rar300_newsub_recovery_is_rejected_before_decoding() {
     assert!(matches!(
         archive.repair_protect_head(),
         Err(Error::UnsupportedFeature {
-            version: ArchiveVersion::Rar30,
-            feature: "encrypted RAR 3.x NEWSUB recovery record",
+            family: rars::ArchiveFamily::Rar15To40,
+            feature: "encrypted NEWSUB recovery record",
+            ..
         })
     ));
 }
@@ -5773,8 +5780,8 @@ fn rejects_corrupt_compressed_rar300_newsub_recovery_record_fixture() {
         err,
         Error::InvalidHeader(_)
             | Error::Codec(_)
-            | Error::Crc32Mismatch { .. }
-            | Error::CrcMismatch { .. }
+            | Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+            | Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. })
     ));
 }
 
@@ -5835,7 +5842,10 @@ fn rar250_recovery_rejects_incorrect_parity() {
     let damaged = Archive::parse(&bytes).unwrap();
     let result = damaged.repair_protect_head();
     assert!(
-        matches!(result, Err(Error::CrcMismatch { .. })),
+        matches!(
+            result,
+            Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. }))
+        ),
         "{:?}",
         result.as_ref().map(Vec::len)
     );
@@ -5930,7 +5940,10 @@ fn rar300_recovery_rejects_incorrect_parity() {
     let damaged = Archive::parse(&bytes).unwrap();
     let result = damaged.repair_protect_head();
     assert!(
-        matches!(result, Err(Error::CrcMismatch { .. })),
+        matches!(
+            result,
+            Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. }))
+        ),
         "{:?}",
         result.as_ref().map(Vec::len)
     );
@@ -7778,7 +7791,7 @@ fn rejects_rar20_unix_owner_subblock_with_corrupted_owner_name() {
 
     assert!(matches!(
         Archive::parse(&bytes),
-        Err(Error::CrcMismatch { .. })
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. }))
     ));
 }
 
@@ -7801,7 +7814,7 @@ fn rejects_corrupted_rar20_unix_owner_name_from_path() {
 
     assert!(matches!(
         Archive::parse_path(&path),
-        Err(Error::CrcMismatch { .. })
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. }))
     ));
 }
 

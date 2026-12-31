@@ -12,7 +12,10 @@ pub(crate) use refusals::assert_each_refusal;
 pub(crate) fn is_refusal(error: &crate::Error) -> bool {
     matches!(
         error.root_cause(),
-        crate::Error::Codec(Error::WorkspaceLimitExceeded(_))
+        crate::Error::LimitExceeded(crate::LimitDetail {
+            kind: crate::LimitKind::CodecWorkspace,
+            ..
+        })
     )
 }
 

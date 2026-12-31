@@ -93,10 +93,10 @@ impl FileHeader {
         let size = self.known_unpacked_size().ok_or_else(|| {
             self.entry_error(
                 "limiting output",
-                Error::UnsupportedFeature {
-                    version: crate::ArchiveVersion::Rar50,
-                    feature: "output-limited extraction of an unknown-size member",
-                },
+                Error::unsupported(
+                    crate::ArchiveFamily::Rar50Plus,
+                    "output-limited extraction of an unknown-size member",
+                ),
             )
         })?;
         budget.check(size, &self.name)
@@ -116,7 +116,11 @@ impl FileHeader {
         if required > limit {
             return Err(self.entry_error(
                 "checking dictionary limit",
-                Error::Rar50DictionaryLimitExceeded { limit, required },
+                Error::LimitExceeded(crate::LimitDetail::new(
+                    crate::LimitKind::Rar50Dictionary,
+                    limit,
+                    required,
+                )),
             ));
         }
         Ok(())
@@ -348,7 +352,10 @@ impl FileHeader {
             actual = keys.checked_crc_mac(actual)?;
         }
         if actual != expected {
-            return Err(Error::Crc32Mismatch { expected, actual });
+            return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
+                expected,
+                actual,
+            }));
         }
         Ok(())
     }
@@ -363,7 +370,7 @@ impl FileHeader {
             actual = keys.checked_hash_mac(actual)?;
         }
         if !constant_time_eq(expected, &actual) {
-            return Err(Error::HashMismatch { hash_type: 0 });
+            return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp));
         }
         Ok(())
     }
@@ -471,10 +478,10 @@ impl FileHeader {
         let verify = checksum == CommentChecksum::Verify;
         let mut budget = crate::output_limit::OutputBudget::new(options);
         if budget.is_limited() && self.known_unpacked_size().is_none() {
-            return Err(Error::UnsupportedFeature {
-                version: crate::ArchiveVersion::Rar50,
-                feature: "output-limited decoding of an unknown-size comment",
-            });
+            return Err(Error::unsupported(
+                crate::ArchiveFamily::Rar50Plus,
+                "output-limited decoding of an unknown-size comment",
+            ));
         }
         budget.check(self.unpacked_size, &self.name)?;
         if !self.is_stored() {
@@ -483,7 +490,11 @@ impl FileHeader {
                 if required > limit {
                     return Err(self.entry_error(
                         "checking dictionary limit",
-                        Error::Rar50DictionaryLimitExceeded { limit, required },
+                        Error::LimitExceeded(crate::LimitDetail::new(
+                            crate::LimitKind::Rar50Dictionary,
+                            limit,
+                            required,
+                        )),
                     ));
                 }
             }
@@ -731,10 +742,11 @@ impl FileHeader {
         let mut hash = streaming_hash_verifier(self)?;
         let decode_error = |error| match error {
             StreamDecodeError::Decode(error) => Error::from(error),
-            StreamDecodeError::FilteredMember => Error::Rar50BufferedDecodeLimitExceeded {
-                limit: buffered_decode_limit,
-                required: self.unpacked_size,
-            },
+            StreamDecodeError::FilteredMember => Error::LimitExceeded(crate::LimitDetail::new(
+                crate::LimitKind::Rar50BufferedDecode,
+                buffered_decode_limit,
+                self.unpacked_size,
+            )),
             StreamDecodeError::Sink(error) => Error::from(error),
         };
         if let Some(_charge) = pipelined {
@@ -1317,10 +1329,10 @@ impl member_batches::Sequential for Archive {
         Some(if selected && links.mode() != LinkMode::Emit {
             Err(file.entry_error(
                 "selecting",
-                Error::UnsupportedFeature {
-                    version: crate::ArchiveVersion::Rar50,
-                    feature: "extracting redirections through extraction control",
-                },
+                Error::unsupported(
+                    crate::ArchiveFamily::Rar50Plus,
+                    "extracting redirections through extraction control",
+                ),
             ))
         } else {
             links.emit_rar50(file, redirection, &options)
@@ -2292,7 +2304,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(error, Error::AtEntry { source, .. }
-            if matches!(*source, Error::Crc32Mismatch { .. })));
+            if matches!(*source, Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }))));
         assert_eq!(opened, vec![b"first".to_vec()]);
     }
 
@@ -2653,7 +2665,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error.root_cause(),
-            Error::HashMismatch { hash_type: 0 }
+            Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp)
         ));
         assert!(captured.borrow().is_empty());
     }
@@ -2925,7 +2937,7 @@ mod tests {
         wrong.hash.as_mut().unwrap().data[31] ^= 0x01;
         assert!(matches!(
             wrong.verify_integrity_with_keys(data, None),
-            Err(Error::HashMismatch { hash_type: 0 })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp))
         ));
     }
 
@@ -2952,7 +2964,7 @@ mod tests {
         bad_length.data_crc32 = Some(0);
         assert!(matches!(
             bad_length.verify_integrity_with_keys(data, None),
-            Err(Error::Crc32Mismatch { .. })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }))
         ));
     }
 
@@ -3138,7 +3150,7 @@ mod tests {
         crc_only.hash = None;
         assert!(matches!(
             crc_only.verify_streaming_integrity(crc, None, None),
-            Err(Error::Crc32Mismatch { .. })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }))
         ));
 
         let (crc, _) = make_state();
@@ -3150,7 +3162,7 @@ mod tests {
         bad_hash.data_crc32 = None;
         assert!(matches!(
             bad_hash.verify_streaming_integrity(crc, Some((wrong_expected, hasher)), None),
-            Err(Error::HashMismatch { hash_type: 0 })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp))
         ));
 
         let empty = plain_file(b"e.txt", b"", None);
@@ -3554,7 +3566,10 @@ mod tests {
         last.data_crc32 = Some(last.data_crc32.unwrap() ^ 1);
         let error =
             extract_volumes_to(&volumes, options, |_| Ok(Box::new(std::io::sink()))).unwrap_err();
-        assert!(matches!(error.root_cause(), Error::Crc32Mismatch { .. }));
+        assert!(matches!(
+            error.root_cause(),
+            Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
+        ));
     }
 
     #[test]
@@ -3581,10 +3596,10 @@ mod tests {
                 if crc == Some(1) {
                     assert!(matches!(
                         error.root_cause(),
-                        Error::Crc32Mismatch {
+                        Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                             expected: 1,
                             actual: 0
-                        }
+                        })
                     ));
                 } else {
                     assert!(matches!(
@@ -3619,7 +3634,7 @@ mod tests {
         file.verify_integrity_with_keys(data, Some(&keys)).unwrap();
         assert!(matches!(
             file.verify_integrity_with_keys(b"damaged", Some(&keys)),
-            Err(Error::Crc32Mismatch { .. })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }))
         ));
         file.block.data_range = 0..data.len();
         file.block.data_size = Some(data.len() as u64);
@@ -3809,7 +3824,10 @@ mod tests {
         })
         .unwrap_err();
         assert!(
-            matches!(err, Error::Crc32Mismatch { .. }),
+            matches!(
+                err,
+                Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
+            ),
             "expected CRC mismatch, got {err:?}"
         );
     }
@@ -3827,7 +3845,10 @@ mod tests {
         })
         .unwrap_err();
         assert!(
-            matches!(err, Error::HashMismatch { hash_type: 0 }),
+            matches!(
+                err,
+                Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp)
+            ),
             "expected hash mismatch, got {err:?}"
         );
     }
@@ -3931,9 +3952,7 @@ mod tests {
                             assert!(!opened);
                             assert_eq!(error.kind(), crate::ErrorKind::ResourceLimit);
                             assert!(
-                                matches!(error.root_cause(), Error::Rar50DictionaryLimitExceeded {
-                                limit: actual, required: size
-                            } if *actual == limit && *size == required)
+                                matches!(error.root_cause(), Error::LimitExceeded(crate::LimitDetail { kind: crate::LimitKind::Rar50Dictionary, limit: actual, required: size, .. }) if *actual == limit && *size == required)
                             );
                             assert_eq!(error.entry_context().unwrap().0, b"limited");
                         } else {

@@ -338,10 +338,10 @@ fn measure_volume_member(
     };
     validate(member.name, options.target, len).map_err(at("preparing volume member"))?;
     if member.file_comment.is_some() {
-        return Err(Error::UnsupportedFeature {
-            version: options.target,
-            feature: "volume_file_comment",
-        });
+        return Err(Error::unsupported(
+            options.target.family(),
+            "file comment in a volume set",
+        ));
     }
     Ok(len)
 }

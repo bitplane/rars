@@ -67,10 +67,10 @@ impl<'a> ExtractedLink<'a> {
             4 => Self::HardLink { target },
             5 => Self::FileCopy { target },
             _ => {
-                return Err(Error::UnsupportedFeature {
-                    version: crate::ArchiveVersion::Rar50,
-                    feature: "RAR 5 unsupported file redirection type",
-                })
+                return Err(Error::unsupported(
+                    crate::ArchiveFamily::Rar50Plus,
+                    "unknown file redirection type",
+                ))
             }
         })
     }
@@ -412,7 +412,7 @@ mod tests {
                 matches!(
                     ExtractedLink::rar50(&record),
                     Err(Error::UnsupportedFeature {
-                        feature: "RAR 5 unsupported file redirection type",
+                        feature: "unknown file redirection type",
                         ..
                     })
                 ),

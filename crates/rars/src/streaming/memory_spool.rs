@@ -266,12 +266,10 @@ mod tests {
     }
 
     fn refused(limit: u64, required: u64, used: u64) -> Error {
-        let error = crate::codec::WorkspaceLimitError {
-            limit,
-            required,
-            used,
-        };
-        Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(Box::new(error)))
+        Error::LimitExceeded(
+            crate::LimitDetail::new(crate::LimitKind::CodecWorkspace, limit, required)
+                .with_used(used),
+        )
     }
 
     #[test]

@@ -937,7 +937,7 @@ impl VolumeMap {
                 }
             };
             match parsed {
-                Err(Error::Crc32Mismatch { .. } | Error::CrcMismatch { .. }) => {
+                Err(Error::ChecksumMismatch(_)) => {
                     volume.damaged = Some(len);
                     return;
                 }

@@ -716,7 +716,7 @@ fn legacy_builder_rejects_modern_streaming_outputs_before_creating_files() {
     let resources = rars::WriterResources::default();
     assert!(matches!(
         builder.to_volume_output(&resources, None),
-        Err(rars::Error::UnsupportedFamilyFeature {
+        Err(rars::Error::UnsupportedFeature {
             feature: "streaming managed volume output",
             ..
         })

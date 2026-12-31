@@ -93,10 +93,12 @@ fn member_handler_can_continue_after_a_member_output_limit() {
         assert!(
             matches!(
                 error.root_cause(),
-                Error::MemberOutputLimitExceeded {
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::MemberOutput,
                     limit: 64,
-                    required: 4096
-                }
+                    required: 4096,
+                    ..
+                })
             ),
             "{version:?}: {error}"
         );
@@ -120,10 +122,12 @@ fn member_handler_can_continue_after_a_member_output_limit() {
             assert_eq!(member.meta.name, b"first");
             assert!(matches!(
                 error.root_cause(),
-                Error::MemberOutputLimitExceeded {
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::MemberOutput,
                     limit: 64,
-                    required: 4096
-                }
+                    required: 4096,
+                    ..
+                })
             ));
             handler_calls.fetch_add(1, Ordering::Relaxed);
             Ok(rars::ExtractionErrorAction::Continue)
@@ -152,10 +156,12 @@ fn volume_api_member_handler_can_continue_after_a_member_output_limit() {
             assert_eq!(member.meta.name, b"first");
             assert!(matches!(
                 error.root_cause(),
-                Error::MemberOutputLimitExceeded {
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::MemberOutput,
                     limit: 64,
-                    required: 4096
-                }
+                    required: 4096,
+                    ..
+                })
             ));
             handler_calls.fetch_add(1, Ordering::Relaxed);
             Ok(rars::ExtractionErrorAction::Continue)
@@ -181,7 +187,11 @@ fn volume_api_member_handler_can_continue_after_a_dictionary_limit() {
     let handler = |member: &rars::ArchiveMember, error: &Error| {
         assert!(matches!(
             error.root_cause(),
-            Error::Rar50DictionaryLimitExceeded { limit: 0, .. }
+            Error::LimitExceeded(rars::LimitDetail {
+                kind: rars::LimitKind::Rar50Dictionary,
+                limit: 0,
+                ..
+            })
         ));
         failed.lock().unwrap().push(member.meta.name.clone());
         Ok(rars::ExtractionErrorAction::Continue)
@@ -236,10 +246,12 @@ fn volume_api_split_member_limits_remain_terminal() {
     .unwrap_err();
     assert!(matches!(
         error.root_cause(),
-        Error::MemberOutputLimitExceeded {
+        Error::LimitExceeded(rars::LimitDetail {
+            kind: rars::LimitKind::MemberOutput,
             limit: 64,
-            required: 4096
-        }
+            required: 4096,
+            ..
+        })
     ));
     assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
 }
@@ -489,7 +501,10 @@ fn operation_wide_and_solid_member_limits_remain_terminal() {
         .unwrap_err();
     assert!(matches!(
         error.root_cause(),
-        Error::TotalOutputLimitExceeded { .. }
+        Error::LimitExceeded(rars::LimitDetail {
+            kind: rars::LimitKind::TotalOutput,
+            ..
+        })
     ));
     assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
 
@@ -504,7 +519,10 @@ fn operation_wide_and_solid_member_limits_remain_terminal() {
         .unwrap_err();
     assert!(matches!(
         error.root_cause(),
-        Error::MemberOutputLimitExceeded { .. }
+        Error::LimitExceeded(rars::LimitDetail {
+            kind: rars::LimitKind::MemberOutput,
+            ..
+        })
     ));
     assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
 }
@@ -519,7 +537,10 @@ fn parallel_member_handler_can_continue_after_a_member_output_limit() {
             assert_eq!(member.meta.name, b"first");
             assert!(matches!(
                 error.root_cause(),
-                Error::MemberOutputLimitExceeded { .. }
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::MemberOutput,
+                    ..
+                })
             ));
             handler_calls.fetch_add(1, Ordering::Relaxed);
             Ok(rars::ExtractionErrorAction::Continue)
@@ -556,7 +577,10 @@ fn parallel_member_handler_can_continue_after_a_member_output_limit() {
             .unwrap_err();
         assert!(matches!(
             error.root_cause(),
-            Error::TotalOutputLimitExceeded { .. }
+            Error::LimitExceeded(rars::LimitDetail {
+                kind: rars::LimitKind::TotalOutput,
+                ..
+            })
         ));
         assert_eq!(terminal_handler_calls.load(Ordering::Relaxed), 0);
     }
@@ -604,7 +628,10 @@ fn extract_under_workspace_limit(
         assert!(
             matches!(
                 error.root_cause(),
-                Error::Codec(rars::codec::Error::WorkspaceLimitExceeded(_))
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::CodecWorkspace,
+                    ..
+                })
             ),
             "{error}"
         );
@@ -1145,10 +1172,12 @@ fn a_solid_skip_budget_decodes_a_skipped_member_and_delivers_the_ones_after_it()
         assert!(
             matches!(
                 error.root_cause(),
-                Error::SolidSkipBudgetExceeded {
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::SolidSkipBudget,
                     limit: 8191,
-                    required: 8192
-                }
+                    required: 8192,
+                    ..
+                })
             ),
             "{version:?}: {error}"
         );

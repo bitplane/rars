@@ -12,7 +12,12 @@ pub(crate) fn check(limit: Option<u64>, required: u64, name: &[u8]) -> Result<()
 }
 
 fn error(limit: u64, required: u64, name: &[u8]) -> Error {
-    Error::MemberOutputLimitExceeded { limit, required }.at_entry(name.to_vec(), "limiting output")
+    Error::LimitExceeded(crate::LimitDetail::new(
+        crate::LimitKind::MemberOutput,
+        limit,
+        required,
+    ))
+    .at_entry(name.to_vec(), "limiting output")
 }
 
 /// Owned by one sequential extraction operation, including all its volumes.
@@ -57,10 +62,11 @@ impl OutputBudget {
     }
 
     fn skip_error(&self, limit: u64, additional: u64) -> Error {
-        Error::SolidSkipBudgetExceeded {
+        Error::LimitExceeded(crate::LimitDetail::new(
+            crate::LimitKind::SolidSkipBudget,
             limit,
-            required: self.skipped.saturating_add(additional),
-        }
+            self.skipped.saturating_add(additional),
+        ))
     }
 
     pub(crate) fn check(&self, required: u64, name: &[u8]) -> Result<()> {
@@ -86,11 +92,14 @@ impl OutputBudget {
     }
 
     fn total_error(&self, limit: u64, additional: u64) -> Error {
-        Error::TotalOutputLimitExceeded {
-            limit,
-            required: self.used.saturating_add(additional),
-            used: self.used,
-        }
+        Error::LimitExceeded(
+            crate::LimitDetail::new(
+                crate::LimitKind::TotalOutput,
+                limit,
+                self.used.saturating_add(additional),
+            )
+            .with_used(self.used),
+        )
     }
 
     pub(crate) fn run<W: Write, T>(
@@ -225,10 +234,11 @@ impl<W: Write> Write for LimitedWriter<'_, W> {
             let count = bytes.len() as u64;
             if let Some(limit) = self.budget.member_limit {
                 if count > limit - self.written {
-                    self.exceeded = Some(Error::MemberOutputLimitExceeded {
+                    self.exceeded = Some(Error::LimitExceeded(crate::LimitDetail::new(
+                        crate::LimitKind::MemberOutput,
                         limit,
-                        required: self.written.saturating_add(count),
-                    });
+                        self.written.saturating_add(count),
+                    )));
                 }
             }
             if self.exceeded.is_none() {
@@ -382,13 +392,16 @@ mod tests {
         let err = budget
             .run(b"first", Short, |w| {
                 w.write_all(b"abc")?;
-                Err::<(), _>(Error::Crc32Mismatch {
+                Err::<(), _>(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                     expected: 1,
                     actual: 2,
-                })
+                }))
             })
             .unwrap_err();
-        assert!(matches!(err, Error::Crc32Mismatch { .. }));
+        assert!(matches!(
+            err,
+            Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
+        ));
         assert_eq!(budget.used, 3);
         budget.check(3, b"second").unwrap();
         let err = budget
@@ -408,11 +421,13 @@ mod tests {
         assert_eq!(err.entry_context().unwrap().0, b"second");
         assert!(matches!(
             err.root_cause(),
-            Error::TotalOutputLimitExceeded {
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::TotalOutput,
                 limit: 6,
-                used: 4,
-                required: 7
-            }
+                used: Some(4),
+                required: 7,
+                ..
+            })
         ));
     }
 
@@ -424,7 +439,7 @@ mod tests {
         budget.check(1, b"member").unwrap();
         let err = budget.check(2, b"member").unwrap_err();
         assert!(
-            matches!(err.root_cause(), Error::TotalOutputLimitExceeded { limit:u64::MAX, required:u64::MAX, used } if *used == u64::MAX - 1)
+            matches!(err.root_cause(), Error::LimitExceeded(crate::LimitDetail { kind: crate::LimitKind::TotalOutput, limit:u64::MAX, required:u64::MAX, used: Some(used), .. }) if *used == u64::MAX - 1)
         );
         budget
             .run(b"member", io::sink(), |w| {
@@ -441,7 +456,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err.root_cause(),
-            Error::TotalOutputLimitExceeded { used: u64::MAX, .. }
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::TotalOutput,
+                used: Some(u64::MAX),
+                ..
+            })
         ));
     }
 
@@ -463,7 +482,13 @@ mod tests {
                     .unwrap_err(),
             ] {
                 assert_eq!(
-                    matches!(err.root_cause(), Error::MemberOutputLimitExceeded { .. }),
+                    matches!(
+                        err.root_cause(),
+                        Error::LimitExceeded(crate::LimitDetail {
+                            kind: crate::LimitKind::MemberOutput,
+                            ..
+                        })
+                    ),
                     expected_member
                 );
                 assert_eq!(err.kind(), crate::ErrorKind::ResourceLimit);
@@ -506,10 +531,12 @@ mod tests {
         assert_eq!(out, b"ab");
         assert!(matches!(
             err.root_cause(),
-            Error::MemberOutputLimitExceeded {
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::MemberOutput,
                 limit: 3,
-                required: 4
-            }
+                required: 4,
+                ..
+            })
         ));
         assert_eq!(err.kind(), crate::ErrorKind::ResourceLimit);
     }
@@ -566,10 +593,12 @@ mod tests {
         let refused = budget.check(4, b"two").unwrap_err();
         assert!(matches!(
             refused.root_cause(),
-            Error::SolidSkipBudgetExceeded {
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::SolidSkipBudget,
                 limit: 7,
-                required: 8
-            }
+                required: 8,
+                ..
+            })
         ));
         // ...and so is output past what was declared.
         let error = budget
@@ -577,7 +606,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error.root_cause(),
-            Error::SolidSkipBudgetExceeded { limit: 7, .. }
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::SolidSkipBudget,
+                limit: 7,
+                ..
+            })
         ));
         assert_eq!(error.entry_context().unwrap().0, b"two");
 

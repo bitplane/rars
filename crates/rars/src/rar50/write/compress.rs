@@ -5390,7 +5390,10 @@ mod tests {
         assert!(matches!(
             WriterResources::new((size * 4 + 2 * 1024 * 1024) as u64)
                 .acquire(required, size as u64),
-            Err(Error::MemoryLimitExceeded { .. })
+            Err(Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::Memory,
+                ..
+            }))
         ));
         // A large configured dictionary must not charge unreachable links.
         let mut larger = plan.clone();
@@ -6457,7 +6460,13 @@ mod incompressible_probe_tests {
             &|_, error| error,
         );
         assert!(
-            matches!(result, Err(Error::MemoryLimitExceeded { .. })),
+            matches!(
+                result,
+                Err(Error::LimitExceeded(crate::LimitDetail {
+                    kind: crate::LimitKind::Memory,
+                    ..
+                }))
+            ),
             "{:?}",
             result.map(|members| members.len())
         );

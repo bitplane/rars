@@ -18,7 +18,7 @@ use crate::member_batches::{self, Plan};
 pub(crate) use crate::source::ArchiveSource;
 use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
-#[cfg(any(feature = "write", feature = "recovery"))]
+#[cfg(feature = "write")]
 use crate::ArchiveVersion;
 use crate::VolumeRepairState;
 use std::fs::File;
@@ -475,10 +475,10 @@ impl FileHeader {
         if actual == self.file_crc {
             Ok(())
         } else {
-            Err(Error::Crc32Mismatch {
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                 expected: self.file_crc,
                 actual,
-            })
+            }))
         }
     }
 
@@ -632,10 +632,10 @@ impl FileHeader {
         } else {
             Err(self.map_encrypted_payload_error(
                 password,
-                Error::Crc32Mismatch {
+                Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                     expected: self.file_crc,
                     actual,
-                },
+                }),
             ))
         }
     }
@@ -675,21 +675,8 @@ impl FileHeader {
             | Error::UnsupportedWriterOption { .. }
             | Error::CannotSkipSolidMember
             | Error::BrokenSolidChain
-            | Error::MemberOutputLimitExceeded { .. }
-            | Error::SolidSkipBudgetExceeded { .. }
-            | Error::HeaderCountLimitExceeded { .. }
-            | Error::HeaderBytesLimitExceeded { .. }
-            | Error::TotalOutputLimitExceeded { .. }
-            | Error::Rar50DictionaryLimitExceeded { .. }
-            | Error::Rar50BufferedDecodeLimitExceeded { .. }
-            | Error::MemoryLimitExceeded { .. }
-            | Error::Rar50ScratchLimitExceeded { .. }
-            | Error::RewriteStagingLimitExceeded { .. }
+            | Error::LimitExceeded(_)
             | Error::UnrewritableEntry { .. }
-            | Error::Rar50FilterMemoryLimitExceeded { .. }
-            | Error::UnsupportedFamilyFeature { .. }
-            | Error::UnsupportedCompression { .. }
-            | Error::UnsupportedEncryption { .. }
             | Error::TooShort
             | Error::Io(_)
             | Error::AtArchiveOffset { .. }
@@ -718,9 +705,7 @@ impl FileHeader {
             | Error::Rar20Crypto(_)
             | Error::Rar30Crypto(_)
             | Error::Rar50Crypto(_)
-            | Error::CrcMismatch { .. }
-            | Error::Crc32Mismatch { .. }
-            | Error::HashMismatch { .. }
+            | Error::ChecksumMismatch(_)
             // A wrong password decrypts to noise, which can decode as a filter
             // program definition well before any checksum is reached.
             | Error::Rar3VmProgramRefused
@@ -738,10 +723,10 @@ impl FileHeader {
         } else {
             Err(self.map_encrypted_payload_error(
                 password,
-                Error::Crc32Mismatch {
+                Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                     expected: self.file_crc,
                     actual,
-                },
+                }),
             ))
         }
     }
@@ -805,10 +790,11 @@ impl CommentHeader {
                 decoder.read_control = control;
                 decoder.decode_member_to(packed, target, writer)?;
             } else {
-                return Err(Error::UnsupportedCompression {
-                    family: "RAR 1.5 comment",
-                    unpack_version: self.unp_ver,
-                    method: self.method,
+                return Err(Error::UnsupportedFeature {
+                    family: crate::ArchiveFamily::Rar15To40,
+                    feature: "comment compression",
+                    unpack_version: Some(self.unp_ver),
+                    method: Some(self.method),
                 });
             }
             Ok(())
@@ -818,10 +804,10 @@ impl CommentHeader {
             budget.control.check()?;
             Ok(data)
         } else {
-            Err(Error::CrcMismatch {
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
                 expected: self.comment_crc,
                 actual,
-            })
+            }))
         }
     }
 }
@@ -2557,7 +2543,10 @@ impl SectorParity<'_> {
             let expected =
                 u16::from_le_bytes(self.tags[index * 2..index * 2 + 2].try_into().unwrap());
             if actual != expected {
-                return Err(Error::CrcMismatch { expected, actual });
+                return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
+                    expected,
+                    actual,
+                }));
             }
             let offset = index * 512;
             let write_len = 512.min(self.len - offset);
@@ -2574,10 +2563,10 @@ fn newsub_recovery_data(
     control: &crate::read_control::ReadControl,
 ) -> Result<Vec<u8>> {
     if recovery.file.is_encrypted() {
-        return Err(Error::UnsupportedFeature {
-            version: ArchiveVersion::Rar30,
-            feature: "encrypted RAR 3.x NEWSUB recovery record",
-        });
+        return Err(Error::unsupported(
+            crate::ArchiveFamily::Rar15To40,
+            "encrypted NEWSUB recovery record",
+        ));
     }
     if recovery.file.method == 0x30 {
         if recovery.file.pack_size != recovery.file.unp_size {
@@ -3032,7 +3021,11 @@ fn cut_encrypted_header(
 #[cfg(feature = "encryption")]
 fn first_header_error(first: bool, error: Error) -> Error {
     match error {
-        Error::TooShort | Error::InvalidHeader(_) | Error::CrcMismatch { .. } if first => {
+        Error::TooShort
+        | Error::InvalidHeader(_)
+        | Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 { .. })
+            if first =>
+        {
             Error::WrongPasswordOrCorruptData
         }
         error => error,
@@ -3046,10 +3039,10 @@ fn parse_decrypted_header(header: &[u8], first: bool) -> Result<BlockHeader> {
     if first && !should_validate_header_crc(block.head_type) {
         let actual = (crc32(&header[2..]) & 0xffff) as u16;
         if actual != block.head_crc {
-            return Err(Error::CrcMismatch {
+            return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
                 expected: block.head_crc,
                 actual,
-            });
+            }));
         }
     }
     Ok(block)
@@ -3405,7 +3398,10 @@ impl<W: Write + ?Sized> Write for CrcWriter<'_, W> {
 fn parse_block_header(input: &[u8], offset: usize) -> Result<BlockHeader> {
     let (block, mismatch) = parse_block_header_unchecked(input, offset)?;
     match mismatch {
-        Some((expected, actual)) => Err(Error::CrcMismatch { expected, actual }),
+        Some((expected, actual)) => Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
+            expected,
+            actual,
+        })),
         None => Ok(block),
     }
 }
@@ -3430,7 +3426,10 @@ fn parse_block_header_flagged(
             );
             Ok((block, true))
         }
-        Some((expected, actual)) => Err(Error::CrcMismatch { expected, actual }),
+        Some((expected, actual)) => Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
+            expected,
+            actual,
+        })),
         None => Ok((block, false)),
     }
 }
@@ -4008,7 +4007,11 @@ mod tests {
             .expect_err("header budget must refuse");
         assert!(matches!(
             e.root_cause(),
-            crate::Error::HeaderBytesLimitExceeded { required: 64, .. }
+            crate::Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::HeaderBytes,
+                required: 64,
+                ..
+            })
         ));
         assert_eq!(reader.reads, [7]);
 
@@ -4034,7 +4037,11 @@ mod tests {
             .expect_err("header budget must refuse");
             assert!(matches!(
                 e.root_cause(),
-                crate::Error::HeaderBytesLimitExceeded { required: 64, .. }
+                crate::Error::LimitExceeded(crate::LimitDetail {
+                    kind: crate::LimitKind::HeaderBytes,
+                    required: 64,
+                    ..
+                })
             ));
             assert_eq!(reader.reads, [24]);
         }
@@ -4243,7 +4250,10 @@ mod tests {
                     );
                 } else if corrupt {
                     assert!(
-                        matches!(result, Err(Error::CrcMismatch { .. })),
+                        matches!(
+                            result,
+                            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 { .. }))
+                        ),
                         "{result:?}"
                     );
                 } else {
@@ -4559,7 +4569,10 @@ mod tests {
             }
             let memory = Archive::parse(&input);
             if corrupt {
-                assert!(matches!(memory, Err(Error::CrcMismatch { .. })));
+                assert!(matches!(
+                    memory,
+                    Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 { .. }))
+                ));
             } else {
                 assert_eq!(
                     memory.unwrap().archive_comment().unwrap().as_deref(),
@@ -4881,7 +4894,10 @@ mod tests {
                     .decode_with_allowance(&packed, &mut limited, &Allowance::default())
                     .unwrap_err()
                     .root_cause(),
-                Error::MemberOutputLimitExceeded { .. }
+                Error::LimitExceeded(crate::LimitDetail {
+                    kind: crate::LimitKind::MemberOutput,
+                    ..
+                })
             ));
             let mut completed = false;
             for checks in 0..128 {
@@ -5593,7 +5609,7 @@ mod tests {
         *corrupt.file_comment.last_mut().unwrap() = b'!';
         assert!(matches!(
             corrupt.file_comment(),
-            Err(Error::CrcMismatch { .. })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 { .. }))
         ));
 
         // The bare size and text RAR 1.3 uses, which this writer emitted by
@@ -5626,9 +5642,9 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::UnsupportedCompression {
-                    unpack_version: 29,
-                    method: 0x33,
+                Err(Error::UnsupportedFeature {
+                    unpack_version: Some(29),
+                    method: Some(0x33),
                     ..
                 })
             ),
@@ -5672,11 +5688,11 @@ mod tests {
 
         header.verify_crc32(b"hello").unwrap();
         match header.verify_crc32(b"different") {
-            Err(Error::Crc32Mismatch { expected, actual }) => {
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { expected, actual })) => {
                 assert_eq!(expected, header.file_crc);
                 assert_ne!(actual, expected);
             }
-            other => panic!("expected Crc32Mismatch, got {other:?}"),
+            other => panic!("expected a CRC32 mismatch, got {other:?}"),
         }
 
         let directory = file_header_with(FHD_DIRECTORY_MASK);

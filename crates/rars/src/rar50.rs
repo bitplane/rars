@@ -544,7 +544,10 @@ impl FileHeader {
         if actual == expected {
             Ok(())
         } else {
-            Err(Error::Crc32Mismatch { expected, actual })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
+                expected,
+                actual,
+            }))
         }
     }
 
@@ -563,16 +566,16 @@ impl FileHeader {
                 if hash.data == actual {
                     Ok(())
                 } else {
-                    Err(Error::HashMismatch { hash_type: 0 })
+                    Err(Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp))
                 }
             }
             0 => Err(Error::InvalidHeader(
                 "RAR 5 BLAKE2sp hash record has invalid length",
             )),
-            _ => Err(Error::UnsupportedFeature {
-                version: crate::version::ArchiveVersion::Rar50,
-                feature: "RAR 5 unknown file hash type",
-            }),
+            _ => Err(Error::unsupported(
+                crate::ArchiveFamily::Rar50Plus,
+                "unknown file hash type",
+            )),
         }
     }
 
@@ -1564,10 +1567,10 @@ impl Rev5Volume {
         let payload = &input[payload_range];
         let actual_payload_crc = crc32(payload);
         if actual_payload_crc != meta.payload_crc32 {
-            return Err(Error::Crc32Mismatch {
+            return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                 expected: meta.payload_crc32,
                 actual: actual_payload_crc,
-            });
+            }));
         }
 
         Ok(Self {
@@ -1608,10 +1611,10 @@ impl Rev5VolumeMeta {
         }
         let actual_header_crc = crc32(&input[12..header_end]);
         if actual_header_crc != header_crc {
-            return Err(Error::Crc32Mismatch {
+            return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                 expected: header_crc,
                 actual: actual_header_crc,
-            });
+            }));
         }
 
         let body = &input[16..header_end];
@@ -1621,10 +1624,10 @@ impl Rev5VolumeMeta {
         // The complete fixed 11-byte REV prefix was admitted above.
         let version = body[0];
         if version != 1 {
-            return Err(Error::UnsupportedFeature {
-                version: crate::version::ArchiveVersion::Rar50,
-                feature: "RAR 5 REV version",
-            });
+            return Err(Error::unsupported(
+                crate::ArchiveFamily::Rar50Plus,
+                "REV version",
+            ));
         }
         let data_count = u16::from_le_bytes([body[1], body[2]]);
         let recovery_count = u16::from_le_bytes([body[3], body[4]]);
@@ -1793,10 +1796,10 @@ where
             shard.truncate(file_size);
             let actual = crc32(&shard);
             if actual != meta.crc32 {
-                return Err(Error::Crc32Mismatch {
+                return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                     expected: meta.crc32,
                     actual,
-                });
+                }));
             }
             write(index, &shard)?;
         }
@@ -2497,10 +2500,10 @@ fn archive_encryption_record(
         return Err(Error::NeedPassword);
     }
     if version != 0 {
-        return Err(Error::UnsupportedFeature {
-            version: crate::version::ArchiveVersion::Rar50,
-            feature: "RAR 5 unknown header encryption version",
-        });
+        return Err(Error::unsupported(
+            crate::ArchiveFamily::Rar50Plus,
+            "unknown header encryption version",
+        ));
     }
     let kdf_count = reader.read_byte()?;
     let salt = reader.read_array::<16>()?;
@@ -2667,9 +2670,11 @@ pub(crate) fn header_password_matches(
         ) {
             Ok(_) => Ok(true),
             Err(Error::TooShort) if !at_volume_end => Err(Error::TooShort),
-            Err(Error::TooShort | Error::InvalidHeader(_) | Error::Crc32Mismatch { .. }) => {
-                Ok(false)
-            }
+            Err(
+                Error::TooShort
+                | Error::InvalidHeader(_)
+                | Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }),
+            ) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -2757,10 +2762,10 @@ impl FileHeader {
             "RAR 5 encrypted file is missing encryption record",
         ))?;
         if encryption.version != 0 {
-            return Err(Error::UnsupportedFeature {
-                version: crate::version::ArchiveVersion::Rar50,
-                feature: "RAR 5 unknown file encryption version",
-            });
+            return Err(Error::unsupported(
+                crate::ArchiveFamily::Rar50Plus,
+                "unknown file encryption version",
+            ));
         }
         let keys = key_cache.rar50(password, encryption.salt, encryption.kdf_count)?;
         if let Some(check_value) = encryption.check_value {
@@ -3211,10 +3216,10 @@ fn parse_archive_blocks(
                     blocks.push(Block::Service(service));
                 }
                 HEAD_CRYPT => {
-                    return Err(Error::UnsupportedFeature {
-                        version: crate::version::ArchiveVersion::Rar50,
-                        feature: "RAR 5 encrypted headers",
-                    });
+                    return Err(Error::unsupported(
+                        crate::ArchiveFamily::Rar50Plus,
+                        "header encryption",
+                    ));
                 }
                 HEAD_END => {
                     main.rewrite_metadata_complete &= next == archive_len;
@@ -3897,7 +3902,9 @@ fn parse_block_header_image(
         // Salvage reads the header as stored, and the walk stops if it
         // doesn't parse.
         // An encrypted header that fails is more likely a wrong password.
-        Err(Error::Crc32Mismatch { expected, actual }) if prefix.plaintext && control.salvage() => {
+        Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { expected, actual }))
+            if prefix.plaintext && control.salvage() =>
+        {
             damaged = true;
             control.report_damage(
                 sfx_offset + offset,
@@ -3971,7 +3978,10 @@ fn validate_block_header_crc(header: &[u8], expected: u32) -> Result<()> {
     // Every admitted header has a four-byte CRC and at least one size byte.
     let actual = crc32(&header[4..]);
     if actual != expected {
-        return Err(Error::Crc32Mismatch { expected, actual });
+        return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
+            expected,
+            actual,
+        }));
     }
     Ok(())
 }
@@ -4176,10 +4186,10 @@ fn mapped_block(parsed: ParsedBlockHeader, expect_main: bool) -> Result<(MappedB
             MappedBlock::Block(Box::new(Block::Service(parse_file_header_bytes(&parsed)?)))
         }
         HEAD_CRYPT => {
-            return Err(Error::UnsupportedFeature {
-                version: crate::version::ArchiveVersion::Rar50,
-                feature: "RAR 5 encrypted headers",
-            })
+            return Err(Error::unsupported(
+                crate::ArchiveFamily::Rar50Plus,
+                "header encryption",
+            ))
         }
         HEAD_END => MappedBlock::Block(Box::new(Block::End(end_header(parsed)))),
         _ => MappedBlock::Block(Box::new(Block::Unknown(parsed.block))),
@@ -4216,10 +4226,10 @@ fn compression_method(compression_info: u64) -> u64 {
 fn decode_compression_info(raw: u64) -> Result<CompressionInfo> {
     let algorithm_version = (raw & 0x3f) as u8;
     if algorithm_version > 1 {
-        return Err(Error::UnsupportedFeature {
-            version: crate::version::ArchiveVersion::Rar50,
-            feature: "RAR 5 unknown compression algorithm version",
-        });
+        return Err(Error::unsupported(
+            crate::ArchiveFamily::Rar50Plus,
+            "unknown compression algorithm version",
+        ));
     }
 
     let dictionary_power = ((raw >> 10) & 0x1f) as u8;
@@ -4334,7 +4344,7 @@ mod tests {
             assert!(matches!(
                 attach_file_crypto(&mut unsupported, Some(b"password"), &KeyCache::default()),
                 Err(Error::UnsupportedFeature {
-                    feature: "RAR 5 unknown file encryption version",
+                    feature: "unknown file encryption version",
                     ..
                 })
             ));
@@ -4755,7 +4765,7 @@ mod tests {
         file.verify_crc32(data).unwrap();
         assert!(matches!(
             file.verify_crc32(b"damaged"),
-            Err(Error::Crc32Mismatch { .. })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }))
         ));
         file.data_crc32 = None;
         file.verify_crc32(b"anything").unwrap();
@@ -4768,7 +4778,7 @@ mod tests {
         file.verify_hash(data).unwrap();
         assert!(matches!(
             file.verify_hash(b"damaged"),
-            Err(Error::HashMismatch { hash_type: 0 })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp))
         ));
         file.hash.as_mut().unwrap().data.pop();
         assert!(matches!(
@@ -4811,7 +4821,7 @@ mod tests {
         let data = file.packed_data(&archive).unwrap();
         assert!(matches!(
             file.verify_crc32(&data),
-            Err(Error::Crc32Mismatch { .. })
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }))
         ));
         file.verify_hash(&data).unwrap();
         file.verify_integrity(&data).unwrap();
@@ -5142,7 +5152,7 @@ mod tests {
         assert!(matches!(
             Archive::parse(&bytes).unwrap_err().root_cause(),
             Error::UnsupportedFeature {
-                feature: "RAR 5 encrypted headers",
+                feature: "header encryption",
                 ..
             }
         ));
@@ -5607,7 +5617,7 @@ mod tests {
             assert!(matches!(
                 result.unwrap_err().root_cause(),
                 Error::UnsupportedFeature {
-                    feature: "RAR 5 KDF count",
+                    feature: "KDF count",
                     ..
                 }
             ));
@@ -5634,7 +5644,7 @@ mod tests {
         assert!(matches!(
             attach_file_crypto(&mut file, Some(b"pw"), &KeyCache::default()),
             Err(Error::UnsupportedFeature {
-                feature: "RAR 5 KDF count",
+                feature: "KDF count",
                 ..
             })
         ));
@@ -5718,7 +5728,13 @@ mod tests {
             panic!("header refusal needs its physical offset");
         };
         assert_eq!(offset, RAR50_SIGNATURE.len());
-        assert!(matches!(*source, Error::HeaderBytesLimitExceeded { .. }));
+        assert!(matches!(
+            *source,
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::HeaderBytes,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -6038,7 +6054,11 @@ mod tests {
             .expect_err("header budget must refuse");
         assert!(matches!(
             e.root_cause(),
-            crate::Error::HeaderBytesLimitExceeded { required: 65, .. }
+            crate::Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::HeaderBytes,
+                required: 65,
+                ..
+            })
         ));
         assert_eq!(reader.reads, [14]);
 
@@ -6061,7 +6081,11 @@ mod tests {
             .expect_err("header budget must refuse");
             assert!(matches!(
                 e.root_cause(),
-                crate::Error::HeaderBytesLimitExceeded { required: 65, .. }
+                crate::Error::LimitExceeded(crate::LimitDetail {
+                    kind: crate::LimitKind::HeaderBytes,
+                    required: 65,
+                    ..
+                })
             ));
             assert_eq!(reader.reads, [32]);
         }
