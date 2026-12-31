@@ -406,13 +406,10 @@ class WriterResources:
     def __new__(
         cls,
         *,
-        max_memory_bytes: int | None = None,
-        max_workspace_bytes: int | None = None,
+        memory_limit: int | None = None,
     ) -> Self: ...
     @property
-    def max_memory_bytes(self) -> int | None: ...
-    @property
-    def max_workspace_bytes(self) -> int | None: ...
+    def memory_limit(self) -> int | None: ...
 
 @final
 class RarInfo:

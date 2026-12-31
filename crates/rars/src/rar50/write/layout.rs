@@ -276,17 +276,17 @@ mod tests {
             let mut succeeded = false;
             let mut failed_after_admission = false;
             for limit in 0..512 {
-                let resources = WriterResources::default().with_max_preparation_bytes(limit);
+                let resources = WriterResources::default().with_memory_limit(limit);
                 match measure(&resources) {
                     Ok(_) => {
                         succeeded = true;
                         break;
                     }
-                    Err(Error::WriterPreparationLimitExceeded { used, .. }) => {
-                        failed_after_admission |= used > 0;
+                    Err(error) => {
+                        let refused = error.limit_detail().expect("a refusal");
+                        failed_after_admission |= refused.used > Some(0);
                         drop(Bytes::zeroed(limit as usize, &resources).unwrap());
                     }
-                    Err(error) => panic!("unexpected limit {limit} failure: {error}"),
                 }
             }
             assert!(failed_after_admission);
@@ -482,11 +482,9 @@ mod tests {
         inputs.quick_open_payload_len = None;
         inputs.recovery_percent = None;
         inputs.metadata_record = Some(&metadata);
-        let resources = crate::WriterResources::default().with_max_preparation_bytes(0);
-        assert!(matches!(
-            resolve_layout(&inputs, &resources),
-            Err(Error::WriterPreparationLimitExceeded { limit: 0, .. })
-        ));
+        let resources = crate::WriterResources::default().with_memory_limit(0);
+        let error = resolve_layout(&inputs, &resources).err().unwrap();
+        assert_eq!(error.limit_detail().unwrap().limit, 0);
     }
 
     #[test]

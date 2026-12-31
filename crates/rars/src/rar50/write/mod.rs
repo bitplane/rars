@@ -818,7 +818,7 @@ fn source_integrity_with_allowance(
 /// shorter than a quarter of its history. Past the links it spends
 /// most of its workspace on the match runs it collects for a block: up to
 /// eight per position on two-symbol noise, the worst found, against one on
-/// real data. Counted allocation peaks per job under `--max-memory` without
+/// real data. Counted allocation peaks per job under `--memory-limit` without
 /// filters, over 16 MiB (4 MiB dictionary, level 3), 32 MiB (8 MiB, level 4)
 /// and 64 MiB (16 MiB, level 3) members, against the charge:
 ///
@@ -2112,7 +2112,7 @@ mod tests {
     }
 
     /// Counted allocation peaks for one block job, from the ledger under
-    /// `--max-memory`: the worst input per dictionary from the table on
+    /// `--memory-limit`: the worst input per dictionary from the table on
     /// [`streaming_lz_workspace`], through a tree or through chains, whichever
     /// is larger. A job that outgrows its charge fails there.
     #[test]
@@ -2651,9 +2651,7 @@ mod tests {
                 .with_compression_level(3)
                 .with_dictionary_size(128 * 1024),
             ArchiveExtras::default().with_filter_policy(FilterPolicy::None),
-            &WriterResources::new(limit)
-                .with_max_memory_bytes(limit)
-                .with_temp_dir(&*scratch),
+            &WriterResources::new(limit).with_temp_dir(&*scratch),
             &mut bytes,
         )
         .unwrap();

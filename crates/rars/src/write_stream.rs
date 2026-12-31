@@ -437,24 +437,6 @@ pub(crate) fn patch_header(
     Ok(())
 }
 
-/// Legacy writers don't charge codec and source allocations, so cannot honour a quota.
-pub(crate) fn refuse_managed_memory(
-    resources: &crate::WriterResources,
-    family: crate::ArchiveFamily,
-) -> Result<()> {
-    if resources.max_preparation_bytes().is_none() && resources.max_memory_bytes().is_none() {
-        return Ok(());
-    }
-    Err(Error::UnsupportedFamilyFeature {
-        family,
-        feature: if resources.max_memory_bytes().is_some() {
-            "aggregate managed-memory limit"
-        } else {
-            "preparation memory quota"
-        },
-    })
-}
-
 /// A member's bytes as they will appear in the archive.
 pub(crate) enum MemberPayload<'a> {
     /// Already in memory: everything compressed, and anything encrypted.
@@ -798,27 +780,6 @@ mod tests {
             assert_eq!(error.unwrap_err(), changed);
             assert_eq!(output.get_ref(), b"headBODYtail");
             assert_eq!(output.position(), 12);
-        }
-    }
-
-    #[test]
-    fn managed_memory_quotas_are_refused_by_name() {
-        let family = crate::ArchiveFamily::Rar13;
-        super::refuse_managed_memory(&crate::WriterResources::default(), family).unwrap();
-        for (resources, feature) in [
-            (
-                crate::WriterResources::default().with_max_preparation_bytes(1 << 20),
-                "preparation memory quota",
-            ),
-            (
-                crate::WriterResources::default().with_max_memory_bytes(1 << 20),
-                "aggregate managed-memory limit",
-            ),
-        ] {
-            assert_eq!(
-                super::refuse_managed_memory(&resources, family).unwrap_err(),
-                Error::UnsupportedFamilyFeature { family, feature }
-            );
         }
     }
 

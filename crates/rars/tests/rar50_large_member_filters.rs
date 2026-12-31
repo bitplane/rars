@@ -78,7 +78,7 @@ fn runs_of_a_large_member_choose_their_own_filters() {
     for ledger in [None, Some(4 * 1024 * MIB)] {
         let resources = WriterResources::new(LIMIT).with_temp_dir(&root);
         let resources = match ledger {
-            Some(limit) => resources.with_max_memory_bytes(limit),
+            Some(limit) => resources.with_memory_limit(limit),
             None => resources,
         };
         let filtered = write(&data, FilterPolicy::Auto, &resources);

@@ -160,21 +160,17 @@ check('null options and resource-aware stored outputs retain their defaults', ()
   assert.equal(defaults.length, 0);defaults.free();
   for (const format of ['rar14', 'rar29', 'rar50']) {
     const builder = new engine.RarBuilder({format, store: true, compression: null,
-      password: null, comment: null, maxMemoryBytes: 64n * 1024n * 1024n});
+      password: null, comment: null, memoryLimit: 64n * 1024n * 1024n});
     builder.addBytesRaw(bytes('file'), bytes('payload'.repeat(100)), {mtime: null, mode: null});
-    if (format !== 'rar50') {
-      refuses(() => builder.toBytes(), 'UNSUPPORTED_FEATURE');
-      refuses(() => builder.toVolumes(), 'UNSUPPORTED_FEATURE');
-      builder.free();continue;
-    }
     const archive = new engine.RarFile(builder.toBytes(), null, null);
     archive.test(null, null);
     assert.deepEqual(archive.read('file', null, null), bytes('payload'.repeat(100)));
-    assert.equal(archive.readComment(null, null), undefined);archive.free();
-    const volumeBuilder = new engine.RarBuilder({format, store: true, volumeSize: 300, maxMemoryBytes: 64n * 1024n * 1024n});
+    assert.equal(archive.readComment(null, null), undefined);archive.free();builder.free();
+    if (format === 'rar14') continue;
+    const volumeBuilder = new engine.RarBuilder({format, store: true, volumeSize: 300, memoryLimit: 64n * 1024n * 1024n});
     volumeBuilder.addBytes('file', bytes('payload'.repeat(100)));
     const volumes = engine.RarFile.openVolumes(volumeBuilder.toVolumes(), undefined, {legacyNameEncoding: null});
-    volumes.test();volumes.free();volumeBuilder.free();builder.free();
+    volumes.test();volumes.free();volumeBuilder.free();
   }
   const builder = new engine.RarBuilder({format: null, store: true, compression: 0});
   builder.addBytes('file', bytes('payload'));builder.free();
@@ -257,7 +253,7 @@ check('encrypted recovery forwards passwords and all reader policy errors', () =
 check('option getters and per-method reader refusals preserve errors', () => {
   const marker = new Error('property getter failed');
   for (const key of ['format', 'compression', 'store', 'solid', 'password', 'encryptHeaders',
-                    'comment', 'recoveryPercent', 'volumeSize', 'maxMemoryBytes'])
+                    'comment', 'recoveryPercent', 'volumeSize', 'memoryLimit'])
     assert.throws(() => new engine.RarBuilder({get [key]() {throw marker;}}), error => error === marker);
   const builder = new engine.RarBuilder({store: true});
   for (const method of ['addBytes', 'addBytesRaw']) {

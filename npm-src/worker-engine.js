@@ -224,7 +224,7 @@ async function build(wasm, payload, platform, volumes, report) {
     blake2sp: options.blake2sp,
     comment: options.comment,
     recoveryPercent: options.recoveryPercent,
-    maxMemoryBytes: options.maxMemoryBytes,
+    memoryLimit: options.memoryLimit,
     volumeSize: options.volumeSize,
   });
   try {

@@ -3574,7 +3574,6 @@ mod tests {
         let scratch = crate::scratch::case("stream-creation-context");
         for solid in [false, true] {
             let resources = WriterResources::new(128 * 1024 * 1024)
-                .with_max_memory_bytes(128 * 1024 * 1024)
                 .with_temp_dir(scratch.join("missing-directory"));
             let options = EncodeOptions::new(8).with_max_match_distance(65536);
             let plan = CompressPlan {
@@ -3693,8 +3692,7 @@ mod tests {
         let source = EntrySource::from_opener(1024, || {
             Err(std::io::Error::other("injected worker source failure").into())
         });
-        let resources =
-            WriterResources::new(70 * 1024 * 1024).with_max_memory_bytes(70 * 1024 * 1024);
+        let resources = WriterResources::new(70 * 1024 * 1024);
         let error = compress_members_reporting(&[source], plan, &resources, &|_| true)
             .err()
             .expect("the admitted worker must report its source failure");
@@ -4445,7 +4443,7 @@ mod tests {
                 compress_members_with_context(&sources, &plan, &resources, &|_| false, &|_, e| e);
             assert!(matches!(result, Err(Error::Cancelled)));
             assert_eq!(ledger.used(), 0);
-            let constrained = resources.clone().with_max_spool_bytes(1);
+            let constrained = resources.clone().with_temp_dir(scratch.join("missing"));
             assert!(compress_members_with_context(
                 &sources,
                 &plan,
@@ -4635,9 +4633,7 @@ mod tests {
             }
         }
         let scratch = crate::scratch::case("coordinator-failure");
-        let resources = WriterResources::new(100)
-            .with_temp_dir(&*scratch)
-            .with_max_preparation_bytes(65536);
+        let resources = WriterResources::budgeting(100).with_temp_dir(&*scratch);
         let calls = AtomicUsize::new(0);
         let drops = AtomicUsize::new(0);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -4683,7 +4679,7 @@ mod tests {
     #[test]
     fn sibling_failure_joins_running_work_and_keeps_the_original_error() {
         use std::sync::{atomic::AtomicUsize, Barrier};
-        let resources = WriterResources::default().with_max_preparation_bytes(65536);
+        let resources = WriterResources::default();
         let barrier = Barrier::new(2);
         let joined = AtomicUsize::new(0);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -4795,7 +4791,10 @@ mod tests {
         assert_eq!(&*expected, bytes);
         drop(packed);
 
-        let refused_spool = resources.clone().with_max_spool_bytes(0);
+        let refused_spool = resources
+            .clone()
+            .with_spools_on_disk()
+            .with_temp_dir(scratch.join("missing"));
         let error = compress_whole_member(
             0,
             &source,
@@ -4807,7 +4806,7 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert_eq!(error.kind(), crate::ErrorKind::ResourceLimit);
+        assert_eq!(error.kind(), crate::ErrorKind::Io);
         assert_eq!(allowance.used(), 0);
         let cancelled = compress_whole_member(
             0,

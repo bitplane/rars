@@ -411,7 +411,7 @@ fn cancellation_on_final_compression_update_prevents_archive_and_volume_emission
                 let scratch = scratch::case("cancel-final-compression-update");
                 let resources = WriterResources::default()
                     .with_temp_dir(&*scratch)
-                    .with_max_memory_bytes(8 * 1024 * 1024);
+                    .with_memory_limit(8 * 1024 * 1024);
                 let entries = [ArchiveEntry::new(
                     b"file".to_vec(),
                     EntrySource::from_bytes(vec![42; size]),

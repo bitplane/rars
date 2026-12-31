@@ -13,13 +13,6 @@ impl Bytes {
         Self {
             bytes: Vec::new(),
             len: 0,
-            charge: resources.preparation_charge(),
-        }
-    }
-    pub(crate) fn output(resources: &WriterResources) -> Self {
-        Self {
-            bytes: Vec::new(),
-            len: 0,
             charge: resources.execution_charge(),
         }
     }
@@ -148,7 +141,7 @@ mod tests {
 
     #[test]
     fn fixed_preparation_capacity_refuses_impossible_growth() {
-        let resources = WriterResources::default().with_max_preparation_bytes(64);
+        let resources = WriterResources::default().with_memory_limit(64);
         let mut bytes = Bytes::zeroed(4, &resources).unwrap();
         bytes.grow(4).unwrap();
         assert_eq!(
@@ -161,57 +154,31 @@ mod tests {
         assert_eq!(bytes, Bytes::zeroed(4, &resources).unwrap());
     }
 
-    #[test]
-    fn preparation_growth_satisfies_both_ledgers_or_leaves_both_unchanged() {
-        use crate::codec::workspace::Allowance;
-        let ledger = Allowance::limited(1024);
-        let resources = WriterResources::default()
-            .with_max_preparation_bytes(64)
-            .with_execution_allowance(ledger.clone());
-        let mut bytes = Bytes::zeroed(32, &resources).unwrap();
-        assert!(bytes.extend_from_slice(&[1; 40]).is_err());
-        assert_eq!(&*bytes, &[0; 32]);
-        assert_eq!(ledger.used(), 32);
-        drop(bytes);
-        assert_eq!(ledger.used(), 0);
-        drop(Bytes::zeroed(64, &resources).unwrap());
-        let small = Allowance::limited(16);
-        let constrained = resources.clone().with_execution_allowance(small.clone());
-        assert!(Bytes::zeroed(32, &constrained).is_err());
-        assert_eq!(small.used(), 0);
-        drop(Bytes::zeroed(64, &resources).unwrap());
-        assert_eq!(ledger.used(), 0);
-    }
-
     fn used(resources: &WriterResources) -> u64 {
-        *resources
-            .preparation_budget
-            .as_ref()
-            .unwrap()
-            .used
-            .lock()
-            .unwrap()
+        resources.managed_memory_in_use()
     }
 
     #[test]
     fn byte_growth_admits_replacement_peak_and_preserves_refused_contents() {
-        let resources = WriterResources::default().with_max_preparation_bytes(11);
+        let resources = WriterResources::default().with_memory_limit(11);
         let mut bytes = Bytes::new(&resources);
         bytes.extend_from_slice(b"abcd").unwrap();
         assert_eq!(used(&resources), 4);
         assert_eq!(
             bytes.extend_from_slice(b"e").unwrap_err(),
-            Error::WriterPreparationLimitExceeded {
-                limit: 11,
-                required: 12,
-                used: 4
-            }
+            Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(Box::new(
+                crate::codec::WorkspaceLimitError {
+                    limit: 11,
+                    required: 12,
+                    used: 4
+                }
+            )))
         );
         assert_eq!(&*bytes, b"abcd");
         assert_eq!(used(&resources), 4);
         drop(bytes);
         assert_eq!(used(&resources), 0);
-        let resources = resources.with_max_preparation_bytes(12);
+        let resources = resources.with_memory_limit(12);
         let mut bytes = Bytes::new(&resources);
         bytes.extend_from_slice(b"abcd").unwrap();
         bytes.extend_from_slice(b"e").unwrap();
@@ -227,7 +194,7 @@ mod tests {
 
     #[test]
     fn prepared_bytes_release_their_charge_on_unwind() {
-        let resources = WriterResources::default().with_max_preparation_bytes(4096);
+        let resources = WriterResources::default().with_memory_limit(4096);
         let failure = std::panic::catch_unwind(|| {
             let _bytes = Bytes::zeroed(100, &resources).unwrap();
             assert_eq!(used(&resources), 100);
@@ -239,7 +206,7 @@ mod tests {
 
     #[test]
     fn concurrent_preparation_shares_one_admission_boundary() {
-        let resources = WriterResources::default().with_max_preparation_bytes(128);
+        let resources = WriterResources::default().with_memory_limit(128);
         std::thread::scope(|scope| {
             let hold = Bytes::zeroed(128, &resources).unwrap();
             scope

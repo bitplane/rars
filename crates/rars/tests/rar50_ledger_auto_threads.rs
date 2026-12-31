@@ -30,7 +30,7 @@ fn literals(size: usize, seed: u64) -> Vec<u8> {
 fn write(entries: &[ArchiveEntry], threads: usize) -> Vec<u8> {
     let root = scratch::case("ledger-auto-threads");
     let resources = WriterResources::default()
-        .with_max_memory_bytes(1 << 30)
+        .with_memory_limit(1 << 30)
         .with_temp_dir(&*root);
     let mut bytes = Vec::new();
     rayon::ThreadPoolBuilder::new()

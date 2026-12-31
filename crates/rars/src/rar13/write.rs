@@ -294,7 +294,7 @@ pub fn write_streaming_archive_to(
     progress: Option<&dyn WriteProgress>,
     output: &mut dyn Write,
 ) -> Result<()> {
-    crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
+    let resources = &resources.for_family(options.target.family());
     let members: Vec<_> = entries.iter().map(Member::from_streaming).collect();
     write_archive_to(
         &members,
@@ -324,7 +324,7 @@ pub fn write_seekable_archive_to<W: Write + Seek>(
     progress: Option<&dyn WriteProgress>,
     output: &mut W,
 ) -> Result<()> {
-    crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
+    let resources = &resources.for_family(options.target.family());
     let members: Vec<_> = entries.iter().map(Member::from_streaming).collect();
     write_archive_to(
         &members,
@@ -519,9 +519,8 @@ impl<'a> crate::legacy_write::Windowed<'a> for ArchiveWriter<'a> {
             && member.copied.is_none();
         // The coder is serial, so a large member behind one that streams is
         // packed into a spool on the pool, beside it, rather than wait to
-        // stream in turn. A spool quota fails rather than waits, so under
-        // one each large member streams.
-        let streams = large && (!behind_stream || self.resources.max_spool_bytes().is_some());
+        // stream in turn.
+        let streams = large && !behind_stream;
         let charge = if member.file_attr & 0x10 != 0 {
             None
         } else if member.copied.is_some() {
@@ -1612,7 +1611,7 @@ fn split_member(
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
-    crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
+    let resources = &resources.for_family(options.target.family());
     let stream_above = stream_members_above();
     let control =
         crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
@@ -2703,24 +2702,12 @@ mod tests {
             .collect();
         let contents: Vec<_> = contents.iter().map(|(_, data)| data.clone()).collect();
         assert!(extracted == contents);
-        let largest = archive
-            .entries
-            .iter()
-            .map(|entry| u64::from(entry.header.pack_size))
-            .max()
-            .unwrap();
         for seekable in [false, true] {
             for threads in [1, 2, 8] {
                 let archive = on_threads(threads, &|| write(seekable, &WriterResources::default()));
                 assert!(
                     archive == expected,
                     "seekable {seekable}: {threads} threads wrote another archive"
-                );
-                let quota = WriterResources::default().with_max_spool_bytes(largest + 4096);
-                let archive = on_threads(threads, &|| write(seekable, &quota));
-                assert!(
-                    archive == expected,
-                    "seekable {seekable}, under a quota: {threads} threads wrote another archive"
                 );
             }
         }
@@ -4468,37 +4455,6 @@ mod tests {
             .rewrite_preservation_issues()
             .iter()
             .any(|issue| issue.contains("empty legacy archive")));
-    }
-
-    #[test]
-    fn streaming_writer_refuses_unsupported_aggregate_quotas_before_output() {
-        for (resources, feature) in [
-            (
-                WriterResources::default().with_max_preparation_bytes(0),
-                "preparation memory quota",
-            ),
-            (
-                WriterResources::default().with_max_memory_bytes(0),
-                "aggregate managed-memory limit",
-            ),
-        ] {
-            let mut output = Vec::new();
-            let error = write_streaming_archive_to(
-                &[],
-                WriterOptions::default(),
-                MemberCoding::Stored,
-                None,
-                &resources,
-                None,
-                &mut output,
-            )
-            .unwrap_err();
-            assert!(matches!(
-                error,
-                Error::UnsupportedFamilyFeature { feature: actual, .. } if actual == feature
-            ));
-            assert!(output.is_empty());
-        }
     }
 
     #[test]

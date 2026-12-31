@@ -2,7 +2,7 @@ use super::{write_archive_reporting, ArchiveEntry, ArchiveExtras, WriterOptions}
 use crate::test_data::xorshift;
 use crate::write_stream::CallerOutput;
 use crate::{
-    ArchiveReadOptions, ArchiveReader, EntrySource, Error, FeatureSet, FilterKind, FilterPolicy,
+    ArchiveReadOptions, ArchiveReader, EntrySource, FeatureSet, FilterKind, FilterPolicy,
     WriterResources,
 };
 use std::io::Cursor;
@@ -169,22 +169,22 @@ fn member_encryption_cases() -> [Encryption; 2] {
     })
 }
 
+/// Room for the small members, not a large one's packed bytes.
+const SMALL_MEMBERS: u64 = 64 * 1024;
+
 #[test]
 fn a_large_member_is_spooled_only_on_a_stream_output() {
     let members = vec![text(4096, 1), text(1024 * 1024, 2), text(4096, 3)];
     for lock in every_encryption_case() {
-        // Room for the small members, not the large one's packed bytes.
-        let resources = WriterResources::default().with_max_spool_bytes(64 * 1024);
+        let resources = WriterResources::default();
         let archive = seekable(&members, lock, &resources).unwrap();
         assert_holds(&archive, &members, lock);
+        assert!(resources.spool_peak() <= SMALL_MEMBERS);
 
-        let error = streamed(&members, lock, &resources).unwrap_err();
-        assert!(
-            matches!(error.root_cause(), Error::WriterSpoolLimitExceeded { .. }),
-            "{error}"
-        );
-        let unlimited = streamed(&members, lock, &WriterResources::default());
-        assert_holds(&unlimited.unwrap(), &members, lock);
+        let resources = WriterResources::default();
+        let archive = streamed(&members, lock, &resources).unwrap();
+        assert_holds(&archive, &members, lock);
+        assert!(resources.spool_peak() > SMALL_MEMBERS);
     }
 }
 
@@ -499,17 +499,15 @@ fn every_encryption_case() -> Vec<Encryption> {
 fn a_large_explicit_filter_member_is_spooled_only_on_a_stream_output() {
     let members = vec![text(4096, 1), text(1024 * 1024, 2), text(4096, 3)];
     for lock in every_encryption_case() {
-        let resources = WriterResources::default().with_max_spool_bytes(64 * 1024);
+        let resources = WriterResources::default();
         let archive = seekable_with(&members, lock, filtered(lock), &resources).unwrap();
         assert_holds(&archive, &members, lock);
+        assert!(resources.spool_peak() <= SMALL_MEMBERS);
 
-        let error = streamed_with(&members, lock, filtered(lock), &resources).unwrap_err();
-        assert!(
-            matches!(error.root_cause(), Error::WriterSpoolLimitExceeded { .. }),
-            "{error}"
-        );
-        let unlimited = streamed_with(&members, lock, filtered(lock), &WriterResources::default());
-        assert_holds(&unlimited.unwrap(), &members, lock);
+        let resources = WriterResources::default();
+        let archive = streamed_with(&members, lock, filtered(lock), &resources).unwrap();
+        assert_holds(&archive, &members, lock);
+        assert!(resources.spool_peak() > SMALL_MEMBERS);
     }
 }
 
@@ -561,9 +559,10 @@ fn an_explicit_filter_member_reserves_room_to_outgrow_its_size() {
 fn an_explicit_filter_member_that_outgrows_its_size_goes_out_in_place() {
     let members = vec![text(4096, 1), xorshift(600 * 1024, 7), text(4096, 3)];
     for lock in every_encryption_case() {
-        let resources = WriterResources::default().with_max_spool_bytes(64 * 1024);
+        let resources = WriterResources::default();
         let archive = seekable_with(&members, lock, filtered(lock), &resources).unwrap();
         assert_holds(&archive, &members, lock);
+        assert!(resources.spool_peak() <= SMALL_MEMBERS);
         if !lock.headers {
             let (_, packed) = data_size_width(&archive, b"member1.bin");
             assert!(packed > 600 * 1024, "packed to {packed}");
@@ -605,16 +604,18 @@ fn a_record_read_back_covers_headers_patched_in_place() {
             let mut options = options(lock);
             options.features.quick_open = quick_open;
             let mut output = Cursor::new(Vec::new());
+            let resources = WriterResources::default();
             write_archive_reporting(
                 &entries(&members, lock),
                 options,
                 extras(lock).with_recovery_percent(Some(5)),
-                // Room for the packed windows, not a mirror of the archive.
-                &WriterResources::default().with_max_spool_bytes(1024 * 1024),
+                &resources,
                 None,
                 CallerOutput::readable(&mut output).streaming_above(ABOVE),
             )
             .unwrap();
+            // The packed windows, not a mirror of the archive.
+            assert!(resources.spool_peak() <= 1024 * 1024);
             let archive = output.into_inner();
             assert_holds(&archive, &members, lock);
 
@@ -701,22 +702,15 @@ const ONE_RUN: u64 = 1536 * 1024;
 fn a_large_solid_member_is_spooled_only_on_a_stream_output() {
     let members = vec![text(4096, 1), text(3 * 1024 * 1024, 2), text(4096, 3)];
     for lock in every_encryption_case() {
-        let resources = WriterResources::default().with_max_spool_bytes(ONE_RUN);
+        let resources = WriterResources::default();
         let archive = solid_seekable(&members, lock, FilterPolicy::None, &resources).unwrap();
         assert_holds(&archive, &members, lock);
+        assert!(resources.spool_peak() <= ONE_RUN);
 
-        let error = solid_streamed(&members, lock, FilterPolicy::None, &resources).unwrap_err();
-        assert!(
-            matches!(error.root_cause(), Error::WriterSpoolLimitExceeded { .. }),
-            "{error}"
-        );
-        let unlimited = solid_streamed(
-            &members,
-            lock,
-            FilterPolicy::None,
-            &WriterResources::default(),
-        );
-        assert_holds(&unlimited.unwrap(), &members, lock);
+        let resources = WriterResources::default();
+        let archive = solid_streamed(&members, lock, FilterPolicy::None, &resources).unwrap();
+        assert_holds(&archive, &members, lock);
+        assert!(resources.spool_peak() > ONE_RUN);
     }
 }
 
@@ -729,9 +723,9 @@ fn large_solid_members_anywhere_in_the_chain_extract_from_either_output() {
         vec![large(), samples(3 * 1024 * 1024), text(4096, 3)],
     ] {
         let lock = Encryption::headers_only(false);
-        // Room for one run of a large member, not all of it.
-        let capped = WriterResources::default().with_max_spool_bytes(ONE_RUN);
-        let archive = solid_seekable(&members, lock, FilterPolicy::None, &capped).unwrap();
+        let resources = WriterResources::default();
+        let archive = solid_seekable(&members, lock, FilterPolicy::None, &resources).unwrap();
+        assert!(resources.spool_peak() <= ONE_RUN);
         assert_holds(&archive, &members, lock);
         let resources = WriterResources::default();
         let streamed = solid_streamed(&members, lock, FilterPolicy::None, &resources);
@@ -818,11 +812,10 @@ fn an_in_place_member_after_an_empty_one_starts_the_solid_stream() {
             .map(|file| file.compression_info & 0x40 != 0)
             .collect::<Vec<_>>()
     };
-    // Room for one run: the large member must go out as it is packed.
-    let capped = WriterResources::default().with_max_spool_bytes(ONE_RUN);
-    let seekable = solid_seekable(&members, lock, FilterPolicy::None, &capped).unwrap();
-    assert!(solid_streamed(&members, lock, FilterPolicy::None, &capped).is_err());
     let resources = WriterResources::default();
+    let seekable = solid_seekable(&members, lock, FilterPolicy::None, &resources).unwrap();
+    // The large member must go out as it is packed.
+    assert!(resources.spool_peak() <= ONE_RUN);
     let streamed = solid_streamed(&members, lock, FilterPolicy::None, &resources).unwrap();
     assert_eq!(flags(&seekable), vec![false, false, true]);
     assert_eq!(flags(&streamed), flags(&seekable));

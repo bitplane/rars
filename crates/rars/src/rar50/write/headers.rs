@@ -225,17 +225,11 @@ mod tests {
 
     #[test]
     fn block_header_admission_failure_leaves_output_empty() {
-        let resources = WriterResources::default().with_max_preparation_bytes(0);
+        let resources = WriterResources::default().with_memory_limit(0);
         let mut output = Bytes::new(&resources);
         let error = write_block(&mut output, HEAD_MAIN, 0, None, &[], &[], &resources).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::WriterPreparationLimitExceeded {
-                limit: 0,
-                used: 0,
-                ..
-            }
-        ));
+        let refused = error.limit_detail().unwrap();
+        assert_eq!((refused.limit, refused.used), (0, Some(0)));
         assert!(output.is_empty());
     }
 
@@ -248,20 +242,20 @@ mod tests {
         let mut limit = 0;
         let mut refusals = 0;
         loop {
-            let resources = WriterResources::default().with_max_preparation_bytes(limit);
+            let resources = WriterResources::default().with_memory_limit(limit);
             match resolved_main_extra(Some(metadata), None, 0, None, 0, &resources) {
                 Ok(extra) => {
                     assert!(!extra.is_empty());
                     break;
                 }
-                Err(Error::WriterPreparationLimitExceeded { required, .. }) => {
+                Err(error) => {
+                    let required = error.limit_detail().expect("a refusal").required;
                     assert!(required > limit);
                     refusals += 1;
                     drop(Bytes::zeroed(limit as usize, &resources).unwrap());
                     limit = required;
                     assert!(limit < 4096);
                 }
-                Err(error) => panic!("unexpected metadata error: {error}"),
             }
         }
         assert!(refusals > 2);
@@ -675,7 +669,6 @@ pub(crate) fn retained_archive_metadata(
 /// An immutable final header image. Free bytes before releasing admission.
 pub(super) struct PreparedHeader {
     bytes: Bytes,
-    _charge: Option<crate::streaming::StorageCharge>,
 }
 
 impl std::ops::Deref for PreparedHeader {
@@ -741,13 +734,8 @@ pub(super) fn prepared_header_image_at_least(
         }
         width = width.max(1) + 1;
     };
-    let length = image.header_len(keys.is_some())?;
-    let charge = resources.reserve_prepared_header(length as u64)?;
     let bytes = image.render_with_iv(keys.map(|keys| &keys.keys), iv, resources)?;
-    Ok(PreparedHeader {
-        bytes,
-        _charge: charge,
-    })
+    Ok(PreparedHeader { bytes })
 }
 
 /// Keeps the prepared image's IV, so a patched header draws no entropy and matches a streamed one.
@@ -804,7 +792,7 @@ pub(super) fn reserved_header_image(
 #[cfg(test)]
 mod prepared_header_tests {
     use super::*;
-    use crate::{ErrorKind, WriterResources};
+    use crate::WriterResources;
 
     #[test]
     fn a_patched_header_that_changes_length_is_refused() {
@@ -869,30 +857,7 @@ mod prepared_header_tests {
                 } else {
                     expected.len()
                 };
-                let limited =
-                    WriterResources::default().with_max_prepared_header_bytes(size as u64 - 1);
-                let error = prepared_header_image(
-                    2,
-                    HFL_EXTRA,
-                    Some(u64::MAX),
-                    &specific,
-                    b"extra",
-                    key,
-                    &limited,
-                )
-                .err()
-                .unwrap();
-                assert_eq!(error.kind(), ErrorKind::ResourceLimit);
-                assert_eq!(
-                    error,
-                    Error::WriterPreparedHeaderLimitExceeded {
-                        limit: size as u64 - 1,
-                        required: size as u64,
-                        used: 0
-                    }
-                );
-                let resources =
-                    WriterResources::default().with_max_prepared_header_bytes(size as u64);
+                let resources = WriterResources::default().with_memory_limit(1 << 20);
                 let header = prepared_header_image(
                     2,
                     HFL_EXTRA,
@@ -904,7 +869,7 @@ mod prepared_header_tests {
                 )
                 .unwrap();
                 assert_eq!(header.bytes.capacity(), size);
-                assert!(resources.clone().reserve_prepared_header(1).is_err());
+                assert_eq!(resources.managed_memory_in_use(), size as u64);
                 if encrypted {
                     #[cfg(feature = "encryption")]
                     {
@@ -920,22 +885,9 @@ mod prepared_header_tests {
                     assert_eq!(&*header, expected.as_slice());
                 }
                 drop(header);
-                assert!(resources.reserve_prepared_header(size as u64).is_ok());
+                assert_eq!(resources.managed_memory_in_use(), 0);
             }
         }
-    }
-
-    #[test]
-    fn shared_header_quota_is_released_on_unwind() {
-        let resources = WriterResources::default().with_max_prepared_header_bytes(1024);
-        let failure = std::panic::catch_unwind(|| {
-            let _header =
-                prepared_header_image(2, 0, None, b"data", &[], None, &resources).unwrap();
-            assert!(resources.reserve_prepared_header(1024).is_err());
-            panic!("injected failure");
-        });
-        assert!(failure.is_err());
-        assert!(resources.reserve_prepared_header(1024).is_ok());
     }
 }
 

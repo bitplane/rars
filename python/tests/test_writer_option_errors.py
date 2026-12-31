@@ -34,7 +34,7 @@ def test_level_zero_stores(format):
     dict(version="rar40", blake2sp=True),
     dict(volume_size=0),
     dict(comment="note", volume_size=4096),
-    dict(version="rar29", resources=rars.WriterResources(max_memory_bytes=1 << 20)),
+    dict(version="rar14", volume_size=4096, resources=rars.WriterResources(memory_limit=1 << 20)),
 ])
 def test_bad_settings_are_value_errors_at_construction(settings):
     with pytest.raises(ValueError):
