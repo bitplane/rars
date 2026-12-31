@@ -2304,7 +2304,9 @@ impl Builder {
                     unpack_version: self.legacy_unpack_version,
                     extended_times: entry.times.legacy_extended.as_deref(),
                     is_directory: entry.is_directory,
-                    is_symlink: matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000),
+                    // Nothing in RAR 1.5 output is read as a link, so it is coded as a file.
+                    is_symlink: self.format != ArchiveVersion::Rar15
+                        && matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000),
                 },
                 copied: match &entry.copied {
                     Some(CopiedData::Rar15To40(copied)) => Some(copied),

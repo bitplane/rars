@@ -1,6 +1,6 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, EntrySource};
 #[cfg(feature = "encryption")]
 use rars::{ErrorKind, ReadCancellation};
 
@@ -502,6 +502,39 @@ fn batch_link_targets_keep_member_order_and_raw_bytes() {
                     Some(b"/absolute".to_vec())
                 ]
             );
+        }
+    }
+}
+
+#[test]
+fn rar15_writes_a_symlink_mode_as_an_ordinary_file() {
+    let text = b"a solid chain with a link in the middle ".repeat(20);
+    let members: [(&[u8], &[u8]); 4] = [
+        (b"before", &text),
+        (b"link", b"before"),
+        (b"sourced link", &text),
+        (b"after", &text),
+    ];
+    for solid in [false, true] {
+        let write = |mode: Option<u32>| {
+            let mut builder = Builder::new(ArchiveVersion::Rar15).solid(solid);
+            for (name, data) in members {
+                let mode = mode.filter(|_| name.ends_with(b"link"));
+                if name == b"sourced link" {
+                    builder.add_source(name.to_vec(), EntrySource::from_bytes(data), None, mode)
+                } else {
+                    builder.add_bytes(name.to_vec(), data.to_vec(), None, mode)
+                }
+                .unwrap();
+            }
+            builder.to_bytes().unwrap()
+        };
+        let linked = write(Some(0o120777));
+        assert_eq!(linked, write(None), "solid={solid}");
+        let archive = ArchiveReader::read_owned(linked).unwrap();
+        for (index, (_, data)) in members.into_iter().enumerate() {
+            let read = archive.read_member_at(index, None).unwrap();
+            assert_eq!(read.unwrap(), data, "solid={solid} member {index}");
         }
     }
 }
