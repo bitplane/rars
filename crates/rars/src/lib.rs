@@ -817,8 +817,9 @@ impl ArchiveMember {
         self
     }
 
-    /// A listed member's header no longer says so once its fragments are put together.
-    pub(crate) fn runs_on(&self) -> bool {
+    /// Whether it goes on into the volume after the one it starts in. A listed
+    /// member's header no longer says so once its fragments are put together.
+    pub fn runs_on(&self) -> bool {
         self.meta.is_split_after || self.place.last_volume != self.place.volume
     }
 

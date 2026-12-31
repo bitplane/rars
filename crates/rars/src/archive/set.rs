@@ -22,14 +22,19 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 pub(super) type Later = Box<dyn Iterator<Item = Result<Input>> + Send>;
 
+type FindVolume = dyn Fn(usize) -> Option<Result<Input>> + Send + Sync;
+
 /// Where the volumes after the first come from.
-enum Rest {
-    /// None are looked for: bytes and readers have no name to look beside.
+pub(super) enum Rest {
+    /// None are looked for: bytes and readers have no name to look beside, and one volume may
+    /// be wanted alone.
     Nowhere,
     /// They were given with the first.
     Given,
     /// Named after this path, the first volume's.
     Beside(PathBuf),
+    /// The caller gives each when it is needed.
+    Asked(Box<FindVolume>),
 }
 
 /// An archive's files, and what has been read of them so far.
@@ -39,7 +44,7 @@ pub(super) struct VolumeSet {
     pub(super) solid: bool,
     rest: Rest,
     start: VolumeStart,
-    salvage: bool,
+    pub(super) salvage: bool,
     /// Whether the set has volumes before `start_volume`, which are not read.
     starts_late: bool,
     /// The volumes after `start_volume`, as far as they have been read.
@@ -102,11 +107,7 @@ impl VolumeSet {
         }
         let read = options.as_read();
         let mut session = ReadSession::new(read);
-        let mut path = match &input {
-            Input::Path(path) => Some(std::path::absolute(path)?),
-            _ => None,
-        };
-        let mut first = input.parse(&mut session)?;
+        let first = input.parse(&mut session)?;
         let later = inputs
             .enumerate()
             .map(|(index, input)| {
@@ -116,30 +117,68 @@ impl VolumeSet {
                     .map_err(|error| error.in_volume(index + 1))
             })
             .collect::<Result<Vec<_>>>()?;
-        if !given && start == VolumeStart::Set {
-            let found = path.as_deref().map(|at| go_back(&mut session, &first, at));
-            if let Some((volume, at)) = found.transpose()?.flatten() {
-                first = volume;
-                path = Some(at);
-            }
+        if given {
+            return Ok(Self::new(first, Rest::Given, later, options));
         }
-        let starts_late = starts_late(&first, path.as_deref());
-        let rest = match path {
-            _ if given => Rest::Given,
-            Some(path) if first.is_volume() && start != VolumeStart::OnlyThis => Rest::Beside(path),
+        Self::find_from(first, &mut session, options)
+    }
+
+    pub(super) fn from_parsed(file: ParsedFile, options: &ReadOptions<'_>) -> Result<Self> {
+        let mut session = ReadSession::continuing(&file, options.as_read());
+        Self::find_from(file, &mut session, options)
+    }
+
+    /// The set `given` is of, whose other volumes are found by name.
+    fn find_from(
+        given: ParsedFile,
+        session: &mut ReadSession<'_>,
+        options: &ReadOptions<'_>,
+    ) -> Result<Self> {
+        let first = match options.start {
+            VolumeStart::Set => go_back(session, &given)?.unwrap_or(given),
+            VolumeStart::Here | VolumeStart::OnlyThis => given,
+        };
+        let rest = match first.file_source_path() {
+            Some(path) if first.is_volume() && options.start != VolumeStart::OnlyThis => {
+                Rest::Beside(path.to_path_buf())
+            }
             _ => Rest::Nowhere,
         };
-        Ok(Self {
+        Ok(Self::new(first, rest, Vec::new(), options))
+    }
+
+    fn new(
+        first: ParsedFile,
+        rest: Rest,
+        later: Vec<Arc<ParsedFile>>,
+        options: &ReadOptions<'_>,
+    ) -> Self {
+        Self {
             id: ArchiveId::default(),
             solid: first.is_solid(),
+            starts_late: starts_late(&first),
             start_volume: Arc::new(first),
             rest,
-            start,
-            salvage: read.salvage,
-            starts_late,
+            start: options.start,
+            salvage: options.as_read().salvage,
             later: Mutex::new(later),
             listing: OnceLock::new(),
-        })
+        }
+    }
+
+    /// Lists a member that began before the start, unless salvaging, whatever this set does.
+    pub(super) fn followed_by(&self, rest: Rest) -> Self {
+        Self {
+            id: self.id.clone(),
+            solid: self.solid,
+            starts_late: self.starts_late,
+            start_volume: Arc::clone(&self.start_volume),
+            rest,
+            start: VolumeStart::Set,
+            salvage: self.salvage,
+            later: Mutex::default(),
+            listing: OnceLock::new(),
+        }
     }
 
     /// Whether it is read as volumes, rather than as one plain archive.
@@ -152,14 +191,15 @@ impl VolumeSet {
     }
 
     /// Refuses a solid set that starts late, whose every member needs history from the start.
-    pub(super) fn check_history(&self) -> Result<()> {
-        if self.starts_late && self.solid {
+    /// Salvaging gives what decodes without it.
+    pub(super) fn check_history(&self, read: ArchiveReadOptions<'_>) -> Result<()> {
+        if self.starts_late && self.solid && !read.salvage {
             return Err(Error::SolidVolumesNotRead);
         }
         Ok(())
     }
 
-    fn known(&self) -> MutexGuard<'_, Vec<Arc<ParsedFile>>> {
+    pub(super) fn known(&self) -> MutexGuard<'_, Vec<Arc<ParsedFile>>> {
         self.later.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -197,14 +237,15 @@ impl VolumeSet {
         if let Some(volume) = self.known().get(at) {
             return Some(Ok(Arc::clone(volume)));
         }
-        let Rest::Beside(path) = &self.rest else {
-            return None;
+        let input = match &self.rest {
+            Rest::Nowhere | Rest::Given => return None,
+            Rest::Beside(path) => {
+                let path = self.volume_path(path, index)?;
+                Ok(Input::Path(path.is_file().then_some(path)?))
+            }
+            Rest::Asked(find) => find(index)?,
         };
-        let path = self.volume_path(path, index)?;
-        if !path.is_file() {
-            return None;
-        }
-        let read = session.read_path(path).map(Arc::new);
+        let read = input.and_then(|input| input.parse(session)).map(Arc::new);
         if let Ok(volume) = &read {
             let mut known = self.known();
             if known.len() == at {
@@ -227,7 +268,7 @@ impl VolumeSet {
     ) -> impl Iterator<Item = Result<Arc<ParsedFile>>> + Send + 's {
         // Volumes given are all read. A file found after the last volume is another set's.
         let ends = |volume: &ParsedFile| {
-            matches!(self.rest, Rest::Beside(_)) && volume.has_next_volume() == Some(false)
+            !matches!(self.rest, Rest::Given) && volume.has_next_volume() == Some(false)
         };
         let mut ended = ends(volume);
         std::iter::from_fn(move || {
@@ -287,9 +328,12 @@ impl VolumeSet {
                 .first()
                 .is_some_and(|member| member.meta.is_split_before)
         {
-            let cut = members.remove(0).meta;
+            let cut = members.remove(0);
+            let name_is_unicode = cut.name_is_unicode();
+            let cut = cut.meta;
             incomplete.push(IncompleteMember {
                 name: cut.name,
+                name_is_unicode,
                 volume: 0,
                 missing: if cut.is_split_after {
                     MissingPart::Both
@@ -311,15 +355,25 @@ impl VolumeSet {
         })
     }
 
+    /// Every volume there is, with an error in place of one that doesn't follow on.
+    fn in_order<'s>(
+        &'s self,
+        read: ArchiveReadOptions<'s>,
+    ) -> impl Iterator<Item = Result<Arc<ParsedFile>>> + 's {
+        let mut order = VolumeOrder::after(&self.start_volume);
+        let later = self.volumes_from(self.session(read), &self.start_volume, 1);
+        let later =
+            later.map(move |volume| volume.and_then(|volume| order.next(&volume).map(|()| volume)));
+        std::iter::once(Ok(Arc::clone(&self.start_volume))).chain(later)
+    }
+
     /// The whole set, which may end early only when salvaged.
     pub(super) fn every_volume(
         &self,
         read: ArchiveReadOptions<'_>,
     ) -> Result<Vec<Arc<ParsedFile>>> {
-        let mut order = VolumeOrder::after(&self.start_volume);
-        let mut volumes = vec![Arc::clone(&self.start_volume)];
-        for volume in self.volumes_from(self.session(read), &self.start_volume, 1) {
-            let volume = volume.and_then(|volume| order.next(&volume).map(|()| volume));
+        let mut volumes = Vec::new();
+        for volume in self.in_order(read) {
             volumes.push(volume.map_err(|error| error.in_volume(volumes.len()))?);
         }
         let goes_on = volumes.last().and_then(|last| last.has_next_volume()) == Some(true);
@@ -329,15 +383,37 @@ impl VolumeSet {
         Ok(volumes)
     }
 
-    /// Settles [`LegacyNameEncoding::Detect`] by the names there are to go by.
-    pub(super) fn name_encoding(
+    /// The volumes whose headers say what the archive is like: one alone misses no other.
+    pub(super) fn headers(&self, read: ArchiveReadOptions<'_>) -> Result<Vec<Arc<ParsedFile>>> {
+        match self.rest {
+            Rest::Nowhere => Ok(vec![Arc::clone(&self.start_volume)]),
+            Rest::Given | Rest::Beside(_) | Rest::Asked(_) => self.every_volume(read),
+        }
+    }
+
+    pub(super) fn path_of(&self, index: usize) -> Option<PathBuf> {
+        let Some(at) = index.checked_sub(1) else {
+            return self.start_volume.file_source_path().map(Path::to_path_buf);
+        };
+        if let Rest::Beside(path) = &self.rest {
+            return self.volume_path(path, index);
+        }
+        let known = self.known();
+        known.get(at)?.file_source_path().map(Path::to_path_buf)
+    }
+
+    pub(super) fn readable_paths(&self, read: ArchiveReadOptions<'_>) -> Vec<PathBuf> {
+        self.in_order(read)
+            .map_while(|volume| volume.ok()?.file_source_path().map(Path::to_path_buf))
+            .collect()
+    }
+
+    /// By the names there are to go by.
+    pub(super) fn detect_name_encoding(
         &self,
         read: ArchiveReadOptions<'_>,
         arriving: bool,
     ) -> Option<LegacyNameEncoding> {
-        if read.legacy_name_encoding != Some(LegacyNameEncoding::Detect) {
-            return read.legacy_name_encoding;
-        }
         let whole = (!arriving).then(|| self.every_volume(read).ok()).flatten();
         let volumes = whole.unwrap_or_else(|| {
             let first = std::iter::once(Arc::clone(&self.start_volume));
@@ -378,13 +454,15 @@ impl VolumeSet {
         indices: &HashSet<usize>,
         arriving: bool,
     ) -> Result<Option<Span>> {
-        if arriving {
+        // A set that can't be listed can still be read up to what is wrong with it.
+        let listing = (!arriving).then(|| self.listing(read).ok()).flatten();
+        let Some(listing) = listing else {
             return Ok(indices.iter().max().map(|last| Span {
                 from: Place::default(),
                 members: last.saturating_add(1),
             }));
-        }
-        let listed = &self.listing(read)?.members;
+        };
+        let listed = &listing.members;
         let members = indices.iter().map(|&index| {
             listed
                 .get(index)
@@ -405,7 +483,7 @@ impl VolumeSet {
     ) -> Result<()> {
         let _cap = crate::parallel::ThreadCap::set(read.threads);
         read.check_cancelled()?;
-        self.check_history()?;
+        self.check_history(read)?;
         let wants_all = span.is_some();
         let span = match span {
             // Arriving volumes come from the start, whichever members are wanted.
@@ -446,7 +524,7 @@ impl VolumeSet {
             first = Arc::clone(&self.start_volume);
             let given = match self.rest {
                 Rest::Given => self.known().clone(),
-                Rest::Nowhere | Rest::Beside(_) => Vec::new(),
+                Rest::Nowhere | Rest::Beside(_) | Rest::Asked(_) => Vec::new(),
             };
             let given = given.into_iter().map(|volume| Ok((*volume).clone()));
             later = Box::new(given.chain(
@@ -521,16 +599,12 @@ impl VolumeSet {
     }
 }
 
-/// The first volume of the set `given` is a later one of, and its path, if it can be reached.
-fn go_back(
-    session: &mut ReadSession<'_>,
-    given: &ParsedFile,
-    path: &Path,
-) -> Result<Option<(ParsedFile, PathBuf)>> {
-    if !starts_late(given, Some(path)) {
+/// The first volume of the set `given` is a later one of, if it can be reached.
+fn go_back(session: &mut ReadSession<'_>, given: &ParsedFile) -> Result<Option<ParsedFile>> {
+    if !starts_late(given) {
         return Ok(None);
     }
-    let Some(path) = volume_name::find_first(path) else {
+    let Some(path) = given.file_source_path().and_then(volume_name::find_first) else {
         return Ok(None);
     };
     let first = session
@@ -540,13 +614,14 @@ fn go_back(
     let starts = first.is_volume()
         && first.is_first_volume() != Some(false)
         && first.family() == given.family();
-    Ok(starts.then_some((first, path)))
+    Ok(starts.then_some(first))
 }
 
 /// Whether `volume` is a later one, by its headers or, where they don't say, its name.
-fn starts_late(volume: &ParsedFile, path: Option<&Path>) -> bool {
+fn starts_late(volume: &ParsedFile) -> bool {
     let named_later = || {
-        let index = path.and_then(volume_name::parse)?.index?;
+        let path = volume.file_source_path()?;
+        let index = volume_name::parse(path)?.index?;
         Some(index > 0)
     };
     // RAR 3.00 marks every volume as the first, so the mark means nothing without a number.

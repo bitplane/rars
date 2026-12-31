@@ -6,6 +6,7 @@ use crate::extract_engine::{
 };
 use crate::extraction_control::Select;
 use crate::extraction_links::Links;
+use crate::filename::LegacyNameEncoding;
 use crate::{
     ArchiveMember, ArchiveReadOptions, Error, ExtractError, ExtractOptions, ExtractedDir,
     ExtractionDecision, Result,
@@ -131,13 +132,14 @@ impl Archive<'_> {
         };
         let arriving = self.take_arriving()?;
         self.reading(arriving.is_some(), wanted, |mut read| {
-            read.legacy_name_encoding = self.set.name_encoding(read, arriving.is_some());
+            if read.legacy_name_encoding == Some(LegacyNameEncoding::Detect) {
+                read.legacy_name_encoding = self.set.detect_name_encoding(read, arriving.is_some());
+            }
             write_into(
                 dir,
                 &self.set.start_volume,
                 read,
                 &options,
-                "; set ExtractOptions::overwrite to replace it or keep both",
                 |read, outputs| {
                     let arriving = arriving.map(|volumes| settled_first(volumes, outputs));
                     match chosen {

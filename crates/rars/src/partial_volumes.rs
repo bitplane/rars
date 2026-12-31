@@ -1,6 +1,8 @@
 //! Reading what survives of a volume set with volumes missing.
 
-use crate::{ArchiveMemberRef, ParsedFile};
+use crate::filename::{decoded_name, LegacyNameEncoding};
+use crate::{ArchiveMemberRef, ParsedFile, Result};
+use std::borrow::Cow;
 
 /// Which ends of a split member lie in volumes that were not given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,9 +22,19 @@ pub enum MissingPart {
 pub struct IncompleteMember {
     /// The stored name of the first fragment present.
     pub name: Vec<u8>,
+    /// The format supplied Unicode; legacy encoding overrides must not apply.
+    pub name_is_unicode: bool,
     /// Index, among the volumes given, of the first one holding part of the member.
     pub volume: usize,
     pub missing: MissingPart,
+}
+
+impl IncompleteMember {
+    /// The name decoded as [`ArchiveMember::decoded_name`](crate::ArchiveMember::decoded_name)
+    /// would.
+    pub fn decoded_name(&self, encoding: Option<LegacyNameEncoding>) -> Result<Cow<'_, [u8]>> {
+        decoded_name(&self.name, self.name_is_unicode, encoding)
+    }
 }
 
 /// Removes the fragments of every split member whose start or end lies
@@ -154,12 +166,14 @@ struct Fragment {
     before: bool,
     after: bool,
     name: Vec<u8>,
+    name_is_unicode: bool,
     key: MemberKey,
 }
 
 /// The fragments of one member found so far, in volume order.
 struct Chain {
     name: Vec<u8>,
+    name_is_unicode: bool,
     volume: usize,
     key: MemberKey,
     missing_start: bool,
@@ -170,6 +184,7 @@ impl Chain {
     fn new(volume: usize, fragment: &Fragment, missing_start: bool) -> Self {
         Self {
             name: fragment.name.clone(),
+            name_is_unicode: fragment.name_is_unicode,
             volume,
             key: fragment.key,
             missing_start,
@@ -192,6 +207,7 @@ impl Chain {
         drops.extend(self.fragments);
         incomplete.push(IncompleteMember {
             name: self.name,
+            name_is_unicode: self.name_is_unicode,
             volume: self.volume,
             missing,
         });
@@ -208,6 +224,7 @@ fn split_ends(volume: &ParsedFile) -> (Option<Fragment>, Option<Fragment>) {
         before: member.is_split_before(),
         after: member.is_split_after(),
         name: member.name_bytes().to_vec(),
+        name_is_unicode: member.name_is_unicode(),
         key: MemberKey::of(member),
     }));
     match edges {

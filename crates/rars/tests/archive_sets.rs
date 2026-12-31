@@ -418,6 +418,117 @@ fn dropping_a_reader_does_not_wait_for_a_volume_that_never_arrives() {
 }
 
 #[test]
+fn the_first_volume_alone_misses_no_other() {
+    for set in plain_sets().iter().chain(&solid_sets()) {
+        let case = &set.label;
+        let dir = scratch::case("archive-alone");
+        let paths = set.write(&dir, 0..1);
+        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+        let alone = archive.alone();
+        let (whole, cut) = set.within(0..1);
+        assert_eq!(
+            listed(&alone),
+            names(&[whole.clone(), cut].concat()),
+            "{case}"
+        );
+        let (here, goes_on) = alone.members().unwrap().split_at(whole.len());
+        let read: Vec<_> = here
+            .iter()
+            .map(|member| alone.read(member).unwrap())
+            .collect();
+        let expected: Vec<_> = whole.iter().map(|(_, data)| data.clone()).collect();
+        assert_eq!(read, expected, "{case}");
+        assert!(goes_on.iter().all(|member| member.runs_on()), "{case}");
+
+        // Its members are the set's too, and the other way round.
+        set.write(&dir, 1..set.volumes.len());
+        for member in alone.members().unwrap() {
+            assert_eq!(
+                archive.read(member).unwrap(),
+                set.members[member.index()].1,
+                "{case}"
+            );
+        }
+        for member in archive.members().unwrap() {
+            let arriving = alone.arriving(later(&set.volumes));
+            assert_eq!(
+                arriving.read(member).unwrap(),
+                set.members[member.index()].1,
+                "{case}"
+            );
+            let span = &set.spans[member.index()];
+            assert_eq!(member.runs_on(), span.len() > 1, "{case}");
+        }
+        if set.volumes.len() > 1 {
+            let last = alone.members().unwrap().last().unwrap();
+            assert_eq!(is_missing(alone.read(last)), last.runs_on(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn volumes_found_by_the_caller_are_asked_for_when_needed_and_kept() {
+    for set in plain_sets().iter().chain(&solid_sets()) {
+        let case = &set.label;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let there = Arc::new(AtomicUsize::new(1));
+        let find = {
+            let (asked, there, volumes) = (asked.clone(), there.clone(), set.volumes.clone());
+            move |index: usize| {
+                asked.lock().unwrap().push(index);
+                let found = volumes
+                    .get(index)
+                    .filter(|_| index < there.load(Ordering::SeqCst));
+                found.map(|bytes| Ok(Input::from(bytes.clone())))
+            }
+        };
+        // Those given at opening, and any found by name, are left out of it.
+        let opened = Archive::open(&set.volumes[..2], ReadOptions::new()).unwrap();
+        let archive = opened.with_volumes(find);
+        assert_eq!(*asked.lock().unwrap(), [], "{case}");
+        assert!(is_missing(archive.members()), "{case}");
+        there.store(set.volumes.len(), Ordering::SeqCst);
+        assert_whole(&archive, set, case);
+
+        let mut asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.remove(0), 1, "{case}");
+        let past = asked.last() == Some(&set.volumes.len());
+        let last = ArchiveReader::read(set.volumes.last().unwrap()).unwrap();
+        assert_eq!(past, last.has_next_volume().is_none(), "{case}");
+        let once: Vec<_> = (1..set.volumes.len() + usize::from(past)).collect();
+        assert_eq!(asked, once, "{case}");
+    }
+}
+
+#[test]
+fn a_volume_the_caller_can_not_give_fails_with_its_own_error() {
+    let set = set(ArchiveVersion::Rar50, true, false);
+    let archive = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+    let archive = archive.with_volumes(|_| Some(Err(io::Error::other("no more disks").into())));
+    let error = archive.members().unwrap_err();
+    assert_eq!(error.volume_index(), Some(1));
+    assert_eq!(error.kind(), ErrorKind::Io);
+    assert!(error.to_string().contains("no more disks"), "{error}");
+    assert_eq!(archive.test().unwrap_err().kind(), ErrorKind::Io);
+}
+
+#[test]
+fn a_member_read_alone_still_checks_the_order_of_its_volumes() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let mut set = set_of(version, true, false, &[300, 20_000, 300]);
+        let order = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
+        set.volumes.swap(1, 2);
+        let split = &order.members().unwrap()[1];
+        assert!(split.runs_on(), "{version:?}");
+        let volumes = set.volumes.clone();
+        let swapped = order.with_volumes(move |index| Some(Ok(volumes[index].clone().into())));
+        let error = swapped.read(split).unwrap_err();
+        assert_eq!(*error.root_cause(), Error::VolumeOutOfOrder, "{version:?}");
+        assert_eq!(error.volume_index(), Some(1), "{version:?}");
+    }
+}
+
+#[test]
 fn arriving_volumes_are_read_in_one_pass() {
     for set in plain_sets().iter().chain(&solid_sets()) {
         let case = &set.label;
@@ -956,6 +1067,49 @@ pub(crate) fn single(members: &[(&[u8], &[u8])], version: ArchiveVersion) -> Vec
             .unwrap();
     }
     builder.to_bytes().unwrap()
+}
+
+#[test]
+fn a_salvaged_solid_set_gives_what_decodes_without_its_earlier_volumes() {
+    for set in solid_sets() {
+        let case = &set.label;
+        let from = set.cut_volume();
+        let options = ReadOptions::new().salvage(true);
+        let archive = Archive::open(set.volumes[from..].to_vec(), options).unwrap();
+        let (whole, cut) = set.within(from..set.volumes.len());
+        assert_eq!(listed(&archive), names(&whole), "{case}");
+        let left_out = archive.incomplete_members().unwrap().iter();
+        assert_eq!(
+            left_out.map(|cut| cut.name.clone()).collect::<Vec<_>>(),
+            names(&cut)
+        );
+
+        let failed = Mutex::new(Vec::new());
+        let handler = |member: &ArchiveMember, _: &Error| {
+            failed.lock().unwrap().push(member.index());
+            Ok(ExtractionErrorAction::Continue)
+        };
+        let mut sink = Collect::default();
+        archive
+            .with(|options| options.on_member_error(&handler))
+            .extract_to(&mut sink)
+            .unwrap();
+        let failed = failed.into_inner().unwrap();
+        assert!(!failed.is_empty(), "{case}");
+        for ((member, _), got) in sink.outputs.iter().zip(sink.members()) {
+            let index = member.index();
+            let told = failed.contains(&index);
+            assert!(
+                got == whole[index] || told,
+                "{case}: {index} is wrong, and nothing says so"
+            );
+        }
+        assert!(!is_unread_solid(archive.test()), "{case}");
+        // The call decides, as it does about everything else that decoding salvages.
+        assert!(is_unread_solid(
+            archive.with(|options| options.salvage(false)).test()
+        ));
+    }
 }
 
 #[test]
