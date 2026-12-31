@@ -463,6 +463,8 @@ mod native {
                     rar50_scratch: None,
                     member_errors: None,
                     member_verified: None,
+                    password_proof: None,
+                    tracking: None,
                     #[cfg(any(unix, windows))]
                     block_log: None,
                     to_split_member: false,

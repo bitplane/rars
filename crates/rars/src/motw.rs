@@ -9,7 +9,7 @@
 //! the security zone and not the download URLs a browser adds beside it, which
 //! are private; command-line extractors, the reference's included, leave it to
 //! a switch. This crate's extraction API is the desktop kind:
-//! [`MarkOfTheWeb::Zone`] is the default, and [`crate::ExtractDirOptions`]
+//! [`MarkOfTheWeb::Zone`] is the default, and [`crate::ExtractOptions`]
 //! can choose more or less of the stream. Unblocking the archive in Windows
 //! deletes its stream, which leaves nothing to carry.
 //!

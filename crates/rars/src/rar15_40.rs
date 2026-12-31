@@ -2014,7 +2014,7 @@ impl member_batches::Family for Archive {
         links: Links<'_>,
     ) -> Result<()> {
         // The target is the member's data, decoded here before any later member opens.
-        member_batches::inline(self, file, run, open, links)
+        member_batches::inline(self, file, run.options, run, open, links)
     }
 
     fn meta(&self, file: &FileHeader) -> ExtractedEntryMeta {

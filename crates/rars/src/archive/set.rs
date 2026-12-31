@@ -2,6 +2,7 @@ use super::input::{Input, Source};
 use super::options::{ReadOptions, VolumeStart};
 use crate::extraction_control::Selector;
 use crate::extraction_links::Links;
+use crate::filename::{detect_legacy_name_encoding, LegacyNameEncoding};
 use crate::member::{ArchiveId, Place};
 use crate::member_batches::OpenOn;
 use crate::partial_volumes::{find_incomplete_members, End};
@@ -15,6 +16,7 @@ use crate::{
     ArchiveMember, ArchiveReadOptions, Error, ExtractedEntryMeta, IncompleteMember, MissingPart,
     ParsedFile, Result, VolumeMembers,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -74,6 +76,15 @@ impl Listing {
 pub(super) struct Span {
     from: Place,
     members: usize,
+}
+
+impl Span {
+    pub(super) fn one(at: &Place) -> Self {
+        Self {
+            from: at.clone(),
+            members: 1,
+        }
+    }
 }
 
 impl VolumeSet {
@@ -301,7 +312,10 @@ impl VolumeSet {
     }
 
     /// The whole set, which may end early only when salvaged.
-    fn every_volume(&self, read: ArchiveReadOptions<'_>) -> Result<Vec<Arc<ParsedFile>>> {
+    pub(super) fn every_volume(
+        &self,
+        read: ArchiveReadOptions<'_>,
+    ) -> Result<Vec<Arc<ParsedFile>>> {
         let mut order = VolumeOrder::after(&self.start_volume);
         let mut volumes = vec![Arc::clone(&self.start_volume)];
         for volume in self.volumes_from(self.session(read), &self.start_volume, 1) {
@@ -313,6 +327,23 @@ impl VolumeSet {
             return Err(Error::MissingVolume.in_volume(volumes.len()));
         }
         Ok(volumes)
+    }
+
+    /// Settles [`LegacyNameEncoding::Detect`] by the names there are to go by.
+    pub(super) fn name_encoding(
+        &self,
+        read: ArchiveReadOptions<'_>,
+        arriving: bool,
+    ) -> Option<LegacyNameEncoding> {
+        if read.legacy_name_encoding != Some(LegacyNameEncoding::Detect) {
+            return read.legacy_name_encoding;
+        }
+        let whole = (!arriving).then(|| self.every_volume(read).ok()).flatten();
+        let volumes = whole.unwrap_or_else(|| {
+            let first = std::iter::once(Arc::clone(&self.start_volume));
+            first.chain(self.known().iter().cloned()).collect()
+        });
+        detect_legacy_name_encoding(volumes.iter().map(Arc::as_ref))
     }
 
     fn cut_start(&self) -> CutStart {
@@ -338,6 +369,28 @@ impl VolumeSet {
             members: last - from.index + 1,
             from,
         })
+    }
+
+    /// [`Self::span`] by index. Which members volumes still `arriving` have isn't known yet.
+    pub(super) fn span_of(
+        &self,
+        read: ArchiveReadOptions<'_>,
+        indices: &HashSet<usize>,
+        arriving: bool,
+    ) -> Result<Option<Span>> {
+        if arriving {
+            return Ok(indices.iter().max().map(|last| Span {
+                from: Place::default(),
+                members: last.saturating_add(1),
+            }));
+        }
+        let listed = &self.listing(read)?.members;
+        let members = indices.iter().map(|&index| {
+            listed
+                .get(index)
+                .ok_or(Error::InvalidArgument("no member has the index chosen"))
+        });
+        Ok(self.span(&members.collect::<Result<Vec<_>>>()?))
     }
 
     /// Reads members in order, in one pass over the volumes: those `arriving`, or else the set's own.

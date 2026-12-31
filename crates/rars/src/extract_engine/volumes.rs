@@ -1,8 +1,10 @@
 use crate::extraction_links::Links;
+use crate::member::Place;
 use crate::output_links::{MakeLink, OpenOutput};
 use crate::{
     ArchiveReadOptions, Error, ExtractedEntryMeta, ExtractionDecision, ParsedFile, Result,
 };
+use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::Write;
@@ -177,24 +179,24 @@ fn walk_selected(
 
 /// A stretch of an opened volume set that is extracted in one call.
 pub(crate) enum Segment {
-    /// The members lying wholly inside one volume, as an archive of their own.
-    Whole(Box<ParsedFile>),
-    /// The member starting at `file` in `volume` and continuing into later ones.
-    Split { volume: usize, file: usize },
+    /// The members lying wholly inside one volume, as an archive of their own, from this one on.
+    Whole(Box<ParsedFile>, Place),
+    /// A member that continues into later volumes.
+    Split(Place),
 }
 
 /// A non-solid set cut where members cross volumes, so the members between can decode side by
 /// side as a single archive's do. None leaves the set to one walk: one solid, salvaged, or
 /// limited in total output, which per-call budgets would reset, one whose split members don't
 /// line up, which the walk reports, and one with no volume holding two whole members.
-pub(crate) fn segments(
-    volumes: &[ParsedFile],
+pub(crate) fn segments<V: Borrow<ParsedFile>>(
+    volumes: &[V],
     read: &ArchiveReadOptions<'_>,
 ) -> Option<Vec<Segment>> {
     if read.salvage
         || read.max_total_output_bytes.is_some()
         || volumes.len() < 2
-        || volumes.iter().any(ParsedFile::is_solid)
+        || volumes.iter().any(|volume| volume.borrow().is_solid())
         || crate::check_volume_set(volumes).is_err()
     {
         return None;
@@ -202,7 +204,8 @@ pub(crate) fn segments(
     let mut segments = Vec::new();
     let mut continuing = false;
     let mut worthwhile = false;
-    for (index, volume) in volumes.iter().enumerate() {
+    let mut members = 0;
+    for (index, volume) in volumes.iter().map(Borrow::borrow).enumerate() {
         let files: Vec<_> = volume.member_refs().collect();
         let last = files.len().checked_sub(1)?;
         let mut whole = 0;
@@ -215,15 +218,16 @@ pub(crate) fn segments(
             whole += usize::from(!member.is_split_before() && !member.is_split_after());
         }
         if whole > 0 {
-            segments.push(Segment::Whole(Box::new(without_split_members(volume))));
+            let first = Place::new(members, index, usize::from(continuing));
+            let archive = Box::new(without_split_members(volume));
+            segments.push(Segment::Whole(archive, first));
+            members += whole;
         }
         worthwhile |= whole > 1;
         let ends_split = files[last].is_split_after();
         if ends_split && !(continuing && last == 0) {
-            segments.push(Segment::Split {
-                volume: index,
-                file: last,
-            });
+            segments.push(Segment::Split(Place::new(members, index, last)));
+            members += 1;
         }
         continuing = ends_split;
     }

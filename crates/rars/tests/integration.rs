@@ -26,6 +26,7 @@ mod vint;
 #[path = "support/volume_size.rs"]
 mod volume_size;
 
+mod archive_extract;
 mod archive_sets;
 mod builder_directories;
 mod builder_file_comments;
@@ -83,6 +84,7 @@ mod rar50_solid_filters;
 mod rar50_split_limits;
 mod rar50_write_order;
 mod rarvm_regressions;
+mod read_progress;
 mod reader_32bit_lengths;
 mod reader_cancellation;
 mod reader_decode_workers;

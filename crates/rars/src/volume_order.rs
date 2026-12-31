@@ -49,15 +49,17 @@ impl VolumeOrder {
     }
 }
 
-pub(crate) fn check_set(archives: &[ParsedFile]) -> Result<()> {
+pub(crate) fn check_set<V: std::borrow::Borrow<ParsedFile>>(archives: &[V]) -> Result<()> {
     let Some((first, later)) = archives.split_first() else {
         return Ok(());
     };
-    let mut order = VolumeOrder::after(first);
+    let mut order = VolumeOrder::after(first.borrow());
     later.iter().enumerate().try_for_each(|(index, volume)| {
-        order.next(volume).map_err(|error| Error::InVolume {
-            index: index + 1,
-            source: Box::new(error),
-        })
+        order
+            .next(volume.borrow())
+            .map_err(|error| Error::InVolume {
+                index: index + 1,
+                source: Box::new(error),
+            })
     })
 }

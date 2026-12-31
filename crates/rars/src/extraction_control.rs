@@ -1,6 +1,6 @@
-use crate::{ArchiveFamily, ArchiveMember, ArchiveReadOptions, Error, Result};
-use std::cell::Cell;
+use crate::{ArchiveFamily, ArchiveMember, ArchiveReadOptions, Error, MemberOutcome, Result};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Decision made before a member's payload is admitted or decoded.
 pub enum ExtractionDecision {
@@ -99,10 +99,14 @@ pub(crate) enum Resume {
 
 /// Whether a run's password is known to open something in the archive, which
 /// tells one member it doesn't open from a password that is wrong throughout.
-#[derive(Default)]
-pub(crate) struct PasswordProof(Cell<bool>);
+#[derive(Debug, Default)]
+pub(crate) struct PasswordProof(AtomicBool);
 
 impl PasswordProof {
+    fn is_known(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
     /// Asks `fits` about the archive, or a set's next volume, unless the
     /// password is proven already or no handler will be asked about a member.
     pub(crate) fn seek(
@@ -111,11 +115,11 @@ impl PasswordProof {
         asks_handler: bool,
         fits: impl FnOnce(&[u8]) -> bool,
     ) {
-        if self.0.get() || !asks_handler {
+        if self.is_known() || !asks_handler {
             return;
         }
         if let Some(password) = options.password {
-            self.0.set(fits(password));
+            self.0.store(fits(password), Ordering::Relaxed);
         }
     }
 
@@ -126,13 +130,13 @@ impl PasswordProof {
         options: &ArchiveReadOptions<'_>,
         member: impl FnOnce() -> ArchiveMember,
     ) {
-        if self.0.get() || options.password.is_none() {
+        if self.is_known() || options.password.is_none() {
             return;
         }
         let meta = member().meta;
         // A wrong password can get a few bytes right by chance.
-        self.0
-            .set(meta.is_encrypted && !meta.is_directory && meta.unpacked_size >= 4);
+        let opened = meta.is_encrypted && !meta.is_directory && meta.unpacked_size >= 4;
+        self.0.store(opened, Ordering::Relaxed);
     }
 
     /// What a failed member's error says once the password is taken into
@@ -141,7 +145,7 @@ impl PasswordProof {
         if !matches!(error.root_cause(), Error::WrongPasswordOrCorruptData) {
             return error;
         }
-        let error = match (self.0.get(), member.meta.family) {
+        let error = match (self.is_known(), member.meta.family) {
             (false, _) => error,
             (true, ArchiveFamily::Rar50Plus) => error.with_root_cause(Error::WrongMemberPassword),
             (true, _) => error.with_root_cause(Error::CorruptEncryptedData),
@@ -160,7 +164,7 @@ impl PasswordProof {
 pub(crate) fn finish_member(
     handler: &mut Option<&mut ErrorHandler<'_>>,
     options: ArchiveReadOptions<'_>,
-    member: impl FnOnce() -> ArchiveMember,
+    member: impl Fn() -> ArchiveMember,
     solid: bool,
     proof: &PasswordProof,
     result: Result<()>,
@@ -173,7 +177,7 @@ pub(crate) fn finish_member(
 /// Only the handler in the read options is asked, and never about a limit.
 pub(crate) fn finish_split_member(
     options: ArchiveReadOptions<'_>,
-    member: impl FnOnce() -> ArchiveMember,
+    member: impl Fn() -> ArchiveMember,
     solid: bool,
     proof: &PasswordProof,
     error: Error,
@@ -186,6 +190,24 @@ pub(crate) fn finish_split_member(
 }
 
 fn finish(
+    handler: &mut Option<&mut ErrorHandler<'_>>,
+    options: ArchiveReadOptions<'_>,
+    member: impl Fn() -> ArchiveMember,
+    solid: bool,
+    proof: &PasswordProof,
+    result: Result<()>,
+    split: bool,
+) -> Result<Option<Resume>> {
+    let resume = settle(handler, options, &member, solid, proof, result, split)?;
+    let outcome = match resume {
+        None => MemberOutcome::Verified,
+        Some(_) => MemberOutcome::Failed,
+    };
+    options.member_ended(member, outcome);
+    Ok(resume)
+}
+
+fn settle(
     handler: &mut Option<&mut ErrorHandler<'_>>,
     options: ArchiveReadOptions<'_>,
     member: impl FnOnce() -> ArchiveMember,
@@ -234,7 +256,7 @@ fn finish(
 /// own, so nothing carries over to the next one.
 pub(crate) fn finish_independent(
     options: ArchiveReadOptions<'_>,
-    member: impl FnOnce() -> ArchiveMember,
+    member: impl Fn() -> ArchiveMember,
     proof: &PasswordProof,
     result: Result<()>,
 ) -> Result<()> {
@@ -255,7 +277,8 @@ pub(crate) fn holds_for_handler(options: &ArchiveReadOptions<'_>, error: &Error)
 
 /// Decides about each member before any of it is read. A closure is one.
 pub(crate) trait Select {
-    fn decide(&mut self, member: &ArchiveMember) -> Result<ExtractionDecision>;
+    /// None has the member opened as if there were no selector, so that failing to is its own.
+    fn decide(&mut self, member: &ArchiveMember) -> Result<Option<ExtractionDecision>>;
 
     /// Hears that the member last decided about verified; an error is the member's own.
     fn verified(&mut self) -> Result<()> {
@@ -264,8 +287,8 @@ pub(crate) trait Select {
 }
 
 impl<F: FnMut(&ArchiveMember) -> Result<ExtractionDecision>> Select for F {
-    fn decide(&mut self, member: &ArchiveMember) -> Result<ExtractionDecision> {
-        self(member)
+    fn decide(&mut self, member: &ArchiveMember) -> Result<Option<ExtractionDecision>> {
+        self(member).map(Some)
     }
 }
 
@@ -305,6 +328,9 @@ pub(crate) fn select(
         }
     })?;
     options.check_cancelled()?;
+    let Some(decision) = decision else {
+        return Ok(None);
+    };
     if matches!(decision, ExtractionDecision::Skip)
         && solid
         && !member.meta.is_directory
@@ -315,6 +341,9 @@ pub(crate) fn select(
         }
         budget.set_discarding(true);
         return Ok(Some(ExtractionDecision::Extract(Box::new(std::io::sink()))));
+    }
+    if matches!(decision, ExtractionDecision::Skip) {
+        options.member_ended(|| member.clone(), MemberOutcome::Skipped);
     }
     Ok(Some(decision))
 }

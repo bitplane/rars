@@ -264,7 +264,21 @@ pub(crate) struct Place {
     pub(crate) last_volume: usize,
     /// Its position among the members of the volume it starts in.
     pub(crate) file: usize,
+    /// Its header leaves the unpacked size to a later volume's.
+    pub(crate) size_unknown: bool,
     pub(crate) archive: Option<ArchiveId>,
+}
+
+impl Place {
+    pub(crate) fn new(index: usize, volume: usize, file: usize) -> Self {
+        Self {
+            index,
+            volume,
+            last_volume: volume,
+            file,
+            ..Self::default()
+        }
+    }
 }
 
 /// Members are equal when their headers say the same, wherever each is.

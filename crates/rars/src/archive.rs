@@ -1,3 +1,4 @@
+mod extract;
 mod input;
 mod options;
 mod set;
@@ -8,12 +9,14 @@ pub use options::{ReadOptions, VolumeStart};
 use crate::extraction_control::Select;
 use crate::extraction_links::Links;
 use crate::member::ArchiveId;
+use crate::read_progress::ReadTracker;
 use crate::{
     rar13, rar15_40, rar50, ArchiveMember, ArchiveReadOptions, Error, ExtractedEntryMeta,
     ExtractedLink, ExtractionDecision, ExtractionOutcome, IncompleteMember, MemberReader, Result,
 };
 use set::{Later, Listing, VolumeSet};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A RAR archive: one file, or a set of volumes read as one.
@@ -193,11 +196,12 @@ impl<'a> Archive<'a> {
             self.check_readable(member)?;
         }
         let Some(span) = self.set.span(&members) else {
-            return Ok(Vec::new());
+            return self.reading_nothing();
         };
         let indices: Vec<_> = members.iter().map(|member| member.index()).collect();
         let arriving = self.take_arriving()?;
-        let read = self.reading(|read| {
+        let wanted = indices.iter().copied().collect();
+        let read = self.reading(arriving.is_some(), Some(&wanted), |read| {
             crate::member_read::read_selected(&indices, read, self.set.solid, |read, selector| {
                 self.set
                     .walk_chosen(read, arriving, Some(span), Links::AsPayload, selector)
@@ -255,7 +259,7 @@ impl<'a> Archive<'a> {
     /// Decodes and verifies every member, and keeps nothing.
     pub fn test(&self) -> Result<()> {
         let arriving = self.take_arriving()?;
-        self.reading(|read| {
+        self.reading(arriving.is_some(), None, |read| {
             if !self.set.is_set() {
                 return self.set.start_volume.test_with_options(read);
             }
@@ -290,7 +294,7 @@ impl<'a> Archive<'a> {
             let member = taking.link.take().expect("a link is asked about first");
             taking.sink.link(&member, link)
         };
-        self.reading(|read| {
+        self.reading(arriving.is_some(), None, |read| {
             let mut selector = SinkSelector {
                 archive: &self.set.id,
                 solid: self.set.solid,
@@ -327,16 +331,36 @@ impl<'a> Archive<'a> {
         self.set.start_volume.as_rar50()
     }
 
-    /// Runs `read` with an error handler that is given this archive's members.
-    fn reading<T>(&self, read: impl FnOnce(ArchiveReadOptions<'_>) -> Result<T>) -> Result<T> {
+    /// What waits for the end of a call hears of one with nothing to do too.
+    fn reading_nothing<T: Default>(&self) -> Result<T> {
+        let arriving = self.arriving.is_some();
+        self.reading(arriving, Some(&HashSet::new()), |_| Ok(T::default()))
+    }
+
+    /// An error handler is given members that this archive knows as its own.
+    fn reading<T, E>(
+        &self,
+        arriving: bool,
+        wanted: Option<&HashSet<usize>>,
+        read: impl FnOnce(ArchiveReadOptions<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         let options = self.options.as_read();
-        let Some(handler) = options.member_errors else {
+        let caller = options.member_errors;
+        let handler = |member: &ArchiveMember, error: &Error| {
+            let caller = caller.expect("installed only over a handler");
+            (caller.0)(&member.clone().of(&self.set.id), error)
+        };
+        let options = options.wrapping_member_errors(&handler);
+        let Some(progress) = self.options.progress else {
             return read(options);
         };
-        let handler = |member: &ArchiveMember, error: &Error| {
-            (handler.0)(&member.clone().of(&self.set.id), error)
-        };
-        read(options.with_member_error_handler(&handler))
+        // One that can't be listed is read as far as it goes, with no totals.
+        let listed = (!arriving).then(|| self.members().ok()).flatten();
+        let (solid, is_set) = (self.set.solid, self.set.is_set());
+        let tracker = ReadTracker::start(progress, listed, wanted, solid, is_set);
+        let result = read(options.tracked_by(&tracker))?;
+        tracker.finish();
+        Ok(result)
     }
 
     fn take_arriving(&self) -> Result<Option<Later>> {
@@ -357,10 +381,15 @@ impl<'a> Archive<'a> {
         }
     }
 
-    fn check_readable(&self, member: &ArchiveMember) -> Result<()> {
+    fn check_own(&self, member: &ArchiveMember) -> Result<()> {
         if !member.is_of(&self.set.id) {
             return Err(Error::InvalidArgument("member is of another archive"));
         }
+        Ok(())
+    }
+
+    fn check_readable(&self, member: &ArchiveMember) -> Result<()> {
+        self.check_own(member)?;
         if !member.meta.has_payload() {
             return Err(Error::InvalidArgument("member has no file payload"));
         }
@@ -396,18 +425,18 @@ struct SinkSelector<'s, S> {
 }
 
 impl<S: MemberSink> Select for SinkSelector<'_, S> {
-    fn decide(&mut self, member: &ArchiveMember) -> Result<ExtractionDecision> {
+    fn decide(&mut self, member: &ArchiveMember) -> Result<Option<ExtractionDecision>> {
         let taking = &mut *self.taking.borrow_mut();
         let member = member.clone().of(self.archive);
         (taking.member, taking.link) = (None, None);
         let meta = &member.meta;
         if meta.is_redirection || crate::output_links::is_legacy_symlink_member(meta) {
             if !self.takes_links && (meta.is_redirection || !self.solid) {
-                return Ok(ExtractionDecision::Skip);
+                return Ok(Some(ExtractionDecision::Skip));
             }
             taking.link = Some(member);
             // What a link stores is never written here, only decoded.
-            return Ok(ExtractionDecision::Extract(Box::new(std::io::sink())));
+            return Ok(Some(ExtractionDecision::Extract(Box::new(std::io::sink()))));
         }
         let decision = taking.sink.member(&member)?;
         match decision {
@@ -415,7 +444,7 @@ impl<S: MemberSink> Select for SinkSelector<'_, S> {
             ExtractionDecision::Skip => {}
             ExtractionDecision::Stop => taking.stopped = true,
         }
-        Ok(decision)
+        Ok(Some(decision))
     }
 
     fn verified(&mut self) -> Result<()> {

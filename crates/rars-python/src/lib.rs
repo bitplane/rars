@@ -4,7 +4,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyModule, PyString, PyTuple, PyType};
 use pyo3::{create_exception, PyErr};
 use rars_rs::extract_engine::{Arriving, VolumeSet};
-use rars_rs::extract_engine::{DirExtraction, DirMode, Outputs, Stopped};
+use rars_rs::extract_engine::{DirExtraction, DirMode, Outputs};
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::output_links::Settled;
 use rars_rs::output_staging::OverwritePolicy;
@@ -4673,7 +4673,7 @@ impl<'a> ExtractOutputs<'a> {
         }
     }
 
-    fn finish(self, result: rars_rs::Result<()>) -> Result<Extracted, Stopped> {
+    fn finish(self, result: rars_rs::Result<()>) -> Result<Extracted, rars_rs::ExtractError> {
         self.outputs.finish(result)
     }
 }
@@ -4730,15 +4730,12 @@ fn extract_archive(
     mode: OutputMode,
     progress: Option<Arc<ReadProgress>>,
     keep_broken: bool,
-) -> Result<Extracted, Stopped> {
+) -> Result<Extracted, rars_rs::ExtractError> {
     if options
         .cancellation
         .is_some_and(rars_rs::ReadCancellation::is_cancelled)
     {
-        return Err(Stopped {
-            error: rars_rs::Error::Cancelled,
-            written: Vec::new(),
-        });
+        return Err(rars_rs::Error::Cancelled.into());
     }
     let outputs = Mutex::new(ExtractOutputs::new(
         out_dir,
@@ -4783,8 +4780,8 @@ struct PyStopped {
     written: Vec<PathBuf>,
 }
 
-impl From<Stopped> for PyStopped {
-    fn from(stopped: Stopped) -> Self {
+impl From<rars_rs::ExtractError> for PyStopped {
+    fn from(stopped: rars_rs::ExtractError) -> Self {
         Self {
             error: map_error(stopped.error),
             written: stopped.written,

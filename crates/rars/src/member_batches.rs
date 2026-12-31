@@ -10,6 +10,7 @@
 use crate::codec::workspace::{Buffer, Limited, Spares};
 use crate::extraction_links::{LinkMode, Links};
 use crate::read_control::ReadControl;
+use crate::read_progress::Counted;
 use crate::{Error, Result};
 use std::cell::Cell;
 use std::io::Write;
@@ -87,6 +88,7 @@ impl<M> Decoded<M> {
         meta: M,
         name: impl Fn(&M) -> &[u8],
         verification: bool,
+        options: &crate::ArchiveReadOptions<'_>,
         budget: &mut crate::output_limit::OutputBudget,
         allowance: &crate::codec::workspace::Allowance,
         spares: &Spares,
@@ -94,7 +96,8 @@ impl<M> Decoded<M> {
         decode: impl FnOnce(&mut dyn Write) -> Result<()>,
     ) -> Result<Self> {
         if verification {
-            budget.run(name(&meta), std::io::sink(), |writer| decode(writer))?;
+            let sink = options.counted(std::io::sink());
+            budget.run(name(&meta), sink, |writer| decode(writer))?;
             return Ok(Self::Opened(meta));
         }
         let mut data = spares.take(usize::try_from(size).unwrap_or(usize::MAX), allowance);
@@ -495,7 +498,8 @@ fn write_on_workers<F: Sequential>(
     // Once a member fails before it is decoded, as when its output cannot
     // be opened, nothing after it is opened until it has settled.
     let failed = Cell::new(false);
-    let mut admit = |file: &F::File| {
+    let mut admit = |index: usize, file: &F::File| {
+        options.member_started(|| F::member(file).numbered(index), run.links, false);
         if family.is_link(file, run) {
             return Ticket::Linked(family.link(file, run, &mut *open, links.reborrow()));
         }
@@ -515,24 +519,25 @@ fn write_on_workers<F: Sequential>(
     crate::parallel::map_ordered_with_tickets(
         members,
         window,
-        |((_, file), cost), idle| {
+        |((index, file), cost), idle| {
             let admitted = (idle || (!failed.get() && !family.is_link(file, run)))
                 && room.admit(cost, family.hint(file, run), idle);
             if !admitted {
                 return None;
             }
-            let ticket = admit(file);
+            let ticket = admit(index, file);
             failed.set(ticket.failed());
             Some(ticket)
         },
         |((_, file), cost)| room.finished(cost, family.hint(file, run), false),
         |_| {},
         |(numbered, _), ticket| {
-            let (_, file) = numbered;
+            let (index, file) = numbered;
             let written = match ticket {
                 Ticket::Refused(error) => Written::Unopened(Err(error)),
                 Ticket::Linked(result) => Written::Unopened(result),
                 Ticket::Opened(meta, Ok(writer)) => {
+                    let writer = options.at_member(index).counted(writer);
                     let result = family.write(file, &meta, writer, run);
                     Written::Opened(meta, result)
                 }
@@ -646,7 +651,7 @@ pub(crate) trait Family: Sync {
         &self,
         file: &Self::File,
         meta: &Self::Meta,
-        writer: Box<dyn Write + Send>,
+        writer: Counted<'_, Box<dyn Write + Send>>,
         run: &Run<'_>,
     ) -> Result<()>
     where
@@ -669,13 +674,13 @@ pub(crate) trait Family: Sync {
     fn decode(
         &self,
         file: &Self::File,
+        options: crate::ArchiveReadOptions<'_>,
         run: &Run<'_>,
         allowance: &crate::codec::workspace::Allowance,
     ) -> Result<Decoded<Self::Meta>>
     where
         Self: Sequential + Sized,
     {
-        let options = run.options;
         options.check_cancelled()?;
         // Split members are planned inline, never onto a worker.
         let meta = self.meta(file);
@@ -692,6 +697,7 @@ pub(crate) trait Family: Sync {
             meta,
             Self::name,
             run.verification,
+            &options,
             &mut budget,
             allowance,
             &run.spares,
@@ -723,6 +729,7 @@ pub(crate) trait Family: Sync {
     fn inline(
         &self,
         file: &Self::File,
+        options: crate::ArchiveReadOptions<'_>,
         run: &Run<'_>,
         open: &mut OpenOn<'_, Self::Meta>,
         links: Links<'_>,
@@ -730,7 +737,7 @@ pub(crate) trait Family: Sync {
     where
         Self: Sequential + Sized,
     {
-        inline(self, file, run, open, links)
+        inline(self, file, options, run, open, links)
     }
     fn member(file: &Self::File) -> crate::ArchiveMember;
     /// A member's details as every family reports them.
@@ -819,11 +826,11 @@ where
     F::File: 'f,
 {
     use crate::extraction_control::{finish_independent, holds_for_handler, PasswordProof};
-    let proof = PasswordProof::default();
+    let own = PasswordProof::default();
+    let proof = options.password_proof.unwrap_or(&own);
     proof.seek(&options, options.member_errors.is_some(), |password| {
         family.password_fits(password, &options)
     });
-    let proof = &proof;
     let allowance = options.reader_allowance();
     let on_workers = settling.filter(|_| opens_on_workers(&allowance));
     let run = Run {
@@ -860,9 +867,12 @@ where
                 &mut (open, links),
                 |(_, file)| family.hint(file, run),
                 || options.check_cancelled(),
-                |(index, file), local| match family.decode(file, run, local) {
-                    Err(error) if !holds_for_handler(&options, &error) => Err(error),
-                    decoded => Ok(((index, file), decoded)),
+                |(index, file), local| {
+                    options.member_started(|| F::member(file).numbered(index), run.links, false);
+                    match family.decode(file, options.at_member(index), run, local) {
+                        Err(error) if !holds_for_handler(&options, &error) => Err(error),
+                        decoded => Ok(((index, file), decoded)),
+                    }
                 },
                 |(open, links), ((index, file), decoded)| {
                     let published = decoded.and_then(|decoded| {
@@ -875,9 +885,11 @@ where
             )
         },
         |(open, links), (index, file)| {
-            let extracted = family.inline(file, run, &mut **open, links.reborrow());
-            let settled = settled(settling, extracted);
             let member = || F::member(file).numbered(index);
+            options.member_started(member, run.links, false);
+            let options = options.at_member(index);
+            let extracted = family.inline(file, options, run, &mut **open, links.reborrow());
+            let settled = settled(settling, extracted);
             finish_independent(options, member, proof, settled)
         },
     )?;
@@ -1012,6 +1024,8 @@ pub(crate) trait ReadFamily {
         settled: &mut Settle<'_, crate::ExtractedEntryMeta>,
     ) -> Result<()>;
     fn settles(&self, options: &crate::ArchiveReadOptions<'_>) -> Settles;
+    /// [`Family::password_fits`].
+    fn password_fits(&self, password: &[u8], options: &crate::ArchiveReadOptions<'_>) -> bool;
     /// [`crate::volume_extract::extract`] over this volume and `later` ones of the same family.
     fn volumes(
         &self,
@@ -1083,6 +1097,10 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
 
     fn settles(&self, options: &crate::ArchiveReadOptions<'_>) -> Settles {
         Family::settles(self, options)
+    }
+
+    fn password_fits(&self, password: &[u8], options: &crate::ArchiveReadOptions<'_>) -> bool {
+        Family::password_fits(self, password, options)
     }
 
     fn volumes(
@@ -1199,7 +1217,8 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
     let _read_ahead = family.bound_read_ahead(selector.is_some() && !solid);
     let mut lane = lane(&budget);
     let files = family.files();
-    let proof = crate::extraction_control::PasswordProof::default();
+    let own = crate::extraction_control::PasswordProof::default();
+    let proof = options.password_proof.unwrap_or(&own);
     let asks_handler = on_error.is_some() || options.member_errors.is_some();
     proof.seek(&options, asks_handler, |password| {
         family.password_fits(password, &options)
@@ -1210,7 +1229,7 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
                       budget: &crate::output_limit::OutputBudget| {
         use crate::extraction_control::{finish_member, Resume};
         let member = || F::member(file).numbered(index);
-        match finish_member(&mut on_error, options, member, solid, &proof, result)? {
+        match finish_member(&mut on_error, options, member, solid, proof, result)? {
             Some(Resume::Fresh) => *session = fresh(&budget.control),
             Some(Resume::Solid) => F::passed_over(session),
             None => {}
@@ -1232,6 +1251,8 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
             Some(ExtractionDecision::Extract(writer)) => Some(writer),
             None => None,
         };
+        let member = || F::member(file).numbered(index);
+        options.member_started(member, links.mode(), budget.is_discarding());
         family.read_ahead(&mut session, &files, index);
         let decoded = lane
             .as_ref()
@@ -1258,7 +1279,7 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
                 let extracted = extract_member(
                     family,
                     file,
-                    options,
+                    options.at_member(index),
                     &mut budget,
                     &mut session,
                     &mut links,
@@ -1310,7 +1331,7 @@ pub(crate) fn extract_member<F: Sequential>(
     }
     family.check(file, &meta, budget, links.mode(), &options)?;
     options.check_cancelled()?;
-    let writer = open()?;
+    let writer = options.counted(open()?);
     options.check_cancelled()?;
     budget.run_verified(F::name(&meta), writer, |writer| {
         family.decode_into(file, session, writer)
@@ -1321,19 +1342,20 @@ pub(crate) fn extract_member<F: Sequential>(
 pub(crate) fn inline<F: Sequential>(
     family: &F,
     file: &F::File,
+    options: crate::ArchiveReadOptions<'_>,
     run: &Run<'_>,
     open: &mut OpenOn<'_, F::Meta>,
     mut links: Links<'_>,
 ) -> Result<()> {
-    let mut budget = crate::output_limit::OutputBudget::new(run.options);
+    let mut budget = crate::output_limit::OutputBudget::new(options);
     // Custom VM program work is drawn from one budget for the whole run.
     budget.control.share_vm_work(&run.publication);
-    let mut session = family.session(&run.options, &run.allowance, &budget.control);
+    let mut session = family.session(&options, &run.allowance, &budget.control);
     F::start_on(&mut session, &run.spares, file);
     let extracted = extract_member(
         family,
         file,
-        run.options,
+        options,
         &mut budget,
         &mut session,
         &mut links,
@@ -1364,6 +1386,7 @@ mod tests {
                 (),
                 |_| b"member",
                 false,
+                &options,
                 &mut budget,
                 &Allowance::default(),
                 &spares,

@@ -1,7 +1,8 @@
 use crate::extraction_control::MemberErrorHandler;
+use crate::filename::LegacyNameEncoding;
 use crate::{
     ArchiveMember, ArchiveReadOptions, Error, ExtractionErrorAction, Rar50Scratch,
-    ReadCancellation, Result,
+    ReadCancellation, ReadProgress, Result,
 };
 use std::borrow::Cow;
 
@@ -41,6 +42,7 @@ pub struct ReadOptions<'a> {
     cancellation: Option<ReadCancellation>,
     rar50_scratch: Option<Rar50Scratch>,
     pub(super) start: VolumeStart,
+    pub(super) progress: Option<&'a dyn ReadProgress>,
     /// The settings that own nothing. The ones above are never set here.
     read: ArchiveReadOptions<'a>,
 }
@@ -105,6 +107,27 @@ impl<'a> ReadOptions<'a> {
     /// So does a member that goes on past the last volume there is.
     pub fn on_member_error(mut self, handler: OnMemberError<'a>) -> Self {
         self.read.member_errors = Some(MemberErrorHandler(handler));
+        self
+    }
+
+    /// Tells `progress` how each call that reads members is getting on, but for
+    /// [`Archive::open_member`](crate::Archive::open_member), whose caller sees
+    /// the bytes arrive.
+    pub fn progress(mut self, progress: &'a dyn ReadProgress) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// How RAR 1.3 to 4.x names not stored as Unicode are decoded into the names
+    /// of the files extracted. Unset, their bytes are used as they are stored.
+    ///
+    /// [`LegacyNameEncoding::Detect`] guesses one from every such name in the
+    /// set, or those in the volumes given at opening when the rest are
+    /// [arriving](crate::Archive::arriving), and is as unset when it can't
+    /// tell. Members are still listed by the names stored, which
+    /// [`ArchiveMember::decoded_name`] decodes.
+    pub fn legacy_name_encoding(mut self, encoding: LegacyNameEncoding) -> Self {
+        self.read.legacy_name_encoding = Some(encoding);
         self
     }
 

@@ -9,7 +9,10 @@ mod process;
 mod scratch;
 
 use process::run;
-use rars::{ArchiveReader, ArchiveVersion, Builder, ExtractDirOptions, MarkOfTheWeb};
+use rars::{
+    Archive, ArchiveReader, ArchiveVersion, Builder, ExtractDirOptions, ExtractOptions,
+    MarkOfTheWeb, ReadOptions,
+};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -97,6 +100,26 @@ fn the_library_quarantines_files_and_directories_by_default() {
         None
     );
     assert_eq!(quarantine(&root.join("off/Tool.app")), None);
+}
+
+#[test]
+fn an_archive_marks_what_it_extracts_as_asked() {
+    let root = scratch::case("quarantine-archive");
+    let archive = Archive::open(downloaded(&root, false), ReadOptions::new()).unwrap();
+    for (out, options, mark) in [
+        ("marked", ExtractOptions::new(), Some(QUARANTINE)),
+        (
+            "off",
+            ExtractOptions::new().mark_of_the_web(MarkOfTheWeb::Off),
+            None,
+        ),
+    ] {
+        archive.extract_all(root.join(out), options).unwrap();
+        assert_eq!(
+            quarantine(&root.join(out).join("notes.txt")).as_deref(),
+            mark
+        );
+    }
 }
 
 #[test]
