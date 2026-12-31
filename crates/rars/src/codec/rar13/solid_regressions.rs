@@ -347,3 +347,80 @@ fn decoder_reads_stmode_short_match_token() {
         assert_eq!(decoder.token_stats.st_matches, 1);
     }
 }
+
+fn assert_same_state(encoder: &Unpack15Encoder, decoder: &Unpack15, context: &str) {
+    macro_rules! same {
+        ($($field:ident)+) => {
+            $(assert_eq!(encoder.$field, decoder.$field, "{} after {context}", stringify!($field));)+
+        };
+    }
+    same!(ch_set ch_set_a ch_set_b ch_set_c n_to_pl n_to_pl_b n_to_pl_c);
+    same!(avr_plc avr_plc_b avr_ln1 avr_ln2 avr_ln3 max_dist3 nhfb nlzb num_huf);
+    same!(old_dist old_dist_ptr last_dist last_length);
+}
+
+#[test]
+fn small_solid_members_leave_the_decoder_where_the_encoder_is() {
+    let mut roll = 0x5eed_0a15u32;
+    let mut next = |below: u32| {
+        roll ^= roll << 13;
+        roll ^= roll >> 17;
+        roll ^= roll << 5;
+        roll % below
+    };
+    for level in 1..=5 {
+        for chain in 0..30 {
+            let mut encoder = Unpack15Encoder::with_options(EncodeOptions::for_level(Some(level)));
+            let mut decoder = Unpack15::new();
+            for member in 0..6 {
+                let len = 1 + next(if member % 2 == 0 { 900 } else { 24 }) as usize;
+                let seed = next(u32::MAX) | 1;
+                let mut data = match next(3) {
+                    0 => crate::test_data::half_noise(len, seed, b"small solid members "),
+                    1 => crate::test_data::xorshift(len, seed),
+                    _ => b"small solid members, "
+                        .iter()
+                        .cycle()
+                        .take(len)
+                        .copied()
+                        .collect(),
+                };
+                // End on bytes from earlier on, for a match to finish the member.
+                let copied = next(6) as usize;
+                if len > 2 * copied {
+                    let from = next((len - 2 * copied) as u32) as usize;
+                    data.copy_within(from..from + copied, len - copied);
+                }
+                let context =
+                    format!("level {level}, chain {chain}, member {member} of {len} bytes");
+                let packed = encoder.encode_member(&data).unwrap();
+                let decoded = decoder.decode_member(&packed, len, member > 0).unwrap();
+                assert!(decoded == data, "{context} decoded wrong");
+                assert_same_state(&encoder, &decoder, &context);
+            }
+        }
+    }
+}
+
+/// The second member's first eight literals fill a flags byte, where a decoder
+/// that has counted sixteen literals goes into stmode.
+#[cfg(feature = "write")]
+#[test]
+fn a_member_that_ends_in_a_stmode_match_leaves_the_next_one_readable() {
+    let mut first = crate::test_data::noise(1, 200);
+    first.extend_from_within(100..104);
+    let members = [first, b"123456789".to_vec()];
+    for format in [crate::ArchiveVersion::Rar14, crate::ArchiveVersion::Rar15] {
+        let mut builder = crate::Builder::new(format).solid(true);
+        for (index, member) in members.iter().enumerate() {
+            builder
+                .add_bytes(vec![b'0' + index as u8], member.clone(), None, None)
+                .unwrap();
+        }
+        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        for (index, member) in members.iter().enumerate() {
+            let read = archive.read_member(&[b'0' + index as u8], None);
+            assert_eq!(read.unwrap().unwrap(), *member, "{format:?} member {index}");
+        }
+    }
+}
