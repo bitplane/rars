@@ -4941,12 +4941,7 @@ fn is_volume_out_of_order(error: &rars_rs::Error) -> bool {
 }
 
 fn is_checksum_mismatch(error: &rars_rs::Error) -> bool {
-    matches!(
-        error,
-        rars_rs::Error::CrcMismatch { .. }
-            | rars_rs::Error::Crc32Mismatch { .. }
-            | rars_rs::Error::HashMismatch { .. }
-    )
+    matches!(error, rars_rs::Error::ChecksumMismatch(_))
 }
 
 fn is_salvage_report(error: &rars_rs::Error) -> bool {
@@ -6186,16 +6181,16 @@ mod tests {
         Python::attach(|py| {
             let cases = [
                 CoreError::from(io::Error::from(io::ErrorKind::PermissionDenied)),
-                CoreError::UnsupportedCompression {
-                    family: "RAR",
-                    unpack_version: 99,
-                    method: 1,
+                CoreError::UnsupportedFeature {
+                    family: rars_rs::ArchiveFamily::Rar15To40,
+                    feature: "compression",
+                    unpack_version: Some(99),
+                    method: Some(1),
                 },
-                CoreError::MemoryLimitExceeded {
-                    limit: 1,
-                    required: 2,
-                    dictionary_size: 1,
-                },
+                CoreError::LimitExceeded(
+                    rars_rs::LimitDetail::new(rars_rs::LimitKind::Memory, 1, 2)
+                        .with_dictionary_size(1),
+                ),
                 CoreError::Cancelled,
                 CoreError::WriterFailure("layout failure"),
                 CoreError::UnsafePath("refused path"),

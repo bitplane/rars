@@ -96,10 +96,19 @@ fn scratch_and_filter_limits_refuse_before_publication_and_clean_up() {
         assert!(if filter_error {
             matches!(
                 error.root_cause(),
-                Error::Rar50FilterMemoryLimitExceeded { .. }
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::Rar50FilterMemory,
+                    ..
+                })
             )
         } else {
-            matches!(error.root_cause(), Error::Rar50ScratchLimitExceeded { .. })
+            matches!(
+                error.root_cause(),
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::Rar50Scratch,
+                    ..
+                })
+            )
         });
         assert!(output.borrow().is_empty());
         assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
@@ -188,7 +197,10 @@ fn split_filtered_members_use_scratch_and_keep_limit_errors() {
             if disk == 100 {
                 assert!(matches!(
                     result.unwrap_err().root_cause(),
-                    Error::Rar50ScratchLimitExceeded { .. }
+                    Error::LimitExceeded(rars::LimitDetail {
+                        kind: rars::LimitKind::Rar50Scratch,
+                        ..
+                    })
                 ));
                 assert!(output.borrow().is_empty());
             } else {
@@ -269,7 +281,7 @@ fn filtered_checksums_cannot_validate_raw_output_with_or_without_scratch() {
             .unwrap_err();
         assert!(matches!(
             error.root_cause(),
-            rars::Error::Crc32Mismatch { .. }
+            rars::Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
         ));
         assert!(output.borrow().is_empty());
         assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);

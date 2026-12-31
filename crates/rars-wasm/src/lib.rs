@@ -207,10 +207,11 @@ mod error_detail_tests {
     #[test]
     fn header_count_details_keep_header_units_and_exact_integer_counts() {
         assert_eq!(
-            details(rars_rs::Error::HeaderCountLimitExceeded {
-                limit: 9_007_199_254_740_993,
-                required: u64::MAX,
-            }),
+            details(rars_rs::Error::LimitExceeded(rars_rs::LimitDetail::new(
+                rars_rs::LimitKind::HeaderCount,
+                9_007_199_254_740_993,
+                u64::MAX
+            ))),
             [
                 ("limitKind", "header_count".to_owned()),
                 ("limitHeaders", "9007199254740993".to_owned()),
@@ -222,11 +223,10 @@ mod error_detail_tests {
     #[test]
     fn total_output_details_preserve_counts_above_javascript_integer_precision() {
         assert_eq!(
-            details(rars_rs::Error::TotalOutputLimitExceeded {
-                limit: u64::MAX - 1,
-                required: u64::MAX,
-                used: 9_007_199_254_740_993,
-            }),
+            details(rars_rs::Error::LimitExceeded(
+                rars_rs::LimitDetail::new(rars_rs::LimitKind::TotalOutput, u64::MAX - 1, u64::MAX)
+                    .with_used(9_007_199_254_740_993)
+            )),
             [
                 ("limitKind", "total_output".to_owned()),
                 ("limitBytes", "18446744073709551614".to_owned()),
@@ -239,10 +239,11 @@ mod error_detail_tests {
     #[test]
     fn limits_the_variant_list_missed_carry_their_numbers() {
         assert_eq!(
-            details(rars_rs::Error::SolidSkipBudgetExceeded {
-                limit: 1,
-                required: 2,
-            }),
+            details(rars_rs::Error::LimitExceeded(rars_rs::LimitDetail::new(
+                rars_rs::LimitKind::SolidSkipBudget,
+                1,
+                2
+            ))),
             [
                 ("limitKind", "solid_skip_budget".to_owned()),
                 ("limitBytes", "1".to_owned()),
@@ -250,11 +251,9 @@ mod error_detail_tests {
             ]
         );
         assert_eq!(
-            details(rars_rs::Error::MemoryLimitExceeded {
-                limit: 1,
-                required: 2,
-                dictionary_size: 3,
-            }),
+            details(rars_rs::Error::LimitExceeded(
+                rars_rs::LimitDetail::new(rars_rs::LimitKind::Memory, 1, 2).with_dictionary_size(3)
+            )),
             [
                 ("limitKind", "memory".to_owned()),
                 ("limitBytes", "1".to_owned()),
@@ -2684,21 +2683,39 @@ mod host_tests {
                     used,
                 },
             ))),
-            Error::MemoryLimitExceeded {
+            Error::LimitExceeded(
+                rars_rs::LimitDetail::new(rars_rs::LimitKind::Memory, limit, required)
+                    .with_dictionary_size(used),
+            ),
+            Error::LimitExceeded(
+                rars_rs::LimitDetail::new(rars_rs::LimitKind::TotalOutput, limit, required)
+                    .with_used(used),
+            ),
+            Error::LimitExceeded(rars_rs::LimitDetail::new(
+                rars_rs::LimitKind::MemberOutput,
                 limit,
                 required,
-                dictionary_size: used,
-            },
-            Error::TotalOutputLimitExceeded {
+            )),
+            Error::LimitExceeded(rars_rs::LimitDetail::new(
+                rars_rs::LimitKind::HeaderBytes,
                 limit,
                 required,
-                used,
-            },
-            Error::MemberOutputLimitExceeded { limit, required },
-            Error::HeaderBytesLimitExceeded { limit, required },
-            Error::Rar50DictionaryLimitExceeded { limit, required },
-            Error::Rar50BufferedDecodeLimitExceeded { limit, required },
-            Error::HeaderCountLimitExceeded { limit, required },
+            )),
+            Error::LimitExceeded(rars_rs::LimitDetail::new(
+                rars_rs::LimitKind::Rar50Dictionary,
+                limit,
+                required,
+            )),
+            Error::LimitExceeded(rars_rs::LimitDetail::new(
+                rars_rs::LimitKind::Rar50BufferedDecode,
+                limit,
+                required,
+            )),
+            Error::LimitExceeded(rars_rs::LimitDetail::new(
+                rars_rs::LimitKind::HeaderCount,
+                limit,
+                required,
+            )),
             Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
             Error::Rar5Recovery(rars_rs::recovery::rar5::Error::Io(
                 std::io::ErrorKind::BrokenPipe,

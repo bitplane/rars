@@ -38,10 +38,11 @@ impl CodecState {
                 allowance,
             )?));
         }
-        Err(Error::UnsupportedCompression {
-            family: "RAR 1.5-4.x",
-            unpack_version: file.unp_ver,
-            method: file.method,
+        Err(Error::UnsupportedFeature {
+            family: crate::ArchiveFamily::Rar15To40,
+            feature: "compression",
+            unpack_version: Some(file.unp_ver),
+            method: Some(file.method),
         })
     }
 
@@ -556,9 +557,11 @@ impl SplitCipher {
                 allowance,
             )?));
         }
-        Err(Error::UnsupportedEncryption {
-            family: "RAR 1.5-4.x split volume",
-            unpack_version: unp_ver,
+        Err(Error::UnsupportedFeature {
+            family: crate::ArchiveFamily::Rar15To40,
+            feature: "split member encryption",
+            unpack_version: Some(unp_ver),
+            method: None,
         })
     }
 }
@@ -1375,9 +1378,9 @@ mod tests {
         f.method = 0x35;
         assert!(matches!(
             CodecState::new_for(&f),
-            Err(Error::UnsupportedCompression {
-                unpack_version: 14,
-                method: 0x35,
+            Err(Error::UnsupportedFeature {
+                unpack_version: Some(14),
+                method: Some(0x35),
                 ..
             })
         ));
@@ -1469,10 +1472,10 @@ mod tests {
         entry.file_crc = 1;
         assert!(matches!(
             session.decode_file_data(&archive, &entry),
-            Err(Error::Crc32Mismatch {
+            Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
                 expected: 1,
                 actual: 0
-            })
+            }))
         ));
         assert_eq!(session.decoded_files, 2);
     }
@@ -1484,7 +1487,7 @@ mod tests {
             assert!(
                 matches!(
                     SplitCipher::new(ver, b"pw", None),
-                    Err(Error::UnsupportedEncryption { unpack_version, .. }) if unpack_version == ver
+                    Err(Error::UnsupportedFeature { unpack_version, .. }) if unpack_version == Some(ver)
                 ),
                 "unp_ver {ver} should be rejected"
             );
@@ -1507,8 +1510,9 @@ mod tests {
         let result = DecryptingReader::new(Cursor::new(Vec::<u8>::new()), 25, b"pw", None);
         assert!(matches!(
             result,
-            Err(Error::UnsupportedEncryption {
-                unpack_version: 25,
+            Err(Error::UnsupportedFeature {
+                unpack_version: Some(25),
+                method: None,
                 ..
             })
         ));
@@ -1866,8 +1870,9 @@ mod tests {
         f.unp_ver = 14;
         assert!(matches!(
             session.codec_for(&f),
-            Err(Error::UnsupportedCompression {
-                unpack_version: 14,
+            Err(Error::UnsupportedFeature {
+                unpack_version: Some(14),
+                method: Some(_),
                 ..
             })
         ));

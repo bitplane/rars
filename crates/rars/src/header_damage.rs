@@ -136,9 +136,7 @@ pub(crate) fn record_reason(error: &crate::Error) -> &'static str {
     match error.root_cause() {
         crate::Error::InvalidHeader(reason) => reason,
         crate::Error::TooShort => "it runs past the end of its data",
-        crate::Error::CrcMismatch { .. } | crate::Error::Crc32Mismatch { .. } => {
-            "it fails its checksum"
-        }
+        crate::Error::ChecksumMismatch(_) => "it fails its checksum",
         _ => "it doesn't parse",
     }
 }

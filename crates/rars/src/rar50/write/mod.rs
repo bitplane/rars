@@ -1238,10 +1238,10 @@ fn validate_service(service: &ServiceEntry) -> Result<()> {
         None => &[b"ACL", b"STM", b"CMT"],
     };
     if !allowed.contains(&service.name.as_slice()) {
-        return Err(Error::UnsupportedFeature {
-            version: crate::ArchiveVersion::Rar50,
-            feature: "RAR 5 file service name",
-        });
+        return Err(Error::unsupported(
+            crate::ArchiveFamily::Rar50Plus,
+            "file service name",
+        ));
     }
     // An explicit empty comment is distinct from having no comment record.
     if service.data.is_empty() && service.name != b"CMT" {
@@ -2460,7 +2460,13 @@ mod tests {
             &WriterResources::new(1024),
             &mut Vec::new(),
         );
-        assert!(matches!(result, Err(Error::MemoryLimitExceeded { .. })));
+        assert!(matches!(
+            result,
+            Err(Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::Memory,
+                ..
+            }))
+        ));
     }
 
     #[test]

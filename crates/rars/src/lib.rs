@@ -197,7 +197,7 @@ mod x86_filter_scan;
 #[cfg(feature = "write")]
 pub use builder::Builder;
 pub use detect::{detect_archive_family, find_archive_start, ArchiveSignature, SFX_SCAN_LIMIT};
-pub use error::{Error, ErrorKind, LimitDetail, LimitKind, Result};
+pub use error::{ChecksumDetail, Error, ErrorKind, LimitDetail, LimitKind, Result};
 pub use extraction_control::{ExtractionDecision, ExtractionErrorAction, ExtractionOutcome};
 pub use extraction_links::{extract_volumes_with_links, ExtractedLink};
 pub use features::{Feature, FeatureSet};
@@ -363,7 +363,7 @@ pub struct ArchiveReadOptions<'a> {
     /// the extraction, instead of [`Self::max_member_output_bytes`] and
     /// [`Self::max_total_output_bytes`]. A member whose declared size, or whose
     /// decoded output, would exceed what is left stops the extraction with
-    /// [`Error::SolidSkipBudgetExceeded`]. Memory is that of extracting to a
+    /// [`LimitKind::SolidSkipBudget`]. Memory is that of extracting to a
     /// sink; bound the time with [`Self::cancellation`].
     pub solid_skip_budget: Option<u64>,
     /// Aggregate capacity ceiling for reader-owned payload workspace in one
@@ -1863,10 +1863,7 @@ impl Archive {
         match self {
             Self::Rar15To40(archive) => archive.repair_protect_head_with_options(options),
             Self::Rar50Plus(archive) => archive.repair_recovery_with_options(options),
-            Self::Rar13(_) => Err(Error::UnsupportedFamilyFeature {
-                family: ArchiveFamily::Rar13,
-                feature: "recovery repair for RAR 1.3/1.4 archives",
-            }),
+            Self::Rar13(_) => Err(Error::unsupported(ArchiveFamily::Rar13, "recovery repair")),
         }
     }
 
@@ -1892,10 +1889,7 @@ impl Archive {
                 archive.repair_protect_head_to_with_options(writer, ArchiveReadOptions::new())
             }
             Self::Rar50Plus(archive) => archive.repair_recovery_to_with_report(writer, password),
-            Self::Rar13(_) => Err(Error::UnsupportedFamilyFeature {
-                family: ArchiveFamily::Rar13,
-                feature: "recovery repair for RAR 1.3/1.4 archives",
-            }),
+            Self::Rar13(_) => Err(Error::unsupported(ArchiveFamily::Rar13, "recovery repair")),
         }
     }
 
@@ -1933,10 +1927,7 @@ impl Archive {
         {
             options.check_cancelled()?;
             if let Self::Rar13(_) = self {
-                return Err(Error::UnsupportedFamilyFeature {
-                    family: ArchiveFamily::Rar13,
-                    feature: "recovery repair for RAR 1.3/1.4 archives",
-                });
+                return Err(Error::unsupported(ArchiveFamily::Rar13, "recovery repair"));
             }
             let control = crate::read_control::ReadControl::for_options(&options);
             let (mut pending, mut output) = crate::pending_archive::PendingArchive::create(path)?;
@@ -4995,10 +4986,7 @@ mod tests {
 
         assert_eq!(
             err,
-            Error::UnsupportedFamilyFeature {
-                family: ArchiveFamily::Rar13,
-                feature: "recovery repair for RAR 1.3/1.4 archives"
-            }
+            Error::unsupported(ArchiveFamily::Rar13, "recovery repair")
         );
     }
 
@@ -6248,10 +6236,7 @@ mod tests {
         let archive = ArchiveReader::read(&bytes).unwrap();
         assert_eq!(
             archive.repair_recovery(),
-            Err(Error::UnsupportedFamilyFeature {
-                family: ArchiveFamily::Rar13,
-                feature: "recovery repair for RAR 1.3/1.4 archives",
-            })
+            Err(Error::unsupported(ArchiveFamily::Rar13, "recovery repair"))
         );
     }
 

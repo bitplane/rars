@@ -873,14 +873,16 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
                     let mut crc = Crc32::new();
                     let read = reread(data, range, &self.options, |bytes| crc.update(bytes))?;
                     let actual = crc.finish();
-                    (read && actual != expected)
-                        .then_some(crate::Error::Crc32Mismatch { expected, actual })
+                    (read && actual != expected).then_some(crate::Error::ChecksumMismatch(
+                        crate::ChecksumDetail::Crc32 { expected, actual },
+                    ))
                 }
                 FragmentCheck::Blake2sp(expected) => {
                     let mut hash = blake2sp::Hasher::new();
                     let read = reread(data, range, &self.options, |bytes| hash.update(bytes))?;
-                    (read && hash.finalize() != *expected)
-                        .then_some(crate::Error::HashMismatch { hash_type: 0 })
+                    (read && hash.finalize() != *expected).then_some(
+                        crate::Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp),
+                    )
                 }
             };
             if let Some(source) = mismatch {
@@ -1180,8 +1182,8 @@ mod tests {
         use Says::{Blake2sp, Crc32, Nothing};
         let actual = crate::crc32::crc32(b"packed");
         let expected = actual ^ 1;
-        let crc = crate::Error::Crc32Mismatch { expected, actual };
-        let hash = crate::Error::HashMismatch { hash_type: 0 };
+        let crc = crate::Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { expected, actual });
+        let hash = crate::Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp);
         for (says, found) in [
             (&[Crc32(false), Crc32(true), Nothing][..], Some((0, &crc))),
             (
@@ -1265,7 +1267,9 @@ mod tests {
         let damaged = parts(&[Says::Crc32(true), Says::Blake2sp(false), Says::Nothing]);
         let found = crate::Error::InVolume {
             index: 1,
-            source: Box::new(crate::Error::HashMismatch { hash_type: 0 }),
+            source: Box::new(crate::Error::ChecksumMismatch(
+                crate::ChecksumDetail::Blake2sp,
+            )),
         };
         let truncated = crate::Error::Codec(crate::codec::Error::NeedMoreInput);
         let sizes = crate::Error::InvalidHeader("sizes disagree");
@@ -1292,9 +1296,12 @@ mod tests {
         struct Refuses;
         impl Write for Refuses {
             fn write(&mut self, _: &[u8]) -> Result<usize> {
-                Err(std::io::Error::other(crate::Error::HashMismatch {
-                    hash_type: 9,
-                }))
+                Err(std::io::Error::other(crate::Error::ChecksumMismatch(
+                    crate::ChecksumDetail::Sum16 {
+                        expected: 9,
+                        actual: 8,
+                    },
+                )))
             }
             fn flush(&mut self) -> Result<()> {
                 Ok(())
@@ -1305,7 +1312,10 @@ mod tests {
         let error = decode_parts(&damaged, options, Refuses, |writer| {
             writer.write_all(b"decoded").map_err(crate::Error::from)
         });
-        let refused = crate::Error::HashMismatch { hash_type: 9 };
+        let refused = crate::Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
+            expected: 9,
+            actual: 8,
+        });
         assert_eq!(error, refused.at_entry(b"m".to_vec(), "extracting"));
     }
 
@@ -1357,23 +1367,27 @@ mod tests {
     #[test]
     fn damage_explains_a_failed_decode_or_checksum_and_nothing_else() {
         use crate::Error;
-        let mismatch = Error::Crc32Mismatch {
+        let mismatch = Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
             expected: 1,
             actual: 2,
-        };
+        });
         let truncated = Error::Codec(crate::codec::Error::NeedMoreInput);
         let ran_past = Error::MemberRanPastDeclaredSize { declared: 1 };
         let ended_early = Error::MemberEndedEarly {
             declared: 2,
             decoded: 1,
         };
-        let over_limit = Error::MemberOutputLimitExceeded {
-            limit: 1,
-            required: 2,
-        };
+        let over_limit = Error::LimitExceeded(crate::LimitDetail::new(
+            crate::LimitKind::MemberOutput,
+            1,
+            2,
+        ));
         for (error, explained) in [
             (mismatch, true),
-            (Error::HashMismatch { hash_type: 0 }, true),
+            (
+                Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp),
+                true,
+            ),
             (truncated, true),
             (ran_past, true),
             (Error::WrongPasswordOrCorruptData, true),

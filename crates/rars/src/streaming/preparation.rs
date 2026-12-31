@@ -166,13 +166,9 @@ mod tests {
         assert_eq!(used(&resources), 4);
         assert_eq!(
             bytes.extend_from_slice(b"e").unwrap_err(),
-            Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(Box::new(
-                crate::codec::WorkspaceLimitError {
-                    limit: 11,
-                    required: 12,
-                    used: 4
-                }
-            )))
+            Error::LimitExceeded(
+                crate::LimitDetail::new(crate::LimitKind::CodecWorkspace, 11, 12).with_used(4)
+            )
         );
         assert_eq!(&*bytes, b"abcd");
         assert_eq!(used(&resources), 4);

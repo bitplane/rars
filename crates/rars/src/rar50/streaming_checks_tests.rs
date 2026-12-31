@@ -195,12 +195,15 @@ fn ordinary_streaming_keeps_checksum_authority_and_malformed_hash_precedence() {
                 "bad hash" => {
                     assert!(matches!(
                         error.root_cause(),
-                        Error::HashMismatch { hash_type: 0 }
+                        Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp)
                     ));
                     assert_eq!(work.bytes + work.zeroes, 0);
                 }
                 "bad crc" | "unknown hash" => {
-                    assert!(matches!(error.root_cause(), Error::Crc32Mismatch { .. }));
+                    assert!(matches!(
+                        error.root_cause(),
+                        Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
+                    ));
                     assert_eq!(work.bytes + work.zeroes, data.len());
                 }
                 "malformed hash" => {
@@ -262,13 +265,13 @@ fn ordinary_encrypted_streaming_preserves_crc_mac_hash_mac_padding_and_truncatio
         crc_only.data_crc32 = Some(crc_only.data_crc32.unwrap() ^ 1);
         assert!(matches!(
             ordinary(&archive, &crc_only).0.unwrap_err().root_cause(),
-            Error::Crc32Mismatch { .. },
+            Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }),
         ));
         let mut bad_hash = original.clone();
         bad_hash.hash.as_mut().unwrap().data[0] ^= 1;
         assert!(matches!(
             ordinary(&archive, &bad_hash).0.unwrap_err().root_cause(),
-            Error::HashMismatch { hash_type: 0 },
+            Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp),
         ));
         let mut truncated = original.clone();
         truncated.block.data_range.end -= 1;
@@ -308,7 +311,7 @@ fn ordinary_encrypted_streaming_preserves_crc_mac_hash_mac_padding_and_truncatio
             let error = ordinary(&archive, &short).0.unwrap_err();
             assert!(matches!(
                 error.root_cause(),
-                Error::HashMismatch { hash_type: 0 }
+                Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp)
             ));
         }
     }
@@ -554,7 +557,7 @@ fn failed_independent_stream_replaces_the_solid_history() {
             if bad_hash && limit == 0 {
                 assert!(matches!(
                     error.root_cause(),
-                    Error::HashMismatch { hash_type: 0 }
+                    Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp)
                 ));
             }
             // Only ordinary hash-verified streams omit CRC work.
@@ -645,7 +648,7 @@ fn large_compressed_members_still_fail_their_checksums() {
     let (result, work) = ordinary(&archive, &bad_hash);
     assert!(matches!(
         result.unwrap_err().root_cause(),
-        Error::HashMismatch { hash_type: 0 }
+        Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp)
     ));
     assert_eq!(work.bytes + work.zeroes, 0);
 
@@ -655,7 +658,7 @@ fn large_compressed_members_still_fail_their_checksums() {
     let (result, work) = ordinary(&archive, &bad_crc);
     assert!(matches!(
         result.unwrap_err().root_cause(),
-        Error::Crc32Mismatch { .. }
+        Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
     ));
     assert_eq!(work.bytes + work.zeroes, data.len());
 }
@@ -717,7 +720,10 @@ fn large_split_compressed_members_count_and_check_their_sums() {
     let mut session = DecoderSession::with_allowance(None, 0, &Allowance::default());
     let error = write_split(&mut session, &volumes, &mut std::io::sink()).unwrap_err();
     assert!(
-        matches!(error.root_cause(), Error::HashMismatch { hash_type: 0 }),
+        matches!(
+            error.root_cause(),
+            Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp)
+        ),
         "{error}"
     );
 }

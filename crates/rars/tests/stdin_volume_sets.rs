@@ -485,7 +485,12 @@ fn a_set_from_stdin_that_goes_on_past_its_size_is_not_said_to_be_cut_to_it() {
             }
             let error = root(weigh(&volumes, Checksum::Wrong, options).0);
             assert!(
-                matches!(error, Some(rars::Error::Crc32Mismatch { .. })),
+                matches!(
+                    error,
+                    Some(rars::Error::ChecksumMismatch(
+                        rars::ChecksumDetail::Crc32 { .. }
+                    ))
+                ),
                 "{case}: {error:?}"
             );
         }
@@ -499,7 +504,12 @@ fn a_stored_set_from_stdin_must_be_as_long_as_its_last_part_says() {
         let right = from_stdin(build_set(version, true, &data));
         let error = root(weigh(&right, Checksum::Wrong, ArchiveReadOptions::new()).0);
         assert!(
-            matches!(error, Some(rars::Error::Crc32Mismatch { .. })),
+            matches!(
+                error,
+                Some(rars::Error::ChecksumMismatch(
+                    rars::ChecksumDetail::Crc32 { .. }
+                ))
+            ),
             "{version:?}: {error:?}"
         );
         for wrong in [data.len() as u64 - 1, data.len() as u64 + 1] {

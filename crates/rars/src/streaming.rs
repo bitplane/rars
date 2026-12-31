@@ -548,11 +548,10 @@ impl WriterResources {
             return Err(Error::Cancelled);
         }
         if required > self.memory_limit {
-            return Err(Error::MemoryLimitExceeded {
-                limit: self.memory_limit,
-                required,
-                dictionary_size,
-            });
+            return Err(Error::LimitExceeded(
+                crate::LimitDetail::new(crate::LimitKind::Memory, self.memory_limit, required)
+                    .with_dictionary_size(dictionary_size),
+            ));
         }
         self.budget.acquire_cancellable(required, &cancelled)
     }
@@ -1869,7 +1868,10 @@ mod tests {
         let resources = WriterResources::new(1024);
         assert!(matches!(
             resources.acquire(1025, 512),
-            Err(Error::MemoryLimitExceeded { .. })
+            Err(Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::Memory,
+                ..
+            }))
         ));
     }
 }

@@ -29,10 +29,11 @@ impl ParseBudget {
         self.control.check()?;
         if let Some(limit) = self.count_limit {
             if self.count == limit {
-                return Err(Error::HeaderCountLimitExceeded {
+                return Err(Error::LimitExceeded(crate::LimitDetail::new(
+                    crate::LimitKind::HeaderCount,
                     limit,
-                    required: self.count.saturating_add(1),
-                }
+                    self.count.saturating_add(1),
+                ))
                 .at_archive_offset(offset));
             }
         }
@@ -52,10 +53,11 @@ impl ParseBudget {
         self.check_count(offset)?;
         if let Some(limit) = self.byte_limit {
             if size as u64 > limit - self.bytes {
-                return Err(Error::HeaderBytesLimitExceeded {
+                return Err(Error::LimitExceeded(crate::LimitDetail::new(
+                    crate::LimitKind::HeaderBytes,
                     limit,
-                    required: self.bytes.saturating_add(size as u64),
-                }
+                    self.bytes.saturating_add(size as u64),
+                ))
                 .at_archive_offset(offset));
             }
             self.bytes += size as u64;
@@ -116,20 +118,24 @@ mod tests {
         let e = b.admit(7, 4).unwrap_err();
         assert!(matches!(
             e.root_cause(),
-            Error::HeaderBytesLimitExceeded {
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::HeaderBytes,
                 limit: 10,
-                required: 11
-            }
+                required: 11,
+                ..
+            })
         ));
         assert!(matches!(e, Error::AtArchiveOffset { offset: 4, .. }));
         b.admit(6, 4).unwrap();
         let e = b.admit(1, 10).unwrap_err();
         assert!(matches!(
             e.root_cause(),
-            Error::HeaderCountLimitExceeded {
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::HeaderCount,
                 limit: 2,
-                required: 3
-            }
+                required: 3,
+                ..
+            })
         ));
         assert_eq!(e.kind(), crate::ErrorKind::ResourceLimit);
         assert_eq!((b.count, b.bytes), (2, 10));
@@ -146,18 +152,20 @@ mod tests {
         b.count = u64::MAX - 1;
         assert!(matches!(
             b.admit(2, 0).unwrap_err().root_cause(),
-            Error::HeaderBytesLimitExceeded {
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::HeaderBytes,
                 required: u64::MAX,
                 ..
-            }
+            })
         ));
         b.admit(1, 0).unwrap();
         assert!(matches!(
             b.admit(0, 0).unwrap_err().root_cause(),
-            Error::HeaderCountLimitExceeded {
+            Error::LimitExceeded(crate::LimitDetail {
+                kind: crate::LimitKind::HeaderCount,
                 required: u64::MAX,
                 ..
-            }
+            })
         ));
     }
 }

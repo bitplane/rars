@@ -703,7 +703,8 @@ fn writes_store_only_rar50_archive_that_reader_extracts() {
         files[0].verify_integrity(&entry_data(&entries[0])).unwrap();
         assert!(matches!(
             files[0].verify_integrity(b"something else"),
-            Err(Error::Crc32Mismatch { .. } | Error::HashMismatch { .. })
+            Err(Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+                | Error::ChecksumMismatch(rars::ChecksumDetail::Blake2sp))
         ));
 
         let extracted = collect_extract(&archive).unwrap();
@@ -1248,7 +1249,7 @@ fn a_damaged_rar50_volume_is_reported_by_its_number() {
     }
     assert!(
         matches!(source, Error::InVolume { index, source }
-            if *index == damaged && matches!(**source, Error::Crc32Mismatch { .. })),
+            if *index == damaged && matches!(**source, Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. }))),
         "expected volume {} to be named, got {error}",
         damaged + 1
     );
@@ -1291,7 +1292,7 @@ fn a_damaged_winrar_htb_volume_is_reported_by_its_number() {
         }
         assert!(
             matches!(source, Error::InVolume { index, source }
-                if *index == damaged && matches!(**source, Error::HashMismatch { hash_type: 0 })),
+                if *index == damaged && matches!(**source, Error::ChecksumMismatch(rars::ChecksumDetail::Blake2sp))),
             "{name}: expected volume {} to be named, got {error}",
             damaged + 1
         );
@@ -1811,7 +1812,7 @@ fn rar50_blake2sp_supersedes_a_wrong_crc32() {
     let archive = Archive::parse(&corrupted).unwrap();
     assert!(matches!(
         collect_extract(&archive),
-        Err(Error::AtEntry { source, .. }) if matches!(*source, Error::HashMismatch { .. })
+        Err(Error::AtEntry { source, .. }) if matches!(*source, Error::ChecksumMismatch(rars::ChecksumDetail::Blake2sp))
     ));
 }
 
@@ -4057,7 +4058,7 @@ fn rejects_unsupported_rar50_header_encryption_version() {
     assert!(matches!(
         Archive::parse_with_password(&bytes, Some(b"password")),
         Err(Error::UnsupportedFeature {
-            feature: "RAR 5 unknown header encryption version",
+            feature: "unknown header encryption version",
             ..
         })
     ));
@@ -4286,7 +4287,7 @@ fn rejects_corrupt_rar50_stored_payload_hash_when_blake2_is_present() {
             name,
             operation: "verifying",
             source
-        }) if name == b"hello.txt" && matches!(*source, Error::HashMismatch { hash_type: 0 })
+        }) if name == b"hello.txt" && matches!(*source, Error::ChecksumMismatch(rars::ChecksumDetail::Blake2sp))
     ));
 }
 
@@ -4938,7 +4939,10 @@ fn extracts_rar50_compressed_split_streams_and_preserves_failure_kinds() {
     last.data_crc32 = Some(0);
     let error =
         extract_volumes_to(&volumes, options, |_| Ok(Box::new(std::io::sink()))).unwrap_err();
-    assert!(matches!(error.root_cause(), Error::Crc32Mismatch { .. }));
+    assert!(matches!(
+        error.root_cause(),
+        Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+    ));
 }
 
 #[test]
@@ -5271,7 +5275,7 @@ fn rejects_rar50_rev5_header_boundaries_before_reading_payload() {
     wrong_crc[16] ^= 1;
     assert!(matches!(
         Rev5VolumeMeta::parse(&wrong_crc),
-        Err(Error::Crc32Mismatch { .. })
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. }))
     ));
 
     let mut short_body = original.clone();
@@ -5288,7 +5292,7 @@ fn rejects_rar50_rev5_header_boundaries_before_reading_payload() {
     assert!(matches!(
         Rev5VolumeMeta::parse(&unknown_version),
         Err(Error::UnsupportedFeature {
-            feature: "RAR 5 REV version",
+            feature: "REV version",
             ..
         })
     ));
@@ -5513,7 +5517,7 @@ fn rejects_rar50_rev5_repaired_data_with_wrong_size_or_checksum() {
             written = true;
             Ok(())
         }),
-        Err(Error::Crc32Mismatch { .. })
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. }))
     ));
     assert!(!written, "invalid reconstructed data must not be published");
 }
@@ -5568,7 +5572,7 @@ fn rejects_corrupt_rar50_rev5_recovery_volume_checksum() {
 
     assert!(matches!(
         Rev5Volume::parse(&bytes),
-        Err(Error::Crc32Mismatch { .. })
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. }))
     ));
 }
 
@@ -5698,7 +5702,7 @@ fn rejects_corrupt_rar50_header_checksum() {
         Err(Error::AtArchiveOffset {
             offset: 8,
             source
-        }) if matches!(*source, Error::Crc32Mismatch { .. })
+        }) if matches!(*source, Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. }))
     ));
 }
 
@@ -5733,7 +5737,7 @@ fn rejects_corrupt_rar50_stored_payload_checksum_when_crc32_is_present() {
             name,
             operation: "verifying",
             source
-        }) if name == b"hello.txt" && matches!(*source, Error::Crc32Mismatch { .. })
+        }) if name == b"hello.txt" && matches!(*source, Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. }))
     ));
 }
 

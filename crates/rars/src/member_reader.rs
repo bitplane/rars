@@ -201,18 +201,24 @@ impl Checksum {
             Self::Legacy(checksum, expected) => {
                 let actual = checksum.finish();
                 if expected != actual {
-                    return Err(Error::CrcMismatch { expected, actual });
+                    return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
+                        expected,
+                        actual,
+                    }));
                 }
             }
             Self::Crc32(checksum, expected) => {
                 let actual = checksum.finish();
                 if expected != actual {
-                    return Err(Error::Crc32Mismatch { expected, actual });
+                    return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 {
+                        expected,
+                        actual,
+                    }));
                 }
             }
             Self::Blake2sp(checksum, expected) => {
                 if checksum.finalize() != expected {
-                    return Err(Error::HashMismatch { hash_type: 0 });
+                    return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp));
                 }
             }
         }

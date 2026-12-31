@@ -129,7 +129,7 @@ fn retry_hint(error: &rars::Error) -> String {
         rars::Error::Rar3VmProgramRefused => {
             "\nhint: retry with --allow-rar3-vm if you trust this archive".to_string()
         }
-        rars::Error::Rar50BufferedDecodeLimitExceeded { required, .. } => format!(
+        rars::Error::LimitExceeded(rars::LimitDetail { kind: rars::LimitKind::Rar50BufferedDecode, required, .. }) => format!(
             "\nhint: retry with --max-rar50-buffered-member-bytes {required} if you trust this archive and have enough memory"
         ),
         _ => String::new(),
@@ -2435,10 +2435,11 @@ mod tests {
         let error = Error::AtEntry {
             name: b"large.bin".to_vec(),
             operation: "decoding",
-            source: Box::new(Error::Rar50BufferedDecodeLimitExceeded {
-                limit: 512 * 1024 * 1024,
-                required: 900 * 1024 * 1024,
-            }),
+            source: Box::new(Error::LimitExceeded(rars::LimitDetail::new(
+                rars::LimitKind::Rar50BufferedDecode,
+                512 * 1024 * 1024,
+                900 * 1024 * 1024,
+            ))),
         };
 
         assert_eq!(

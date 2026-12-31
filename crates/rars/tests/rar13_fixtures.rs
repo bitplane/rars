@@ -470,8 +470,12 @@ fn rejects_corrupt_stored_payload_checksum() {
 
     let archive = Archive::parse(&corrupt).expect("parse corrupt stored archive");
     match collect_extract(&archive, None) {
-        Err(Error::CrcMismatch { .. }) => {}
-        Err(Error::AtEntry { source, .. }) if matches!(*source, Error::CrcMismatch { .. }) => {}
+        Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. })) => {}
+        Err(Error::AtEntry { source, .. })
+            if matches!(
+                *source,
+                Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. })
+            ) => {}
         other => panic!("expected checksum error, got {other:?}"),
     }
 }

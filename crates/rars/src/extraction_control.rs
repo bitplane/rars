@@ -73,14 +73,17 @@ impl std::fmt::Debug for MemberVerified<'_> {
 /// state. Operation-wide budgets and unknown future limit variants remain
 /// terminal by default.
 fn is_member_local_limit(error: &Error) -> bool {
+    let Error::LimitExceeded(detail) = error.root_cause() else {
+        return false;
+    };
     matches!(
-        error.root_cause(),
-        Error::MemberOutputLimitExceeded { .. }
-            | Error::Rar50DictionaryLimitExceeded { .. }
-            | Error::Rar50BufferedDecodeLimitExceeded { .. }
-            | Error::Rar50ScratchLimitExceeded { .. }
-            | Error::Rar50FilterMemoryLimitExceeded { .. }
-            | Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(_))
+        detail.kind,
+        crate::LimitKind::MemberOutput
+            | crate::LimitKind::Rar50Dictionary
+            | crate::LimitKind::Rar50BufferedDecode
+            | crate::LimitKind::Rar50Scratch
+            | crate::LimitKind::Rar50FilterMemory
+            | crate::LimitKind::CodecWorkspace
     )
 }
 
@@ -298,60 +301,52 @@ mod tests {
     #[test]
     fn only_member_local_resource_limits_are_recoverable() {
         for error in [
-            Error::MemberOutputLimitExceeded {
-                limit: 8,
-                required: 9,
-            },
-            Error::Rar50DictionaryLimitExceeded {
-                limit: 8,
-                required: 16,
-            },
-            Error::Rar50BufferedDecodeLimitExceeded {
-                limit: 8,
-                required: 16,
-            },
-            Error::Rar50ScratchLimitExceeded {
-                limit: 8,
-                required: 16,
-            },
-            Error::Rar50FilterMemoryLimitExceeded {
-                limit: 8,
-                required: 16,
-            },
-            Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(Box::new(
-                crate::codec::WorkspaceLimitError {
-                    limit: 8,
-                    required: 16,
-                    used: 0,
-                },
-            ))),
+            Error::LimitExceeded(crate::LimitDetail::new(
+                crate::LimitKind::MemberOutput,
+                8,
+                9,
+            )),
+            Error::LimitExceeded(crate::LimitDetail::new(
+                crate::LimitKind::Rar50Dictionary,
+                8,
+                16,
+            )),
+            Error::LimitExceeded(crate::LimitDetail::new(
+                crate::LimitKind::Rar50BufferedDecode,
+                8,
+                16,
+            )),
+            Error::LimitExceeded(crate::LimitDetail::new(
+                crate::LimitKind::Rar50Scratch,
+                8,
+                16,
+            )),
+            Error::LimitExceeded(crate::LimitDetail::new(
+                crate::LimitKind::Rar50FilterMemory,
+                8,
+                16,
+            )),
+            Error::LimitExceeded(
+                crate::LimitDetail::new(crate::LimitKind::CodecWorkspace, 8, 16).with_used(0),
+            ),
         ] {
             assert!(is_member_local_limit(&error), "{error}");
         }
 
         for error in [
-            Error::TotalOutputLimitExceeded {
-                limit: 8,
-                required: 9,
-                used: 8,
-            },
-            Error::SolidSkipBudgetExceeded {
-                limit: 8,
-                required: 9,
-            },
-            Error::HeaderCountLimitExceeded {
-                limit: 8,
-                required: 9,
-            },
-            Error::HeaderBytesLimitExceeded {
-                limit: 8,
-                required: 9,
-            },
-            Error::MemoryLimitExceeded {
-                limit: 8,
-                required: 9,
-                dictionary_size: 0,
-            },
+            Error::LimitExceeded(
+                crate::LimitDetail::new(crate::LimitKind::TotalOutput, 8, 9).with_used(8),
+            ),
+            Error::LimitExceeded(crate::LimitDetail::new(
+                crate::LimitKind::SolidSkipBudget,
+                8,
+                9,
+            )),
+            Error::LimitExceeded(crate::LimitDetail::new(crate::LimitKind::HeaderCount, 8, 9)),
+            Error::LimitExceeded(crate::LimitDetail::new(crate::LimitKind::HeaderBytes, 8, 9)),
+            Error::LimitExceeded(
+                crate::LimitDetail::new(crate::LimitKind::Memory, 8, 9).with_dictionary_size(0),
+            ),
         ] {
             assert!(!is_member_local_limit(&error), "{error}");
         }

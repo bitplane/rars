@@ -45,10 +45,13 @@ impl Write for ScratchFile {
         let mut budget = self.budget.borrow_mut();
         let additional = end.saturating_sub(self.len);
         if additional > budget.limit - budget.used {
-            return Err(std::io::Error::other(Error::Rar50ScratchLimitExceeded {
-                limit: budget.limit,
-                required: budget.used.saturating_add(additional),
-            }));
+            return Err(std::io::Error::other(Error::LimitExceeded(
+                crate::LimitDetail::new(
+                    crate::LimitKind::Rar50Scratch,
+                    budget.limit,
+                    budget.used.saturating_add(additional),
+                ),
+            )));
         }
         let count = self.spool.write(bytes)?;
         self.pos += count as u64;
@@ -170,10 +173,11 @@ fn decode_filter(
     };
     let required = (length as u64).saturating_mul(2);
     if required > filter_memory_limit {
-        return Err(Error::Rar50FilterMemoryLimitExceeded {
-            limit: filter_memory_limit,
+        return Err(Error::LimitExceeded(crate::LimitDetail::new(
+            crate::LimitKind::Rar50FilterMemory,
+            filter_memory_limit,
             required,
-        });
+        )));
     }
     if start
         .checked_add(length)
@@ -198,10 +202,10 @@ pub(super) fn decode(
     writer: &mut dyn Write,
 ) -> Result<()> {
     if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
-        return Err(Error::UnsupportedFamilyFeature {
-            family: crate::ArchiveFamily::Rar50Plus,
-            feature: "disk-backed reader scratch on bare WebAssembly",
-        });
+        return Err(Error::unsupported(
+            crate::ArchiveFamily::Rar50Plus,
+            "disk-backed reader scratch on bare WebAssembly",
+        ));
     }
     let control = decoder.read_control.clone();
     control.check()?;
@@ -209,15 +213,17 @@ pub(super) fn decode(
     let required = file
         .unpacked_size
         .checked_mul(2)
-        .ok_or(Error::Rar50ScratchLimitExceeded {
-            limit: policy.max_bytes,
-            required: u64::MAX,
-        })?;
+        .ok_or(Error::LimitExceeded(crate::LimitDetail::new(
+            crate::LimitKind::Rar50Scratch,
+            policy.max_bytes,
+            u64::MAX,
+        )))?;
     if required > policy.max_bytes {
-        return Err(Error::Rar50ScratchLimitExceeded {
-            limit: policy.max_bytes,
+        return Err(Error::LimitExceeded(crate::LimitDetail::new(
+            crate::LimitKind::Rar50Scratch,
+            policy.max_bytes,
             required,
-        });
+        )));
     }
     let payload_reservation = required;
     let budget = Rc::new(RefCell::new(DiskBudget {
@@ -258,25 +264,28 @@ pub(super) fn decode(
                 control.check()?;
                 let required = (filter.length as u64).saturating_mul(2);
                 if required > policy.filter_memory_limit {
-                    return Err(Error::Rar50FilterMemoryLimitExceeded {
-                        limit: policy.filter_memory_limit,
+                    return Err(Error::LimitExceeded(crate::LimitDetail::new(
+                        crate::LimitKind::Rar50FilterMemory,
+                        policy.filter_memory_limit,
                         required,
-                    });
+                    )));
                 }
                 // Records may arrive before payload bytes: retain the payload
                 // reservation rather than letting records spend that space.
                 let disk_required = payload_reservation
                     .checked_add(records.len)
                     .and_then(|bytes| bytes.checked_add(24))
-                    .ok_or(Error::Rar50ScratchLimitExceeded {
-                        limit: policy.max_bytes,
-                        required: u64::MAX,
-                    })?;
+                    .ok_or(Error::LimitExceeded(crate::LimitDetail::new(
+                        crate::LimitKind::Rar50Scratch,
+                        policy.max_bytes,
+                        u64::MAX,
+                    )))?;
                 if disk_required > policy.max_bytes {
-                    return Err(Error::Rar50ScratchLimitExceeded {
-                        limit: policy.max_bytes,
-                        required: disk_required,
-                    });
+                    return Err(Error::LimitExceeded(crate::LimitDetail::new(
+                        crate::LimitKind::Rar50Scratch,
+                        policy.max_bytes,
+                        disk_required,
+                    )));
                 }
                 records.write_all(&encode_filter(filter))?;
                 Ok(())
@@ -378,10 +387,12 @@ mod tests {
             let error = second.write_all(b"i").unwrap_err();
             assert!(matches!(
                 error.get_ref().unwrap().downcast_ref::<Error>(),
-                Some(Error::Rar50ScratchLimitExceeded {
+                Some(Error::LimitExceeded(crate::LimitDetail {
+                    kind: crate::LimitKind::Rar50Scratch,
                     limit: 8,
-                    required: 9
-                })
+                    required: 9,
+                    ..
+                }))
             ));
             first.rewind().unwrap();
             let mut data = Vec::new();
@@ -420,10 +431,12 @@ mod tests {
             bytes[8..16].copy_from_slice(&18u64.to_le_bytes());
             assert!(matches!(
                 decode_filter(bytes, usize::MAX, 34),
-                Err(Error::Rar50FilterMemoryLimitExceeded {
+                Err(Error::LimitExceeded(crate::LimitDetail {
+                    kind: crate::LimitKind::Rar50FilterMemory,
                     limit: 34,
-                    required: 36
-                })
+                    required: 36,
+                    ..
+                }))
             ));
             bytes[8..16].copy_from_slice(&17u64.to_le_bytes());
             bytes[..8].copy_from_slice(&(usize::MAX as u64).to_le_bytes());

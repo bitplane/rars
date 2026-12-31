@@ -168,7 +168,7 @@ fn header_limits_cover_families_entry_points_sfx_and_fresh_calls() {
                         assert!(matches!(e, Error::AtArchiveOffset { .. }));
                         if reject_count {
                             assert!(
-                                matches!(e.root_cause(), Error::HeaderCountLimitExceeded {limit,required}
+                                matches!(e.root_cause(), Error::LimitExceeded(rars::LimitDetail { kind: rars::LimitKind::HeaderCount, limit, required, .. })
                                 if *required == limit+1)
                             );
                         } else {
@@ -178,7 +178,7 @@ fn header_limits_cover_families_entry_points_sfx_and_fresh_calls() {
                                 bytes
                             };
                             assert!(
-                                matches!(e.root_cause(), Error::HeaderBytesLimitExceeded {required:r,..} if *r==required)
+                                matches!(e.root_cause(), Error::LimitExceeded(rars::LimitDetail { kind: rars::LimitKind::HeaderBytes, required:r, .. }) if *r==required)
                             );
                         }
                     } else {
@@ -307,7 +307,7 @@ fn unknown_headers_count_and_existing_tail_handling_stays_tolerant() {
         )
         .unwrap_err();
         assert!(
-            matches!(e.root_cause(),Error::HeaderCountLimitExceeded {required,..} if *required==count)
+            matches!(e.root_cause(),Error::LimitExceeded(rars::LimitDetail { kind: rars::LimitKind::HeaderCount, required, .. }) if *required==count)
         );
     }
 }
@@ -361,9 +361,11 @@ fn directories_and_empty_members_still_consume_header_allowance() {
             .unwrap_err();
     assert!(matches!(
         e.root_cause(),
-        Error::HeaderCountLimitExceeded {
+        Error::LimitExceeded(rars::LimitDetail {
+            kind: rars::LimitKind::HeaderCount,
             limit: 2,
-            required: 3
-        }
+            required: 3,
+            ..
+        })
     ));
 }

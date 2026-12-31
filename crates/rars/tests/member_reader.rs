@@ -268,7 +268,10 @@ fn stored_checksums_fail_on_the_read_that_reaches_the_end() {
             .unwrap();
         let error = checksum_error(reader.read(&mut [0; 7]).unwrap_err());
         assert_eq!(
-            matches!(error.root_cause(), Error::HashMismatch { .. }),
+            matches!(
+                error.root_cause(),
+                Error::ChecksumMismatch(rars::ChecksumDetail::Blake2sp)
+            ),
             blake2sp
         );
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);

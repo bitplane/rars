@@ -380,7 +380,7 @@ fn legacy_volume_preflight_rejects_unsupported_options_and_tiny_volumes() {
     assert!(matches!(
         error,
         Error::UnsupportedFeature {
-            feature: "volume_file_comment",
+            feature: "file comment in a volume set",
             ..
         }
     ));

@@ -1358,10 +1358,10 @@ fn validate_rar29_filter_policy(policy: &FilterPolicy, method: Rar29Method) -> R
         // Refused here rather than in the codec, so nothing is compressed
         // before the caller is told the filter cannot be written.
         FilterKind::Arm => {
-            return Err(Error::UnsupportedFeature {
-                version: ArchiveVersion::Rar29,
-                feature: "ARM filter",
-            })
+            return Err(Error::unsupported(
+                crate::ArchiveFamily::Rar15To40,
+                "ARM filter",
+            ))
         }
     }
     Ok(())

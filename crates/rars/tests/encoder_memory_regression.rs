@@ -302,7 +302,13 @@ fn codec_refusal_and_spool_failure_preserve_destination_and_release_capacity() {
                     assert_eq!(error.kind(), ErrorKind::Io);
                 } else {
                     assert!(
-                        matches!(error.root_cause(), rars::Error::MemoryLimitExceeded { .. }),
+                        matches!(
+                            error.root_cause(),
+                            rars::Error::LimitExceeded(rars::LimitDetail {
+                                kind: rars::LimitKind::Memory,
+                                ..
+                            })
+                        ),
                         "{error}"
                     );
                 }

@@ -10,9 +10,9 @@ pub enum Error {
     ShardSizeMismatch,
     TooManyShards,
     SingularElement,
-    RebuildTooLarge,
     /// A repair solve, padded reconstruction or record rebuild exceeds its
-    /// workspace admission ceiling, which scales with the bytes supplied.
+    /// workspace admission ceiling. All but the ceiling on rebuilt parity scale
+    /// with the bytes supplied.
     /// This is not a process-RAM quota.
     RepairWorkspaceLimitExceeded {
         limit: u64,
@@ -40,9 +40,6 @@ impl std::fmt::Display for Error {
             Self::ShardSizeMismatch => f.write_str("RAR 5 recovery shard sizes differ"),
             Self::TooManyShards => f.write_str("RAR 5 recovery shard count is invalid"),
             Self::SingularElement => f.write_str("RAR 5 recovery matrix is singular"),
-            Self::RebuildTooLarge => {
-                f.write_str("RAR 5 recovery record is too large to rebuild in memory")
-            }
             Self::RepairWorkspaceLimitExceeded { limit, required } => write!(
                 f,
                 "RAR 5 recovery repair workspace limit {limit} bytes exceeded (requires {required})"

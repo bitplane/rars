@@ -249,10 +249,13 @@ mod native {
                     .checked_add(count)
                     .filter(|required| *required <= self.limit)
                 else {
-                    return Err(std::io::Error::other(Error::RewriteStagingLimitExceeded {
-                        limit: self.limit,
-                        required: used.saturating_add(count),
-                    }));
+                    return Err(std::io::Error::other(Error::LimitExceeded(
+                        crate::LimitDetail::new(
+                            crate::LimitKind::RewriteStaging,
+                            self.limit,
+                            used.saturating_add(count),
+                        ),
+                    )));
                 };
                 match self.used.compare_exchange_weak(
                     used,
@@ -408,10 +411,11 @@ mod native {
                 required.checked_add(meta.unpacked_size)
             };
             if sum.is_none_or(|sum| sum > staging.max_staged_bytes) {
-                return Err(Error::RewriteStagingLimitExceeded {
-                    limit: staging.max_staged_bytes,
-                    required: sum.unwrap_or(u64::MAX),
-                });
+                return Err(Error::LimitExceeded(crate::LimitDetail::new(
+                    crate::LimitKind::RewriteStaging,
+                    staging.max_staged_bytes,
+                    sum.unwrap_or(u64::MAX),
+                )));
             }
             required = sum.unwrap();
             found += 1;
@@ -621,10 +625,11 @@ mod native {
             let error = Error::from(second.write_all(b"f").unwrap_err());
             assert_eq!(
                 error,
-                Error::RewriteStagingLimitExceeded {
-                    limit: 5,
-                    required: 6
-                }
+                Error::LimitExceeded(crate::LimitDetail::new(
+                    crate::LimitKind::RewriteStaging,
+                    5,
+                    6
+                ))
             );
             assert_eq!(used.load(Ordering::Acquire), 5);
             assert_eq!(second.spool.borrow().len(), 2);

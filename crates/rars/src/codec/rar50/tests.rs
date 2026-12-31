@@ -209,7 +209,10 @@ fn bounded_reader_admits_input_before_reading_and_releases_on_errors() {
     .unwrap_err();
     assert!(matches!(
         error,
-        crate::Error::Codec(Error::WorkspaceLimitExceeded(_))
+        crate::Error::LimitExceeded(crate::LimitDetail {
+            kind: crate::LimitKind::CodecWorkspace,
+            ..
+        })
     ));
     assert_eq!(source.reads, 0);
     assert_eq!(denied.used(), 0);

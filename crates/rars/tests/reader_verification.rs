@@ -141,7 +141,10 @@ fn filtered_verification_charges_total_output_once_and_preserves_explicit_routin
             .test_with_options(exact.with_max_total_output_bytes(data.len() as u64 - 1))
             .unwrap_err()
             .root_cause(),
-        Error::TotalOutputLimitExceeded { .. }
+        Error::LimitExceeded(rars::LimitDetail {
+            kind: rars::LimitKind::TotalOutput,
+            ..
+        })
     ));
     archive
         .test_with_options(exact.with_max_rar50_buffered_member_bytes(0))
@@ -220,7 +223,10 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
         .unwrap_err();
     assert!(matches!(
         error.root_cause(),
-        Error::MemberOutputLimitExceeded { .. }
+        Error::LimitExceeded(rars::LimitDetail {
+            kind: rars::LimitKind::MemberOutput,
+            ..
+        })
     ));
     assert_eq!(attempts.load(Ordering::Relaxed), 0);
     assert_eq!(archive.test(None).unwrap_err().kind(), ErrorKind::Io);
@@ -242,7 +248,10 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
             Ok(())
         })
         .unwrap_err();
-    assert!(matches!(error.root_cause(), Error::Crc32Mismatch { .. }));
+    assert!(matches!(
+        error.root_cause(),
+        Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+    ));
     assert_eq!(
         seen, 0,
         "failed parallel verification publishes no metadata"
@@ -323,7 +332,7 @@ fn filtered_encrypted_verification_detects_corruption() {
     }
     assert!(matches!(
         archive.test_with_options(exact).unwrap_err().root_cause(),
-        Error::Crc32Mismatch { .. }
+        Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
     ));
 }
 
@@ -421,7 +430,10 @@ fn legacy_callbacks_and_volume_api_preserve_order_and_output_limits() {
             .unwrap_err();
         assert!(matches!(
             error.root_cause(),
-            Error::TotalOutputLimitExceeded { .. }
+            Error::LimitExceeded(rars::LimitDetail {
+                kind: rars::LimitKind::TotalOutput,
+                ..
+            })
         ));
         assert_eq!(seen, [b"first".to_vec(), b"dir".to_vec()]);
     }

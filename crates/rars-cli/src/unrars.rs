@@ -3915,7 +3915,9 @@ fn damaged_volume(error: &rars::Error) -> Option<usize> {
     volume_of_cause(error).filter(|_| {
         matches!(
             error.root_cause(),
-            rars::Error::Crc32Mismatch { .. } | rars::Error::HashMismatch { .. }
+            rars::Error::ChecksumMismatch(
+                rars::ChecksumDetail::Crc32 { .. } | rars::ChecksumDetail::Blake2sp
+            )
         )
     })
 }

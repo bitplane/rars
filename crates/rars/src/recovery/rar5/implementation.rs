@@ -1484,7 +1484,10 @@ fn admit_record_rebuild(plan: InlineRecoveryPlan, input_len: u64) -> Result<()> 
         .checked_mul(plan.group_count)
         .ok_or(Error::PlanOverflow)?;
     if parity_bytes > MAX_REBUILD_PARITY_BYTES {
-        return Err(Error::RebuildTooLarge);
+        return Err(Error::RepairWorkspaceLimitExceeded {
+            limit: MAX_REBUILD_PARITY_BYTES,
+            required: parity_bytes,
+        });
     }
     let matrix_cells = repair_workspace_product(plan.data_shards, plan.recovery_shards)?;
     let row_descriptors = 2 * std::mem::size_of::<Buffer<u8>>() as u64;
@@ -3675,7 +3678,6 @@ mod tests {
             Error::ShardSizeMismatch,
             Error::TooManyShards,
             Error::SingularElement,
-            Error::RebuildTooLarge,
             Error::RepairWorkspaceLimitExceeded {
                 limit: 1,
                 required: 2,
@@ -4582,7 +4584,10 @@ mod tests {
         let mut archive = prefix.to_vec();
         archive.extend_from_slice(&build_structural_inline_recovery_data(prefix, 10).unwrap());
         let error = crate::Error::from(repair_inline_recovery_archive(&archive).unwrap_err());
-        assert!(matches!(error, crate::Error::Crc32Mismatch { .. }));
+        assert!(matches!(
+            error,
+            crate::Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
+        ));
 
         let options = super::InlineRepairOptions {
             record_range: Some(0..0),
@@ -4650,7 +4655,10 @@ mod tests {
         };
         assert_eq!(
             super::rebuild_inline_recovery_record_with_control(&[], b"x", 0..0, huge, &control),
-            Err(Error::RebuildTooLarge)
+            Err(Error::RepairWorkspaceLimitExceeded {
+                limit: super::MAX_REBUILD_PARITY_BYTES,
+                required: 1000 * 2_000_000,
+            })
         );
 
         let plan = plan_inline_recovery(1, 10).unwrap();
@@ -4994,7 +5002,7 @@ mod repair_workspace_tests {
         let typed = crate::Error::from(refusal.clone()).at_archive_offset(42);
         assert_eq!(typed.kind(), crate::ErrorKind::ResourceLimit);
         assert!(
-            matches!(typed.root_cause(), crate::Error::Rar5Recovery(actual) if actual == &refusal)
+            matches!(typed.limit_detail(), Some(detail) if (detail.kind, detail.limit, detail.required) == (crate::LimitKind::RecoveryWorkspace, limit, limit + 1))
         );
         assert!(typed.to_string().contains("repair workspace limit"));
         assert_eq!(
