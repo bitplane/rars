@@ -171,10 +171,10 @@ def test_modern_volume_stems_and_roundtrip(tmp_path, stem):
     paths = builder.write(tmp_path / stem)
     base = stem.removesuffix(".rar").removesuffix(".RAR")
     suffix = stem[len(base):] or ".rar"
-    if base.endswith(".part01"):
-        base = base[:-7]
-    # RAR keeps the first name's ".rar" as written: archive.RAR, archive.part01.RAR.
-    assert Path(paths[0]).name == f"{base}.part01{suffix}"
+    if not base.endswith(".part01"):
+        base += ".part1"
+    # RAR keeps the first name's ".rar" as written: archive.RAR, archive.part1.RAR.
+    assert Path(paths[0]).name == f"{base}{suffix}"
     with rars.RarFile(paths[0]) as archive:
         archive.testrar(volumes=paths[1:])
 

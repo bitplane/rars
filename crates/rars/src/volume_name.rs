@@ -29,8 +29,9 @@ impl VolumeNaming {
 
 /// Volume `index` of a `total`-volume set being written, named from the first volume's path.
 ///
-/// Part numbers are two digits wide, or as wide as `total` needs, so a set of 100 runs
-/// `.part001.rar` to `.part100.rar`. `None` when old-style names run out after `.z99`, or when
+/// Part numbers are as wide as `total` needs, as rar's are, so a set of 9 ends in `.part9.rar`
+/// and one of 10 starts at `.part01.rar`. A part number in `first` gives the least width, so
+/// `set.part01.rar` names itself in any set of up to 99. `None` when old-style names run out after `.z99`, or when
 /// part names need a file name `first` lacks.
 pub fn for_writing(
     first: &Path,
@@ -41,7 +42,7 @@ pub fn for_writing(
     match naming {
         VolumeNaming::Old => old_style(first, index),
         VolumeNaming::Part => {
-            let width = total.to_string().len().max(2);
+            let width = total.to_string().len().max(part_width(first).unwrap_or(1));
             part_style(first, index, width)
         }
     }
@@ -469,8 +470,9 @@ mod tests {
     fn written_part_names_widen_with_the_set() {
         let first = Path::new("dir/set.rar");
         for (total, index, expected) in [
-            (1, 0, "dir/set.part01.rar"),
-            (9, 8, "dir/set.part09.rar"),
+            (1, 0, "dir/set.part1.rar"),
+            (9, 8, "dir/set.part9.rar"),
+            (10, 0, "dir/set.part01.rar"),
             (99, 98, "dir/set.part99.rar"),
             (100, 0, "dir/set.part001.rar"),
             (100, 99, "dir/set.part100.rar"),
@@ -480,6 +482,19 @@ mod tests {
                 for_writing(first, VolumeNaming::Part, index, total).as_deref(),
                 Some(Path::new(expected)),
                 "{total} {index}"
+            );
+        }
+        for (first, total, expected) in [
+            ("set.part1.rar", 3, "set.part2.rar"),
+            ("set.part1.rar", 12, "set.part02.rar"),
+            ("set.part01.rar", 3, "set.part02.rar"),
+            ("set.part01.rar", 100, "set.part002.rar"),
+            ("set.part001.rar", 3, "set.part002.rar"),
+        ] {
+            assert_eq!(
+                for_writing(Path::new(first), VolumeNaming::Part, 1, total).as_deref(),
+                Some(Path::new(expected)),
+                "{first} {total}"
             );
         }
         assert_eq!(for_writing(Path::new("/"), VolumeNaming::Part, 0, 1), None);
@@ -496,7 +511,7 @@ mod tests {
 
     #[test]
     fn written_names_parse_back_to_their_index() {
-        for total in [1, 2, 99, 100, 101, 1000] {
+        for total in [1, 9, 10, 99, 100, 101, 1000] {
             for index in 0..total {
                 let path = for_writing(Path::new("Set.rar"), VolumeNaming::Part, index, total)
                     .expect("part name");
@@ -505,7 +520,7 @@ mod tests {
                     (name.base, name.naming, name.index, name.self_extracting),
                     (&b"Set"[..], VolumeNaming::Part, Some(index), false)
                 );
-                assert_eq!(name.width, total.to_string().len().max(2), "{total}");
+                assert_eq!(name.width, total.to_string().len(), "{total}");
             }
         }
         for first in ["Set.rar", "SET.RAR"] {

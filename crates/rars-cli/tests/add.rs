@@ -472,8 +472,8 @@ fn archives_that_cannot_be_carried_over_are_refused_and_left_alone() {
             .output()
             .unwrap(),
     );
-    let first = root.join("set.part01.rar");
-    assert!(root.join("set.part02.rar").exists());
+    let first = root.join("set.part1.rar");
+    assert!(root.join("set.part2.rar").exists());
     let before = fs::read(&first).unwrap();
     let output = rars()
         .current_dir(&src)
