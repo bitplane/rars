@@ -7,7 +7,7 @@ use data::noise;
 use sinks::{CollectLast, Outputs};
 use vint::{read_vint, vint};
 
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder, ExtractedEntryMeta};
+use rars::{ArchiveReader, ArchiveVersion, Builder, ExtractedEntryMeta, ParsedFile};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -30,12 +30,12 @@ fn build_set(version: ArchiveVersion, stored: bool, name: &[u8], data: &[u8]) ->
 
 fn rename_continuation(volume: &mut Vec<u8>, name: &[u8]) {
     match ArchiveReader::read(volume).unwrap() {
-        Archive::Rar15To40(archive) => {
+        ParsedFile::Rar15To40(archive) => {
             let file = archive.files().next().unwrap();
             assert!(file.is_split_before());
             rename_rar15_header(volume, file, name);
         }
-        Archive::Rar50Plus(archive) => {
+        ParsedFile::Rar50Plus(archive) => {
             let file = archive.files().next().unwrap();
             assert!(file.is_split_before());
             rename_rar5_header(volume, file.block.offset, name);
@@ -110,7 +110,7 @@ fn rename_rar5_header(volume: &mut Vec<u8>, start: usize, name: &[u8]) {
 }
 
 fn extract(volumes: &[Vec<u8>]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let archives: Vec<Archive> = volumes
+    let archives: Vec<ParsedFile> = volumes
         .iter()
         .map(|bytes| ArchiveReader::read_owned(bytes.clone()))
         .collect::<rars::Result<_>>()?;
@@ -127,7 +127,7 @@ fn extract(volumes: &[Vec<u8>]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
 /// Each member's name and size as [`rars::volume_members`] lists the set,
 /// with the volumes given at once or one at a time.
 fn list(volumes: &[Vec<u8>]) -> rars::Result<Vec<(Vec<u8>, u64)>> {
-    let archives: Vec<Archive> = volumes
+    let archives: Vec<ParsedFile> = volumes
         .iter()
         .map(|bytes| ArchiveReader::read_owned(bytes.clone()))
         .collect::<rars::Result<_>>()?;

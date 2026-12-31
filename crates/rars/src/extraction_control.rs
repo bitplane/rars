@@ -154,7 +154,7 @@ impl PasswordProof {
 }
 
 /// `None` when the member succeeded. Otherwise asks a handler whether to carry
-/// on past it: the one passed to [`crate::Archive::extract_with_control_and_errors`],
+/// on past it: the one passed to [`crate::ParsedFile::extract_with_control_and_errors`],
 /// which refuses solid members, or else the one in the read options. With
 /// neither, or when the handler aborts, returns the error.
 pub(crate) fn finish_member(

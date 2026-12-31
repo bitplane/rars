@@ -1,6 +1,6 @@
 #![cfg(feature = "write")]
 
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder};
+use rars::{ArchiveReader, ArchiveVersion, Builder, ParsedFile};
 
 const SOLID: u64 = 0x40;
 
@@ -16,7 +16,7 @@ fn text(seed: u32, len: usize) -> Vec<u8> {
 
 fn solid_flags(bytes: Vec<u8>) -> Vec<(String, bool)> {
     let archive = ArchiveReader::read_owned(bytes).unwrap();
-    let Archive::Rar50Plus(indexed) = &archive else {
+    let ParsedFile::Rar50Plus(indexed) = &archive else {
         panic!("not a RAR 5 archive");
     };
     indexed

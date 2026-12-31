@@ -1,7 +1,7 @@
 #![cfg(feature = "write")]
 
 use crate::scratch;
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder, Error};
+use rars::{ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile};
 
 fn stored(version: ArchiveVersion, encrypted: bool, volumes: bool) -> Vec<Vec<u8>> {
     let mut builder = Builder::new(version)
@@ -58,7 +58,7 @@ fn rar13_stored_members_reject_incorrect_declared_lengths_even_when_checksum_mat
                     archive.read_member_at(0, password).is_err(),
                     "{version:?}, encrypted={encrypted}, declared={declared}"
                 );
-                if let Archive::Rar13(archive) = archive {
+                if let ParsedFile::Rar13(archive) = archive {
                     let error = archive.entries[0]
                         .write_to(&archive, password, &mut std::io::sink())
                         .unwrap_err();

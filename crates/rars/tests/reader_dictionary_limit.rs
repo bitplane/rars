@@ -5,7 +5,7 @@ use crate::data;
 #[cfg(feature = "encryption")]
 use data::xorshift;
 
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile};
 
 #[test]
 #[cfg(feature = "encryption")]
@@ -18,7 +18,7 @@ fn dictionary_limit_covers_streaming_and_encrypted_split_members() {
             .unwrap();
         let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
         let required = match &archive {
-            Archive::Rar50Plus(a) => {
+            ParsedFile::Rar50Plus(a) => {
                 let f = a.files().next().unwrap();
                 assert!(!f.is_stored());
                 f.decoded_compression_info().unwrap().dictionary_size
@@ -99,7 +99,7 @@ fn invalid_compression_info_keeps_member_context_during_dictionary_admission() {
     let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
     for raw in [2 | 128, (1 << 15) | 128, (16 << 10) | 128] {
         let mut invalid = archive.clone();
-        let Archive::Rar50Plus(native) = &mut invalid else {
+        let ParsedFile::Rar50Plus(native) = &mut invalid else {
             unreachable!()
         };
         for block in &mut native.blocks {

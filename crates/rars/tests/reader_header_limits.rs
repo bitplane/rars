@@ -1,14 +1,16 @@
 #![cfg(feature = "write")]
 
 use crate::scratch;
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind};
+use rars::{
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind, ParsedFile,
+};
 
-fn headers(a: &Archive, raw: &[u8]) -> Vec<u64> {
+fn headers(a: &ParsedFile, raw: &[u8]) -> Vec<u64> {
     match a {
-        Archive::Rar13(a) => std::iter::once(a.main.head_size as u64)
+        ParsedFile::Rar13(a) => std::iter::once(a.main.head_size as u64)
             .chain(a.entries.iter().map(|e| e.header.head_size as u64))
             .collect(),
-        Archive::Rar15To40(a) => {
+        ParsedFile::Rar15To40(a) => {
             let mut sizes = vec![a.main.head_size as u64];
             for b in &a.blocks {
                 let h = match b {
@@ -27,7 +29,7 @@ fn headers(a: &Archive, raw: &[u8]) -> Vec<u64> {
             }
             sizes
         }
-        Archive::Rar50Plus(a) => {
+        ParsedFile::Rar50Plus(a) => {
             let size = |h: &rars::rar50::BlockHeader| {
                 4 + u64::from((64 - h.header_size.leading_zeros()).div_ceil(7).max(1))
                     + h.header_size
@@ -54,7 +56,11 @@ fn headers(a: &Archive, raw: &[u8]) -> Vec<u64> {
     }
 }
 
-fn typed_read(raw: &[u8], options: ArchiveReadOptions<'_>, owned: bool) -> rars::Result<Archive> {
+fn typed_read(
+    raw: &[u8],
+    options: ArchiveReadOptions<'_>,
+    owned: bool,
+) -> rars::Result<ParsedFile> {
     match rars::find_archive_start(raw, rars::SFX_SCAN_LIMIT)
         .unwrap()
         .family
@@ -62,25 +68,25 @@ fn typed_read(raw: &[u8], options: ArchiveReadOptions<'_>, owned: bool) -> rars:
         rars::ArchiveFamily::Rar13 => {
             if owned {
                 rars::rar13::Archive::parse_owned_with_options(raw.to_vec(), options)
-                    .map(Archive::Rar13)
+                    .map(ParsedFile::Rar13)
             } else {
-                rars::rar13::Archive::parse_with_options(raw, options).map(Archive::Rar13)
+                rars::rar13::Archive::parse_with_options(raw, options).map(ParsedFile::Rar13)
             }
         }
         rars::ArchiveFamily::Rar15To40 => {
             if owned {
                 rars::rar15_40::Archive::parse_owned_with_options(raw.to_vec(), options)
-                    .map(Archive::Rar15To40)
+                    .map(ParsedFile::Rar15To40)
             } else {
-                rars::rar15_40::Archive::parse_with_options(raw, options).map(Archive::Rar15To40)
+                rars::rar15_40::Archive::parse_with_options(raw, options).map(ParsedFile::Rar15To40)
             }
         }
         rars::ArchiveFamily::Rar50Plus => {
             if owned {
                 rars::rar50::Archive::parse_owned_with_options(raw.to_vec(), options)
-                    .map(Archive::Rar50Plus)
+                    .map(ParsedFile::Rar50Plus)
             } else {
-                rars::rar50::Archive::parse_with_options(raw, options).map(Archive::Rar50Plus)
+                rars::rar50::Archive::parse_with_options(raw, options).map(ParsedFile::Rar50Plus)
             }
         }
         _ => unreachable!(),
@@ -137,17 +143,17 @@ fn header_limits_cover_families_entry_points_sfx_and_fresh_calls() {
                 let reject_count = options.max_header_count.is_some_and(|n| n < count);
                 let reject_bytes = options.max_header_bytes.is_some_and(|n| n < bytes);
                 let typed_path = match &expected {
-                    Archive::Rar13(_) => {
+                    ParsedFile::Rar13(_) => {
                         rars::rar13::Archive::parse_path_with_options(&path, options)
-                            .map(Archive::Rar13)
+                            .map(ParsedFile::Rar13)
                     }
-                    Archive::Rar15To40(_) => {
+                    ParsedFile::Rar15To40(_) => {
                         rars::rar15_40::Archive::parse_path_with_options(&path, options)
-                            .map(Archive::Rar15To40)
+                            .map(ParsedFile::Rar15To40)
                     }
-                    Archive::Rar50Plus(_) => {
+                    ParsedFile::Rar50Plus(_) => {
                         rars::rar50::Archive::parse_path_with_options(&path, options)
-                            .map(Archive::Rar50Plus)
+                            .map(ParsedFile::Rar50Plus)
                     }
                     _ => unreachable!(),
                 };
@@ -266,14 +272,14 @@ fn unknown_headers_count_and_existing_tail_handling_stays_tolerant() {
         let mut raw = b.to_bytes().unwrap();
         let a = ArchiveReader::read(&raw).unwrap();
         match &a {
-            Archive::Rar15To40(a) => {
+            ParsedFile::Rar15To40(a) => {
                 let h = &a.files().next().unwrap().block;
                 raw[h.offset + 2] = 0x7f;
                 let crc =
                     rars::crc32::crc32(&raw[h.offset + 2..h.offset + h.head_size as usize]) as u16;
                 raw[h.offset..h.offset + 2].copy_from_slice(&crc.to_le_bytes());
             }
-            Archive::Rar50Plus(a) => {
+            ParsedFile::Rar50Plus(a) => {
                 let h = &a.files().next().unwrap().block;
                 assert!(h.header_size < 128);
                 raw[h.offset + 5] = 0x7f;
@@ -281,7 +287,7 @@ fn unknown_headers_count_and_existing_tail_handling_stays_tolerant() {
                     rars::crc32::crc32(&raw[h.offset + 4..h.offset + 5 + h.header_size as usize]);
                 raw[h.offset..h.offset + 4].copy_from_slice(&crc.to_le_bytes());
             }
-            Archive::Rar13(_) => {}
+            ParsedFile::Rar13(_) => {}
             _ => unreachable!(),
         }
         let a = ArchiveReader::read(&raw).unwrap();

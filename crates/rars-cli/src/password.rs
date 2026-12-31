@@ -1,7 +1,7 @@
 use crate::{CliError, CliResult};
 use rars::password_check::{fits_any_member, PasswordVerdict};
 use rars::read_session::ReadSession;
-use rars::{Archive as DetectedArchive, ArchiveReader, Error};
+use rars::{ArchiveReader, Error, ParsedFile as DetectedArchive};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};

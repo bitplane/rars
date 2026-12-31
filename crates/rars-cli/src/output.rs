@@ -1,6 +1,6 @@
 use crate::progress::ReadProgress;
 use crate::stdout::say;
-use rars::{Archive as DetectedArchive, ExtractedEntryMeta};
+use rars::{ExtractedEntryMeta, ParsedFile as DetectedArchive};
 use std::path::Path;
 
 pub(crate) use rars::extract_engine::{restore_output_metadata, ExtractedOutput};

@@ -173,7 +173,7 @@ fn unencrypted_rar5_behind_a_prefix_reads_as_the_byte_parser_does() {
                     vec![2; 2050],
                     "{case}"
                 );
-                let extracted = |archive: &rars::Archive| {
+                let extracted = |archive: &rars::ParsedFile| {
                     let output = Arc::new(Mutex::new(Vec::new()));
                     archive
                         .extract_to(None, |_| Ok(Box::new(SyncCapture(output.clone()))))

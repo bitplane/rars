@@ -2,7 +2,7 @@ use crate::crc32::Crc32;
 use crate::rar13::Rar13Checksum;
 use crate::rar50::blake2sp;
 use crate::source::{ArchiveSource, RangeReader};
-use crate::{Archive, ArchiveMemberRef, ArchiveReadOptions, Error, Result};
+use crate::{ArchiveMemberRef, ArchiveReadOptions, Error, ParsedFile, Result};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
@@ -18,7 +18,7 @@ use std::ops::Range;
 /// any available prefix and wrap the archive error. Drop the reader to cancel
 /// and join its producer. Cancellation is cooperative, as described by
 /// [`crate::ReadCancellation`]. Bare WebAssembly decodes these members in memory
-/// during [`Archive::open_member`] and serves them from a seekable cursor.
+/// during [`ParsedFile::open_member`] and serves them from a seekable cursor.
 ///
 /// Use drop for cancellation and read results for errors instead of supplying
 /// a cancellation token or member error handler in [`ArchiveReadOptions`].
@@ -107,7 +107,7 @@ impl Iterator for MembersIter {
 }
 
 pub(crate) fn open_member(
-    archive: &Archive,
+    archive: &ParsedFile,
     index: usize,
     options: ArchiveReadOptions<'_>,
 ) -> Result<MemberReader> {
@@ -149,7 +149,7 @@ pub(crate) fn open_member(
 }
 
 pub(crate) fn read_members_iter(
-    archive: &Archive,
+    archive: &ParsedFile,
     indices: &[usize],
     options: ArchiveReadOptions<'_>,
 ) -> Result<MembersIter> {
@@ -238,12 +238,12 @@ struct StoredReader {
 
 impl StoredReader {
     fn open(
-        archive: &Archive,
+        archive: &ParsedFile,
         member: ArchiveMemberRef<'_>,
         metadata: crate::ArchiveMemberMeta,
     ) -> Result<Self> {
         let (source, range, checksum, cut_short, history_lost) = match (archive, member) {
-            (Archive::Rar13(archive), ArchiveMemberRef::Rar13(entry)) => (
+            (ParsedFile::Rar13(archive), ArchiveMemberRef::Rar13(entry)) => (
                 &archive.source,
                 entry.packed_range.clone(),
                 Some(Checksum::Legacy(
@@ -253,14 +253,14 @@ impl StoredReader {
                 entry.cut_short,
                 false,
             ),
-            (Archive::Rar15To40(archive), ArchiveMemberRef::Rar15To40(file)) => (
+            (ParsedFile::Rar15To40(archive), ArchiveMemberRef::Rar15To40(file)) => (
                 &archive.source,
                 file.packed_range.clone(),
                 Some(Checksum::Crc32(Crc32::new(), file.file_crc)),
                 file.is_cut_short(),
                 file.history_lost,
             ),
-            (Archive::Rar50Plus(archive), ArchiveMemberRef::Rar50Plus(file)) => {
+            (ParsedFile::Rar50Plus(archive), ArchiveMemberRef::Rar50Plus(file)) => {
                 let checksum = match file.hash.as_ref().filter(|hash| hash.hash_type == 0) {
                     Some(hash) => {
                         let expected = hash.data.as_slice().try_into().map_err(|_| {
@@ -381,7 +381,7 @@ impl Seek for StoredReader {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod native {
-    use super::{seek_position, Archive, ArchiveReadOptions, Error, MemberItem, Result};
+    use super::{seek_position, ArchiveReadOptions, Error, MemberItem, ParsedFile, Result};
     use crate::member_read::IndexSelector;
     use crate::{ExtractionErrorAction, Rar50Scratch, ReadCancellation};
     use std::cell::RefCell;
@@ -543,7 +543,7 @@ mod native {
     }
 
     pub(super) fn open_stream(
-        archive: &Archive,
+        archive: &ParsedFile,
         target: usize,
         len: u64,
         options: ArchiveReadOptions<'_>,
@@ -638,7 +638,7 @@ mod native {
     }
 
     pub(super) fn members(
-        archive: &Archive,
+        archive: &ParsedFile,
         indices: Vec<usize>,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Option<Producer<MemberItem>>> {

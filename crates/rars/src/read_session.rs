@@ -1,4 +1,4 @@
-use crate::{key_cache::KeyCache, Archive, ArchiveReadOptions, Result};
+use crate::{key_cache::KeyCache, ArchiveReadOptions, ParsedFile, Result};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,17 +18,17 @@ impl<'a> ReadSession<'a> {
     }
 
     /// Continues a set from `first`, reusing the keys it has already derived.
-    pub fn continuing(first: &Archive, options: ArchiveReadOptions<'a>) -> Self {
+    pub fn continuing(first: &ParsedFile, options: ArchiveReadOptions<'a>) -> Self {
         let key_cache = match first {
-            Archive::Rar50Plus(archive) => Arc::clone(&archive.key_cache),
-            Archive::Rar15To40(archive) => Arc::clone(&archive.key_cache),
+            ParsedFile::Rar50Plus(archive) => Arc::clone(&archive.key_cache),
+            ParsedFile::Rar15To40(archive) => Arc::clone(&archive.key_cache),
             _ => Arc::default(),
         };
         Self { options, key_cache }
     }
 
     /// Parses one volume as [`ArchiveReader::read_path_with_options`] does.
-    pub fn read_path(&mut self, path: impl AsRef<Path>) -> Result<Archive> {
+    pub fn read_path(&mut self, path: impl AsRef<Path>) -> Result<ParsedFile> {
         crate::ArchiveReader::read_path_cached(path, self.options, Arc::clone(&self.key_cache))
     }
 
@@ -36,22 +36,22 @@ impl<'a> ReadSession<'a> {
     pub fn read_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
         &mut self,
         reader: R,
-    ) -> Result<Archive> {
+    ) -> Result<ParsedFile> {
         crate::ArchiveReader::read_reader_cached(reader, self.options, Arc::clone(&self.key_cache))
     }
 
     /// Parses one in-memory volume as [`ArchiveReader::read_owned_with_options`] does.
-    pub fn read_owned(&mut self, input: Vec<u8>) -> Result<Archive> {
+    pub fn read_owned(&mut self, input: Vec<u8>) -> Result<ParsedFile> {
         crate::ArchiveReader::read_owned_cached(input, self.options, Arc::clone(&self.key_cache))
     }
 }
 
 /// Closes the volume file a binding's archive keeps open between reads; a later read opens it again.
-pub fn close_file(archive: &Archive) {
+pub fn close_file(archive: &ParsedFile) {
     match archive {
-        Archive::Rar13(archive) => archive.source.release_file(),
-        Archive::Rar15To40(archive) => archive.source.release_file(),
-        Archive::Rar50Plus(archive) => archive.source.release_file(),
+        ParsedFile::Rar13(archive) => archive.source.release_file(),
+        ParsedFile::Rar15To40(archive) => archive.source.release_file(),
+        ParsedFile::Rar50Plus(archive) => archive.source.release_file(),
     }
 }
 

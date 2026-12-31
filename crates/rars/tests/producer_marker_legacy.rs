@@ -200,7 +200,7 @@ fn encrypted_legacy_headers_leave_only_producer_payload_public() {
             .any(|part| part == b"private-name"));
         let raw = Archive::parse_with_password(&bytes, Some(b"secret")).unwrap();
         marker(&raw);
-        assert!(rars::Archive::Rar15To40(raw)
+        assert!(rars::ParsedFile::Rar15To40(raw)
             .preserving_builder(Some(b"secret"))
             .is_ok());
         for (index, volume) in volume_size::sized_for_payload_probed(
@@ -305,7 +305,7 @@ fn legacy_rewrite_replaces_known_producer_and_refuses_ambiguous_records() {
                 }
             }
             assert!(
-                rars::Archive::Rar15To40(archive)
+                rars::ParsedFile::Rar15To40(archive)
                     .preserving_builder(None)
                     .is_err(),
                 "mutation {change}"

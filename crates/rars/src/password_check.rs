@@ -2,7 +2,7 @@ use crate::detect::{find_archive_start, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};
 use crate::key_cache::KeyCache;
 use crate::version::ArchiveFamily;
-use crate::{rar15_40, rar50, Archive, ArchiveReadOptions, ArchiveReader};
+use crate::{rar15_40, rar50, ArchiveReadOptions, ArchiveReader, ParsedFile};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ pub enum PasswordVerdict {
 pub struct PasswordProbe {
     source: Source,
     evidence: Evidence,
-    archive: Option<Archive>,
+    archive: Option<ParsedFile>,
     key_cache: Arc<KeyCache>,
     allow_truncated: bool,
 }
@@ -203,7 +203,7 @@ impl PasswordProbe {
         &self,
         password: &[u8],
         options: ArchiveReadOptions<'_>,
-    ) -> Result<Option<Archive>> {
+    ) -> Result<Option<ParsedFile>> {
         let archive = self.parse(ArchiveReadOptions {
             password: Some(password),
             ..options
@@ -216,11 +216,11 @@ impl PasswordProbe {
 
     /// None when the headers are encrypted, since it was read without a password, or when the
     /// volume is cut short.
-    pub fn into_archive(self) -> Option<Archive> {
+    pub fn into_archive(self) -> Option<ParsedFile> {
         self.archive
     }
 
-    fn parse(&self, options: ArchiveReadOptions<'_>) -> Result<Archive> {
+    fn parse(&self, options: ArchiveReadOptions<'_>) -> Result<ParsedFile> {
         let key_cache = Arc::clone(&self.key_cache);
         match &self.source {
             Source::Path(path) => ArchiveReader::read_path_cached(path, options, key_cache),
@@ -234,7 +234,7 @@ impl PasswordProbe {
 /// Whether `password` fits any encrypted member of `archives`, going by the
 /// check values RAR 5 members carry. Wrong only when it can fit none of them.
 pub fn fits_any_member(
-    archives: &[Archive],
+    archives: &[ParsedFile],
     password: &[u8],
     options: ArchiveReadOptions<'_>,
 ) -> Result<PasswordVerdict> {
@@ -245,7 +245,7 @@ pub fn fits_any_member(
             continue;
         }
         let verdict = match archive {
-            Archive::Rar50Plus(archive) => archive.password_verdict(password, &options)?,
+            ParsedFile::Rar50Plus(archive) => archive.password_verdict(password, &options)?,
             _ => PasswordVerdict::Undetermined,
         };
         match verdict {
@@ -265,9 +265,9 @@ fn is_cut_short(error: &Error) -> bool {
     matches!(error.root_cause(), Error::TooShort)
 }
 
-fn file_evidence(archive: &Archive) -> Evidence {
+fn file_evidence(archive: &ParsedFile) -> Evidence {
     match archive {
-        Archive::Rar50Plus(archive) => rar50_evidence(archive.files()),
+        ParsedFile::Rar50Plus(archive) => rar50_evidence(archive.files()),
         _ => unchecked_evidence(archive.members().any(|member| member.meta.is_encrypted)),
     }
 }

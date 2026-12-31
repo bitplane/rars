@@ -4756,7 +4756,7 @@ fn rar50_reads_the_modification_time_from_the_htime_record() {
         let Ok(archive) = Archive::parse_path(&path) else {
             continue;
         };
-        let common = rars::Archive::Rar50Plus(archive.clone());
+        let common = rars::ParsedFile::Rar50Plus(archive.clone());
         for (member, file) in common.members().zip(archive.files()) {
             assert_eq!(
                 member.meta.stored_modification_time(),

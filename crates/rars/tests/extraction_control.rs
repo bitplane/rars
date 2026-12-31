@@ -6,8 +6,8 @@ use data::xorshift;
 use sinks::Capture;
 
 use rars::{
-    Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
-    ExtractionDecision as Decision, ExtractionOutcome as Outcome,
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
+    ExtractionDecision as Decision, ExtractionOutcome as Outcome, ParsedFile,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{cell::RefCell, io, io::Write, rc::Rc};
@@ -23,7 +23,7 @@ const VERSIONS: [ArchiveVersion; 8] = [
     ArchiveVersion::Rar70,
 ];
 
-fn archive(version: ArchiveVersion, solid: bool, encrypted: bool) -> Archive {
+fn archive(version: ArchiveVersion, solid: bool, encrypted: bool) -> ParsedFile {
     let mut builder = Builder::new(version)
         .solid(solid)
         .password(encrypted.then(|| b"secret".to_vec()));
@@ -258,7 +258,7 @@ fn volume_api_split_member_limits_remain_terminal() {
 
 /// `first`, then `split` across several volumes, then `after`, with the
 /// packed data in the second volume damaged.
-fn damaged_split_set(version: ArchiveVersion, solid: bool, store: bool) -> Vec<Archive> {
+fn damaged_split_set(version: ArchiveVersion, solid: bool, store: bool) -> Vec<ParsedFile> {
     let mut builder = Builder::new(version)
         .solid(solid)
         .store(store)
@@ -290,7 +290,7 @@ fn in_volume(error: &Error) -> Option<usize> {
 type Written = Rc<RefCell<Vec<(Vec<u8>, Rc<RefCell<Vec<u8>>>)>>>;
 
 fn extract_set(
-    volumes: &[Archive],
+    volumes: &[ParsedFile],
     options: ArchiveReadOptions<'_>,
 ) -> (rars::Result<()>, Written) {
     let written = Written::default();
@@ -410,7 +410,7 @@ fn damaged_rar14_split_set(solid: bool, store: bool) -> Vec<Vec<u8>> {
     volumes
 }
 
-fn read_set(volumes: Vec<Vec<u8>>) -> Vec<Archive> {
+fn read_set(volumes: Vec<Vec<u8>>) -> Vec<ParsedFile> {
     volumes
         .into_iter()
         .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
@@ -603,7 +603,7 @@ fn noisy_text(seed: u32, len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn noisy_archive(version: ArchiveVersion, members: &[(&str, usize)]) -> Archive {
+fn noisy_archive(version: ArchiveVersion, members: &[(&str, usize)]) -> ParsedFile {
     let mut builder = Builder::new(version);
     for (seed, (name, len)) in (1..).zip(members) {
         builder
@@ -618,7 +618,7 @@ fn noisy_archive(version: ArchiveVersion, members: &[(&str, usize)]) -> Archive 
 /// passed over and the members extracted. Streaming opens a member's writer
 /// before it can be refused, so an opened member counts only if it passed.
 fn extract_under_workspace_limit(
-    archive: &Archive,
+    archive: &ParsedFile,
     limit: u64,
     carry_on: bool,
     parallel: bool,
@@ -802,8 +802,8 @@ fn skipping_a_bad_checksum_continues_but_extracting_it_stops() {
     ] {
         let mut archive = archive(version, false, false);
         match &mut archive {
-            Archive::Rar13(a) => a.entries[0].header.file_crc ^= 1,
-            Archive::Rar15To40(a) => {
+            ParsedFile::Rar13(a) => a.entries[0].header.file_crc ^= 1,
+            ParsedFile::Rar15To40(a) => {
                 for block in &mut a.blocks {
                     if let rars::rar15_40::Block::File(file) = block {
                         if file.name == b"first" {
@@ -812,7 +812,7 @@ fn skipping_a_bad_checksum_continues_but_extracting_it_stops() {
                     }
                 }
             }
-            Archive::Rar50Plus(a) => {
+            ParsedFile::Rar50Plus(a) => {
                 for block in &mut a.blocks {
                     if let rars::rar50::Block::File(file) = block {
                         if file.name == b"first" {
@@ -962,7 +962,7 @@ fn split_members_never_offer_independent_error_recovery() {
     // requires the multivolume reader, even if an error callback asks to continue.
     for flags in [0x0001, 0x0002, 0x0003] {
         let mut archive = archive(ArchiveVersion::Rar29, false, false);
-        let Archive::Rar15To40(legacy) = &mut archive else {
+        let ParsedFile::Rar15To40(legacy) = &mut archive else {
             unreachable!()
         };
         let file = legacy

@@ -11,7 +11,7 @@ use rars::extract_engine::{
     DirExtraction, DirMode, VolumeSet,
 };
 use rars::output_staging::OverwritePolicy;
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,7 @@ const VERSIONS: [ArchiveVersion; 5] = [
 
 type Members = BTreeMap<usize, (Vec<u8>, Vec<u8>)>;
 
-fn build_set(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<Archive>) {
+fn build_set(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<ParsedFile>) {
     let (expected, volumes) = build_volume_bytes(version);
     (expected, parse(volumes))
 }
@@ -53,7 +53,7 @@ fn build_volume_bytes(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     (expected, volumes)
 }
 
-fn parse(volumes: Vec<Vec<u8>>) -> Vec<Archive> {
+fn parse(volumes: Vec<Vec<u8>>) -> Vec<ParsedFile> {
     volumes
         .into_iter()
         .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
@@ -275,7 +275,7 @@ fn a_later_member_refused_before_it_opens_does_not_fail_a_finished_selection() {
     for volume in &mut duplicated {
         rename_rar5_member(volume, b"m2", b"m1");
     }
-    let names = |volumes: &[Archive]| -> Vec<Vec<u8>> {
+    let names = |volumes: &[ParsedFile]| -> Vec<Vec<u8>> {
         rars::volume_members(volumes)
             .unwrap()
             .into_iter()
@@ -467,7 +467,7 @@ fn extract_dir(
 }
 
 fn walked(
-    volumes: &[Archive],
+    volumes: &[ParsedFile],
     read: ArchiveReadOptions<'_>,
 ) -> Result<Written, (ErrorKind, Vec<String>)> {
     let mut later = volumes[1..].iter().cloned().map(Ok);

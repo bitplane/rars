@@ -1,5 +1,5 @@
 use crate::volume_extract::{PlacedVolume, VolumeNumber};
-use crate::{Archive, Error, Result};
+use crate::{Error, ParsedFile, Result};
 
 /// Checks a set's volumes in turn against the numbers their headers record.
 pub struct VolumeOrder {
@@ -10,11 +10,11 @@ pub struct VolumeOrder {
 }
 
 impl VolumeOrder {
-    pub fn after(first: &Archive) -> Self {
+    pub fn after(first: &ParsedFile) -> Self {
         Self::starting(first.volume_number())
     }
 
-    pub fn next(&mut self, volume: &Archive) -> Result<()> {
+    pub fn next(&mut self, volume: &ParsedFile) -> Result<()> {
         self.follows(volume.volume_number())
     }
 
@@ -49,7 +49,7 @@ impl VolumeOrder {
     }
 }
 
-pub(crate) fn check_set(archives: &[Archive]) -> Result<()> {
+pub(crate) fn check_set(archives: &[ParsedFile]) -> Result<()> {
     let Some((first, later)) = archives.split_first() else {
         return Ok(());
     };

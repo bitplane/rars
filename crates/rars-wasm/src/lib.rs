@@ -487,7 +487,7 @@ impl RarInfo {
 /// An archive opened for reading.
 #[wasm_bindgen]
 pub struct RarFile {
-    archives: Vec<rars_rs::Archive>,
+    archives: Vec<rars_rs::ParsedFile>,
     password: Option<Vec<u8>>,
     infos: Vec<RarInfo>,
     encoding: Option<LegacyNameEncoding>,
@@ -510,7 +510,7 @@ struct Incomplete {
 /// Under salvage, leaves out the members `volumes` hold only part of, so the rest read
 /// as a whole set, and returns them in archive order.
 fn drop_incomplete(
-    volumes: &mut [rars_rs::Archive],
+    volumes: &mut [rars_rs::ParsedFile],
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
 ) -> rars_rs::Result<Vec<Incomplete>> {
     // Only a volume's first or last member can be incomplete; name it as `entries` would.
@@ -1391,7 +1391,7 @@ impl RarFile {
         &self,
         options: &mut rars_rs::ArchiveReadOptions<'_>,
         next_volume: &mut Option<js_sys::Function>,
-    ) -> Result<Option<Vec<rars_rs::Archive>>, JsValue> {
+    ) -> Result<Option<Vec<rars_rs::ParsedFile>>, JsValue> {
         match options.legacy_name_encoding {
             Some(LegacyNameEncoding::Detect) if next_volume.is_some() => {
                 let volumes = with_later_volumes(
@@ -1435,7 +1435,7 @@ impl RarFile {
 
     /// `test` once its options are settled.
     fn test_with(
-        archives: &[rars_rs::Archive],
+        archives: &[rars_rs::ParsedFile],
         options: rars_rs::ArchiveReadOptions<'_>,
         progress: Option<js_sys::Function>,
         next_volume: Option<js_sys::Function>,
@@ -1524,7 +1524,7 @@ impl RarFile {
 
 /// Tests the archive or set a member at a time, counting each as it is verified.
 fn test_counted(
-    archives: &[rars_rs::Archive],
+    archives: &[rars_rs::ParsedFile],
     options: rars_rs::ArchiveReadOptions<'_>,
 ) -> rars_rs::Result<()> {
     // The callback names directories and every member with a payload in archive
@@ -1592,7 +1592,7 @@ struct Arriving<'a> {
 }
 
 impl Iterator for Arriving<'_> {
-    type Item = rars_rs::Result<rars_rs::Archive>;
+    type Item = rars_rs::Result<rars_rs::ParsedFile>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let answer = NEXT_VOLUME.with(|slot| {
@@ -1622,11 +1622,11 @@ impl Iterator for Arriving<'_> {
 /// `next`, each pulled from it as needed until it returns undefined. What `next` threw
 /// is raised in place of the error it caused.
 fn with_later_volumes<T>(
-    archives: &[rars_rs::Archive],
+    archives: &[rars_rs::ParsedFile],
     options: rars_rs::ArchiveReadOptions<'_>,
     next: Option<js_sys::Function>,
     run: impl FnOnce(
-        Box<dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send + '_>,
+        Box<dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send + '_>,
     ) -> rars_rs::Result<T>,
 ) -> Result<rars_rs::Result<T>, JsValue> {
     let Some(next) = next else {
@@ -1708,7 +1708,7 @@ impl rars_rs::old_volumes::SetFolder for JsFolder {
         &self,
         path: &std::path::Path,
         options: rars_rs::ArchiveReadOptions<'_>,
-    ) -> Option<rars_rs::Archive> {
+    ) -> Option<rars_rs::ParsedFile> {
         let bytes = Self::call(&self.read, path).ok()?;
         let bytes = bytes.dyn_into::<js_sys::Uint8Array>().ok()?.to_vec();
         rars_rs::ArchiveReader::read_owned_with_options(bytes, options).ok()
@@ -1789,7 +1789,7 @@ fn output_paths(
 /// Selected members decoded in one pass, counted as they decode. Unselected solid
 /// predecessors decode into a sink and aren't counted.
 fn read_counted(
-    archive: &rars_rs::Archive,
+    archive: &rars_rs::ParsedFile,
     indices: &[usize],
     options: rars_rs::ArchiveReadOptions<'_>,
 ) -> rars_rs::Result<Vec<Option<Vec<u8>>>> {
@@ -1959,7 +1959,7 @@ pub struct RarBuilder {
 
 /// An archive being written again: where its members' payloads come from.
 struct Rewrite {
-    archives: Vec<rars_rs::Archive>,
+    archives: Vec<rars_rs::ParsedFile>,
     password: Option<Vec<u8>>,
     settings: JsValue,
     /// Payloads still to stage, by builder member id.

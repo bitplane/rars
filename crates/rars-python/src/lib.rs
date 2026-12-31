@@ -418,7 +418,7 @@ struct HeaderDamage {
 }
 
 impl HeaderDamage {
-    fn list<'a>(volumes: impl IntoIterator<Item = &'a rars_rs::Archive>) -> Vec<Self> {
+    fn list<'a>(volumes: impl IntoIterator<Item = &'a rars_rs::ParsedFile>) -> Vec<Self> {
         use rars_rs::HeaderDamageKind as Kind;
         volumes
             .into_iter()
@@ -1013,7 +1013,7 @@ impl ReadProgress {
     }
 
     /// `alone` when the call reads no later volume, so the first one holds the whole total.
-    fn begin(&self, first: &rars_rs::Archive, chosen: &dyn Fn(usize) -> bool, alone: bool) {
+    fn begin(&self, first: &rars_rs::ParsedFile, chosen: &dyn Fn(usize) -> bool, alone: bool) {
         let mut state = self.lock();
         for (index, member) in first.members().enumerate() {
             state.next_index = index + 1;
@@ -1036,7 +1036,7 @@ impl ReadProgress {
     }
 
     /// A later volume's members count toward the total only once the set's last volume is known.
-    fn arrived(&self, volume: &rars_rs::Archive, chosen: &dyn Fn(usize) -> bool) {
+    fn arrived(&self, volume: &rars_rs::ParsedFile, chosen: &dyn Fn(usize) -> bool) {
         let mut state = self.lock();
         for member in volume.members() {
             if !member.meta.is_split_before {
@@ -1168,7 +1168,7 @@ impl ReadState {
     }
 }
 
-type Volumes<'a> = dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send + 'a;
+type Volumes<'a> = dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send + 'a;
 
 fn tracked<'a>(
     progress: Option<&'a ReadProgress>,
@@ -1385,7 +1385,7 @@ impl RarInfo {
 struct RarFile {
     identity: Arc<()>,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-    archive: rars_rs::Archive,
+    archive: rars_rs::ParsedFile,
     /// Where it was opened from, to find a set's later volumes by name.
     path: Option<PathBuf>,
     password: Option<Vec<u8>>,
@@ -1399,7 +1399,7 @@ struct RarFile {
     whole: OnceLock<SetListing>,
     closed: AtomicBool,
     /// A set opened with `salvage=True`: its later volumes, read once at opening.
-    salvaged: Option<Vec<rars_rs::Archive>>,
+    salvaged: Option<Vec<rars_rs::ParsedFile>>,
     incomplete: Vec<IncompleteMember>,
     truncation: Option<Truncation>,
     /// Opened with `salvage=True`, which every later call reads with too.
@@ -2325,7 +2325,7 @@ impl RarFile {
         volumes: Option<&Bound<'_, PyAny>>,
         options: rars_rs::ArchiveReadOptions<'_>,
         run: impl FnOnce(
-                &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
+                &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send),
             ) -> rars_rs::Result<T>
             + Send,
     ) -> PyResult<T> {
@@ -2418,10 +2418,10 @@ impl RarFile {
         &self,
         py: Python<'_>,
         volumes: Option<&Bound<'_, PyAny>>,
-        prepared: Option<Vec<rars_rs::Archive>>,
+        prepared: Option<Vec<rars_rs::ParsedFile>>,
         options: rars_rs::ArchiveReadOptions<'_>,
         run: impl FnOnce(
-                &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
+                &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send),
             ) -> rars_rs::Result<T>
             + Send,
     ) -> PyResult<T> {
@@ -2501,7 +2501,7 @@ impl RarFile {
         py: Python<'_>,
         volumes: Option<&Bound<'_, PyAny>>,
         password: Option<&[u8]>,
-    ) -> PyResult<Vec<rars_rs::Archive>> {
+    ) -> PyResult<Vec<rars_rs::ParsedFile>> {
         let options = self.extraction_options(self.options.as_ref(), password);
         if !self.archive.is_volume() {
             Ok(Vec::new())
@@ -2530,7 +2530,7 @@ impl RarFile {
     }
 
     /// A salvaged set's volumes, read whole: one that ends early is not to wait for the rest.
-    fn salvaged_run(&self) -> Option<Vec<rars_rs::Archive>> {
+    fn salvaged_run(&self) -> Option<Vec<rars_rs::ParsedFile>> {
         let later = self.salvaged.as_ref().filter(|later| !later.is_empty())?;
         Some(
             std::iter::once(&self.archive)
@@ -2629,7 +2629,7 @@ impl RarFile {
         py: Python<'_>,
         index: usize,
         options: rars_rs::ArchiveReadOptions<'_>,
-    ) -> PyResult<(Cow<'_, rars_rs::Archive>, usize)> {
+    ) -> PyResult<(Cow<'_, rars_rs::ParsedFile>, usize)> {
         if index < self.first.infos.len() {
             return Ok((Cow::Borrowed(&self.archive), index));
         }
@@ -2652,7 +2652,7 @@ impl RarFile {
         &self,
         py: Python<'_>,
         volumes: Option<&Bound<'_, PyAny>>,
-        prepared: Option<Vec<rars_rs::Archive>>,
+        prepared: Option<Vec<rars_rs::ParsedFile>>,
         options: rars_rs::ArchiveReadOptions<'_>,
         selected: Option<&HashSet<usize>>,
         out_dir: &Path,
@@ -2932,7 +2932,7 @@ impl RarFile {
         volumes: Option<&Bound<'_, PyAny>>,
         options: &mut rars_rs::ArchiveReadOptions<'_>,
         needs_set: bool,
-    ) -> PyResult<Option<Vec<rars_rs::Archive>>> {
+    ) -> PyResult<Option<Vec<rars_rs::ParsedFile>>> {
         if options.legacy_name_encoding != Some(LegacyNameEncoding::Detect) {
             return Ok(None);
         }
@@ -3014,7 +3014,8 @@ impl RarFile {
         py: Python<'_>,
         password: Option<Vec<u8>>,
         options: Option<&ReadOptions>,
-        read: impl Send + FnOnce(rars_rs::ArchiveReadOptions<'_>) -> rars_rs::Result<rars_rs::Archive>,
+        read: impl Send
+            + FnOnce(rars_rs::ArchiveReadOptions<'_>) -> rars_rs::Result<rars_rs::ParsedFile>,
     ) -> PyResult<Self> {
         let archive = py
             .detach(|| read(python_read_options(options, password.as_deref())))
@@ -3054,7 +3055,7 @@ impl RarFile {
 
 /// The members of one parsed volume, as `RarFile` lists them.
 fn member_infos(
-    archive: &rars_rs::Archive,
+    archive: &rars_rs::ParsedFile,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     identity: &Arc<()>,
 ) -> rars_rs::Result<Vec<RarInfo>> {
@@ -3086,8 +3087,8 @@ struct RarBuilder {
 /// Original identity follows edits; verified payload sources belong to one write.
 #[derive(Debug, Clone)]
 struct RewriteInput {
-    archive: rars_rs::Archive,
-    later_volumes: Vec<rars_rs::Archive>,
+    archive: rars_rs::ParsedFile,
+    later_volumes: Vec<rars_rs::ParsedFile>,
     password: Option<Vec<u8>>,
     options: Option<ReadOptions>,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
@@ -4640,7 +4641,7 @@ impl Write for SharedBuffer {
 impl<'a> ExtractOutputs<'a> {
     fn new(
         out_dir: &'a Path,
-        source: &rars_rs::Archive,
+        source: &rars_rs::ParsedFile,
         options: rars_rs::ArchiveReadOptions<'_>,
         mode: OutputMode,
         progress: Option<Arc<ReadProgress>>,
@@ -4722,7 +4723,7 @@ impl Outputs for ExtractOutputs<'_> {
 }
 
 fn extract_archive(
-    archive: &rars_rs::Archive,
+    archive: &rars_rs::ParsedFile,
     selected: Option<&HashSet<usize>>,
     out_dir: &Path,
     options: rars_rs::ArchiveReadOptions<'_>,
@@ -4817,7 +4818,7 @@ fn finished<T>(progress: &Option<Arc<ReadProgress>>, result: PyResult<T>) -> PyR
 
 /// Testing a lone archive hands over no decoded bytes, so its progress moves a member at a time.
 fn test_counted(
-    archive: &rars_rs::Archive,
+    archive: &rars_rs::ParsedFile,
     options: rars_rs::ArchiveReadOptions<'_>,
     progress: &ReadProgress,
 ) -> rars_rs::Result<()> {
@@ -4861,12 +4862,12 @@ impl SetError {
 /// an exception `next` raises wins over `run`'s error.
 fn with_volume_sources<T: Send>(
     py: Python<'_>,
-    first: &rars_rs::Archive,
+    first: &rars_rs::ParsedFile,
     opened: Option<&Path>,
     options: rars_rs::ArchiveReadOptions<'_>,
     mut next: impl FnMut() -> PyResult<Option<ArchiveInput>> + Send,
     run: impl FnOnce(
-            &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
+            &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send),
         ) -> rars_rs::Result<T>
         + Send,
 ) -> PyResult<Result<T, SetError>> {
@@ -5006,17 +5007,17 @@ fn stored_volumes(
 
 /// A later volume names the set's earlier ones as if it were the first, so listing from it would go astray.
 /// A volume whose headers can't tell is taken to start its set.
-fn starts_set(archive: &rars_rs::Archive) -> bool {
+fn starts_set(archive: &rars_rs::ParsedFile) -> bool {
     archive.is_first_volume() != Some(false)
 }
 
 /// Volumes marked with no end run until the caller's run out, so only a marked set can report one missing.
 /// A `partial` set, salvaged, may end early.
 fn volumes_to_last<'a>(
-    first: &rars_rs::Archive,
-    volumes: &'a mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
+    first: &rars_rs::ParsedFile,
+    volumes: &'a mut (dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send),
     partial: bool,
-) -> impl Iterator<Item = rars_rs::Result<rars_rs::Archive>> + 'a {
+) -> impl Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + 'a {
     let mut next = first.has_next_volume();
     let mut order = rars_rs::volume_order::VolumeOrder::after(first);
     let mut index = 0;
@@ -5033,7 +5034,7 @@ fn volumes_to_last<'a>(
         let volume = volume.and_then(|volume| order.next(&volume).map(|()| volume));
         next = volume
             .as_ref()
-            .map_or(Some(false), rars_rs::Archive::has_next_volume);
+            .map_or(Some(false), rars_rs::ParsedFile::has_next_volume);
         Some(volume.map_err(|error| in_volume(index, error)))
     })
 }
@@ -5051,9 +5052,9 @@ fn in_volume(index: usize, error: rars_rs::Error) -> rars_rs::Error {
 
 /// Reads only headers, so a listing never waits on or decrypts member data.
 fn list_later_volumes(
-    first: &rars_rs::Archive,
+    first: &rars_rs::ParsedFile,
     listing: &SetListing,
-    volumes: &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
+    volumes: &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send),
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     identity: &Arc<()>,
     partial: bool,

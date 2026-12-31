@@ -8,7 +8,7 @@ mod process;
 mod scratch;
 
 use process::{extract, succeeded};
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder};
+use rars::{ArchiveReader, ArchiveVersion, Builder, ParsedFile};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -77,7 +77,8 @@ fn link(name: &str, kind: u64, target: &str) -> rars::rar50::ArchiveEntry {
     builder
         .add_unix_symlink(b"x".to_vec(), b"x".to_vec(), false, None, None)
         .unwrap();
-    let Archive::Rar50Plus(rar5) = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+    let ParsedFile::Rar50Plus(rar5) =
+        ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
     else {
         unreachable!()
     };

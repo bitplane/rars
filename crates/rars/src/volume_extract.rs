@@ -10,9 +10,9 @@ use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Guesses one encoding for the legacy member names across all the volumes.
-/// The same rules apply as for [`crate::Archive::detect_legacy_name_encoding`].
+/// The same rules apply as for [`crate::ParsedFile::detect_legacy_name_encoding`].
 pub fn detect_volume_legacy_name_encoding(
-    archives: &[crate::Archive],
+    archives: &[crate::ParsedFile],
 ) -> Option<crate::filename::LegacyNameEncoding> {
     crate::filename::detect_legacy_name_encoding(archives.iter())
 }
@@ -232,7 +232,7 @@ impl PlacedVolume for crate::rar15_40::Archive {
     }
 }
 
-impl PlacedVolume for crate::Archive {
+impl PlacedVolume for crate::ParsedFile {
     fn volume_number(&self) -> Option<VolumeNumber> {
         match self {
             Self::Rar13(archive) => archive.volume_number(),
@@ -431,7 +431,7 @@ pub(crate) trait VolumeFamily:
     const EMPTY: &'static str;
     /// A set's first member continuing from a volume before it.
     const SPLIT_BEFORE: &'static str;
-    fn of(archive: crate::Archive) -> Option<Self>;
+    fn of(archive: crate::ParsedFile) -> Option<Self>;
     fn split_before(file: &Self::File) -> bool;
     /// What [`finish_member`] calls solid for one member.
     fn solid_member(&self, file: &Self::File) -> bool;

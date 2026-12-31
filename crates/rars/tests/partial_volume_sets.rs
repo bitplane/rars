@@ -10,9 +10,9 @@ use sinks::CollectByName;
 
 use rars::rar15_40::{write_volumes_to, CollectedVolumes, EntrySource, StreamingEntry};
 use rars::{
-    drop_incomplete_members, drop_leading_fragment, extract_volumes_to_with_options, Archive,
+    drop_incomplete_members, drop_leading_fragment, extract_volumes_to_with_options,
     ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, FeatureSet, MemberCoding,
-    MissingPart, WriterResources,
+    MissingPart, ParsedFile, WriterResources,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -108,7 +108,7 @@ fn sets() -> Vec<(String, Members, Vec<Vec<u8>>)> {
     sets
 }
 
-fn parse(volumes: &[Vec<u8>]) -> Vec<Archive> {
+fn parse(volumes: &[Vec<u8>]) -> Vec<ParsedFile> {
     volumes
         .iter()
         .map(|bytes| ArchiveReader::read_owned(bytes.clone()).unwrap())
@@ -116,7 +116,7 @@ fn parse(volumes: &[Vec<u8>]) -> Vec<Archive> {
 }
 
 /// The volumes holding part of each member, read from the complete set.
-fn placement(archives: &[Archive]) -> BTreeMap<Vec<u8>, Range<usize>> {
+fn placement(archives: &[ParsedFile]) -> BTreeMap<Vec<u8>, Range<usize>> {
     let mut placement: BTreeMap<Vec<u8>, Range<usize>> = BTreeMap::new();
     for (index, archive) in archives.iter().enumerate() {
         for member in archive.members() {
@@ -130,7 +130,7 @@ fn placement(archives: &[Archive]) -> BTreeMap<Vec<u8>, Range<usize>> {
 }
 
 /// Extracts a run of volumes as the CLI does: a lone volume on its own.
-fn extract(archives: &[Archive]) -> rars::Result<Members> {
+fn extract(archives: &[ParsedFile]) -> rars::Result<Members> {
     let outputs = Arc::new(Mutex::new(Members::new()));
     let open = |meta: &rars::ExtractedEntryMeta| {
         outputs

@@ -12,7 +12,7 @@
 
 use rars::crypto::rar50::{Rar50Cipher, Rar50Keys};
 use rars::rar50::{Archive as Rar50Archive, Block};
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, RewriteStaging};
+use rars::{ArchiveReadOptions, ArchiveReader, ParsedFile, RewriteStaging};
 
 use crate::fixtures::fixture;
 use crate::scratch;
@@ -222,7 +222,7 @@ fn rar7_header_encrypted_archive_rewrites_with_its_quick_open_record() {
         .unwrap();
     let block = misplaced.blocks.remove(producer);
     misplaced.blocks.insert(1, block);
-    let issues = Archive::Rar50Plus(misplaced).rewrite_preservation_issues();
+    let issues = ParsedFile::Rar50Plus(misplaced).rewrite_preservation_issues();
     assert!(
         issues
             .iter()

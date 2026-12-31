@@ -3,11 +3,11 @@
 use crate::extract_engine::{DirExtraction, DirMode};
 use crate::extraction_control::ExtractionErrorAction;
 use crate::output_staging::OverwritePolicy;
-use crate::{Archive, ArchiveMember, ArchiveReadOptions, Error, Result};
+use crate::{ArchiveMember, ArchiveReadOptions, Error, ParsedFile, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Options for [`Archive::extract_to_dir`] and [`extract_volumes_to_dir`].
+/// Options for [`ParsedFile::extract_to_dir`] and [`extract_volumes_to_dir`].
 ///
 /// The default refuses to overwrite, restores modification times and modes,
 /// carries the source archive's Mark of the Web onto extracted files, and
@@ -136,7 +136,7 @@ impl<'a> ExtractDirOptions<'a> {
     }
 }
 
-/// What [`Archive::extract_to_dir`] or [`extract_volumes_to_dir`] wrote.
+/// What [`ParsedFile::extract_to_dir`] or [`extract_volumes_to_dir`] wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExtractedDir {
@@ -175,7 +175,7 @@ pub enum MetadataKind {
     Mode,
 }
 
-/// A link [`Archive::extract_to_dir`] left out because it could lead outside
+/// A link [`ParsedFile::extract_to_dir`] left out because it could lead outside
 /// the directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -186,7 +186,7 @@ pub struct SkippedLink {
     pub target: Vec<u8>,
 }
 
-impl Archive {
+impl ParsedFile {
     /// Extracts every member into `dir`, creating it if it is missing.
     ///
     /// ```no_run
@@ -238,7 +238,7 @@ impl Archive {
 }
 
 /// Extracts every member of a volume set into `dir`, as
-/// [`Archive::extract_to_dir`] does. `volumes` are in order, starting with
+/// [`ParsedFile::extract_to_dir`] does. `volumes` are in order, starting with
 /// the first.
 ///
 /// ```no_run
@@ -252,7 +252,7 @@ impl Archive {
 /// # }
 /// ```
 pub fn extract_volumes_to_dir(
-    volumes: &[Archive],
+    volumes: &[ParsedFile],
     dir: impl AsRef<Path>,
     options: &ExtractDirOptions<'_>,
 ) -> Result<ExtractedDir> {
@@ -267,9 +267,9 @@ pub fn extract_volumes_to_dir(
 /// The members of a volume set that are left to extract, the others being in place already.
 #[cfg(any(unix, windows))]
 pub(crate) struct RestOfSet<'a> {
-    pub volumes: &'a [Archive],
+    pub volumes: &'a [ParsedFile],
     /// The volumes after `volumes`, into which the last of `runs` goes on.
-    pub arriving: &'a mut (dyn Iterator<Item = Result<Archive>> + Send),
+    pub arriving: &'a mut (dyn Iterator<Item = Result<ParsedFile>> + Send),
     pub runs: &'a [crate::volume_extract::VolumeSelection],
     /// The members in place already, by stored path.
     pub made: Vec<(PathBuf, PathBuf)>,
@@ -331,7 +331,7 @@ impl RestOfSet<'_> {
 
 fn extract_into(
     dir: &Path,
-    source: &Archive,
+    source: &ParsedFile,
     options: &ExtractDirOptions<'_>,
     extract: impl FnOnce(ArchiveReadOptions<'_>, &Mutex<DirExtraction<'_>>) -> Result<()>,
 ) -> Result<ExtractedDir> {

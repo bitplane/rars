@@ -8,7 +8,7 @@ use std::path::PathBuf;
 /// Bare WebAssembly rejects this disk policy; it never substitutes RAM storage.
 ///
 /// ```no_run
-/// # fn extract(archive: &rars::Archive) -> rars::Result<()> {
+/// # fn extract(archive: &rars::ParsedFile) -> rars::Result<()> {
 /// let scratch = rars::Rar50Scratch::new("/path/to/private/scratch", 4 * 1024 * 1024 * 1024)
 ///     .with_filter_memory_limit(8 * 1024 * 1024);
 /// let options = rars::ArchiveReadOptions::new()

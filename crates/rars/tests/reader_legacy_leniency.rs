@@ -11,7 +11,7 @@ use fixtures::fixture;
 use sinks::SyncCapture;
 
 use rars::crc32::crc32;
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder, Error, TruncatedBlock};
+use rars::{ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile, TruncatedBlock};
 use std::sync::{Arc, Mutex};
 
 fn members() -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -34,7 +34,7 @@ fn build(builder: Builder) -> Vec<u8> {
 }
 
 /// Tests every member, then extracts each one by name.
-fn verified(archive: &Archive) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+fn verified(archive: &ParsedFile) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     archive.test(None)?;
     let entries = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&entries);
@@ -103,7 +103,7 @@ fn rar29_lz_members_may_end_in_whole_zero_bytes() {
     );
 
     // A set bit in the padding is more stream, not padding.
-    let rars::Archive::Rar15To40(parsed) = &archive else {
+    let rars::ParsedFile::Rar15To40(parsed) = &archive else {
         panic!("RAR 2.9 archive");
     };
     let last_padding_byte = parsed.files().next().unwrap().packed_range.end - 1;
@@ -228,7 +228,7 @@ fn a_cut_after_every_member_says_whether_it_can_have_lost_one() {
         .archive_metadata(None, false, true)
         .unwrap();
     let with_qo = build(builder);
-    let rars::Archive::Rar50Plus(whole) = ArchiveReader::read(&with_qo).unwrap() else {
+    let rars::ParsedFile::Rar50Plus(whole) = ArchiveReader::read(&with_qo).unwrap() else {
         panic!("RAR 5 archive");
     };
     let qo = whole

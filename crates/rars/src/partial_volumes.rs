@@ -1,6 +1,6 @@
 //! Reading what survives of a volume set with volumes missing.
 
-use crate::{Archive, ArchiveMemberRef};
+use crate::{ArchiveMemberRef, ParsedFile};
 
 /// Which ends of a split member lie in volumes that were not given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub struct IncompleteMember {
 /// member before it (a different method, encryption or known size) is taken
 /// as a break in the set: the member before it is missing its end, and the
 /// continuation its start. Archives that are not volumes are left alone.
-pub fn drop_incomplete_members(volumes: &mut [Archive]) -> Vec<IncompleteMember> {
+pub fn drop_incomplete_members(volumes: &mut [ParsedFile]) -> Vec<IncompleteMember> {
     let mut incomplete = Vec::new();
     let mut drops = Vec::new();
     let mut running: Option<Chain> = None;
@@ -81,7 +81,7 @@ pub fn drop_incomplete_members(volumes: &mut [Archive]) -> Vec<IncompleteMember>
 /// volume before, and returns whether that member goes on into the next volume.
 /// For a set read from a later volume, as its volumes arrive: while this returns
 /// true, the next volume starts with more of the same member.
-pub fn drop_leading_fragment(volume: &mut Archive) -> bool {
+pub fn drop_leading_fragment(volume: &mut ParsedFile) -> bool {
     let (Some(first), _) = split_ends(volume) else {
         return false;
     };
@@ -192,7 +192,7 @@ impl Chain {
 
 /// A volume's first file if it continues a member, and its last if that runs on.
 /// A lone file that does both is returned as the first.
-fn split_ends(volume: &Archive) -> (Option<Fragment>, Option<Fragment>) {
+fn split_ends(volume: &ParsedFile) -> (Option<Fragment>, Option<Fragment>) {
     if !volume.is_volume() {
         return (None, None);
     }
@@ -220,7 +220,7 @@ fn edges(mut files: impl Iterator<Item = Fragment>) -> Option<(Fragment, Option<
     Some((first, files.last()))
 }
 
-fn remove_file(volume: &mut Archive, end: End) {
+fn remove_file(volume: &mut ParsedFile, end: End) {
     fn position<T>(items: &[T], is_file: impl Fn(&T) -> bool, end: End) -> Option<usize> {
         match end {
             End::First => items.iter().position(is_file),
@@ -228,19 +228,19 @@ fn remove_file(volume: &mut Archive, end: End) {
         }
     }
     match volume {
-        Archive::Rar13(archive) => {
+        ParsedFile::Rar13(archive) => {
             if let Some(index) = position(&archive.entries, |_| true, end) {
                 archive.entries.remove(index);
             }
         }
-        Archive::Rar15To40(archive) => {
+        ParsedFile::Rar15To40(archive) => {
             let is_file =
                 |block: &crate::rar15_40::Block| matches!(block, crate::rar15_40::Block::File(_));
             if let Some(index) = position(&archive.blocks, is_file, end) {
                 archive.blocks.remove(index);
             }
         }
-        Archive::Rar50Plus(archive) => {
+        ParsedFile::Rar50Plus(archive) => {
             let is_file =
                 |block: &crate::rar50::Block| matches!(block, crate::rar50::Block::File(_));
             if let Some(index) = position(&archive.blocks, is_file, end) {

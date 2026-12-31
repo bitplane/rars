@@ -98,7 +98,7 @@ pub fn is_legacy_symlink_member(meta: &crate::ArchiveMemberMeta) -> bool {
         })
 }
 
-/// Extracts a RAR 5 archive as [`crate::Archive::extract_with_links`] does,
+/// Extracts a RAR 5 archive as [`crate::ParsedFile::extract_with_links`] does,
 /// except that outputs are `Send`: a member's output can be written and closed
 /// on a worker thread, and members after it opened before it is verified.
 ///
@@ -144,7 +144,7 @@ pub type Select<'a> = dyn Fn(usize, &crate::ArchiveMember) -> bool + 'a;
 
 /// [`extract_rar50_settled_with_links`] for every family, so outputs need only the settle protocol; under salvage a member settles once the handler has answered.
 pub fn extract_settled<F, L, S>(
-    archive: &crate::Archive,
+    archive: &crate::ParsedFile,
     options: crate::ArchiveReadOptions<'_>,
     select: Option<&Select<'_>>,
     open: F,
@@ -304,7 +304,7 @@ impl<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>> Settling<S> {
 
 /// Extracts what `select` chooses, skipping the rest.
 fn extract_selected(
-    archive: &crate::Archive,
+    archive: &crate::ParsedFile,
     read: crate::ArchiveReadOptions<'_>,
     select: &Select<'_>,
     open: &mut dyn FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>>,

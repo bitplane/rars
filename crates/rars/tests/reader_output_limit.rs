@@ -7,7 +7,7 @@ use crate::sinks;
 use data::xorshift;
 use sinks::Capture;
 
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder};
+use rars::{ArchiveReader, ArchiveVersion, Builder, ParsedFile};
 
 fn archive(size: usize) -> rars::rar50::Archive {
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
@@ -15,7 +15,7 @@ fn archive(size: usize) -> rars::rar50::Archive {
         .add_bytes(b"file".to_vec(), vec![42; size], None, None)
         .unwrap();
     match ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap() {
-        Archive::Rar50Plus(a) => a,
+        ParsedFile::Rar50Plus(a) => a,
         _ => unreachable!(),
     }
 }
@@ -136,7 +136,7 @@ fn split_limit_uses_final_size_and_preserves_early_unknown_placeholders() {
             .collect();
         assert!(volumes.len() > 1);
         for a in &mut volumes {
-            if let Archive::Rar50Plus(a) = a {
+            if let ParsedFile::Rar50Plus(a) = a {
                 for b in &mut a.blocks {
                     if let rars::rar50::Block::File(f) = b {
                         if f.is_split_after() {
@@ -164,7 +164,7 @@ fn split_limit_uses_final_size_and_preserves_early_unknown_placeholders() {
                 assert_eq!(*data.borrow(), vec![42; 2048]);
             }
         }
-        if let Archive::Rar50Plus(a) = volumes.last_mut().unwrap() {
+        if let ParsedFile::Rar50Plus(a) = volumes.last_mut().unwrap() {
             for b in &mut a.blocks {
                 if let rars::rar50::Block::File(f) = b {
                     f.file_flags |= 0x8;
@@ -313,7 +313,7 @@ fn actual_stored_output_is_guarded_when_legacy_header_understates_size() {
                 .add_bytes(b"file".to_vec(), vec![42; 64], None, None)
                 .unwrap();
             let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            if let Archive::Rar13(a) = &mut archive {
+            if let ParsedFile::Rar13(a) = &mut archive {
                 a.entries[1].header.unp_size = 16;
             }
             let data = Rc::new(RefCell::new(Vec::new()));
@@ -400,15 +400,15 @@ fn split_runtime_guard_and_sink_errors_keep_their_identity() {
             // Deliberately corrupt the final integrity record: a sink refusal must
             // not be replaced with that unrelated checksum diagnostic.
             match volumes.last_mut().unwrap() {
-                Archive::Rar13(a) => a.entries.last_mut().unwrap().header.file_crc ^= 1,
-                Archive::Rar15To40(a) => {
+                ParsedFile::Rar13(a) => a.entries.last_mut().unwrap().header.file_crc ^= 1,
+                ParsedFile::Rar15To40(a) => {
                     for b in &mut a.blocks {
                         if let rars::rar15_40::Block::File(f) = b {
                             f.file_crc ^= 1;
                         }
                     }
                 }
-                Archive::Rar50Plus(a) => {
+                ParsedFile::Rar50Plus(a) => {
                     for b in &mut a.blocks {
                         if let rars::rar50::Block::File(f) = b {
                             f.data_crc32 = Some(0);
@@ -430,8 +430,8 @@ fn split_runtime_guard_and_sink_errors_keep_their_identity() {
             // These stored families copy chained data even if the final header lies.
             if format != ArchiveVersion::Rar29 {
                 match volumes.last_mut().unwrap() {
-                    Archive::Rar13(a) => a.entries.last_mut().unwrap().header.unp_size = 16,
-                    Archive::Rar50Plus(a) => {
+                    ParsedFile::Rar13(a) => a.entries.last_mut().unwrap().header.unp_size = 16,
+                    ParsedFile::Rar50Plus(a) => {
                         for b in &mut a.blocks {
                             if let rars::rar50::Block::File(f) = b {
                                 f.unpacked_size = 16;
@@ -617,7 +617,7 @@ fn typed_parallel_calls_admit_total_before_later_payload_errors() {
         let mut opened = 0;
         let options = ArchiveReadOptions::new().with_max_total_output_bytes(63);
         let err = match &mut a {
-            Archive::Rar15To40(a) => {
+            ParsedFile::Rar15To40(a) => {
                 for b in &mut a.blocks {
                     if let rars::rar15_40::Block::File(f) = b {
                         if f.name == b"second" {
@@ -631,7 +631,7 @@ fn typed_parallel_calls_admit_total_before_later_payload_errors() {
                 })
                 .unwrap_err()
             }
-            Archive::Rar50Plus(a) => {
+            ParsedFile::Rar50Plus(a) => {
                 for b in &mut a.blocks {
                     if let rars::rar50::Block::File(f) = b {
                         if f.name == b"second" {
@@ -781,7 +781,7 @@ fn total_admission_precedes_compressed_payload_decryption_including_split_stream
             .add_bytes(b"file".to_vec(), payload.clone(), None, None)
             .unwrap();
         let a = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        if let Archive::Rar50Plus(a) = &a {
+        if let ParsedFile::Rar50Plus(a) = &a {
             assert!(!a.files().next().unwrap().is_stored());
         }
         let volumes: Vec<_> = builder
@@ -850,11 +850,11 @@ fn zero_total_allows_empty_archives() {
             .unwrap();
         let mut a = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
         match &mut a {
-            Archive::Rar13(a) => a.entries.clear(),
-            Archive::Rar15To40(a) => a
+            ParsedFile::Rar13(a) => a.entries.clear(),
+            ParsedFile::Rar15To40(a) => a
                 .blocks
                 .retain(|b| !matches!(b, rars::rar15_40::Block::File(_))),
-            Archive::Rar50Plus(a) => a
+            ParsedFile::Rar50Plus(a) => a
                 .blocks
                 .retain(|b| !matches!(b, rars::rar50::Block::File(_))),
             _ => unreachable!(),

@@ -976,7 +976,7 @@ pub(crate) fn parallel<F: Sequential>(
     )
 }
 
-/// One family's extraction drivers, reached through [`crate::Archive::drivers`]
+/// One family's extraction drivers, reached through [`crate::ParsedFile::drivers`]
 /// with members' details in the form every family shares.
 pub(crate) trait ReadFamily {
     /// Every member in archive order; `selector` can supply writers, skip and stop.
@@ -1009,7 +1009,7 @@ pub(crate) trait ReadFamily {
     /// [`crate::volume_extract::extract`] over this volume and `later` ones of the same family.
     fn volumes(
         &self,
-        later: &mut (dyn Iterator<Item = Result<crate::Archive>> + Send + '_),
+        later: &mut (dyn Iterator<Item = Result<crate::ParsedFile>> + Send + '_),
         options: crate::ArchiveReadOptions<'_>,
         open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
         links: Links<'_>,
@@ -1081,7 +1081,7 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
 
     fn volumes(
         &self,
-        later: &mut (dyn Iterator<Item = Result<crate::Archive>> + Send + '_),
+        later: &mut (dyn Iterator<Item = Result<crate::ParsedFile>> + Send + '_),
         options: crate::ArchiveReadOptions<'_>,
         open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
         links: Links<'_>,

@@ -167,8 +167,8 @@ impl Drop for StopOnDrop {
 }
 
 pub(super) fn run<T>(
-    archive: &Archive,
-    later_volumes: &[Archive],
+    archive: &ParsedFile,
+    later_volumes: &[ParsedFile],
     indices: &[usize],
     options: ArchiveReadOptions<'_>,
     staging: &RewriteStaging,

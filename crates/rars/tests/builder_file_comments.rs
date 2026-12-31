@@ -1,7 +1,7 @@
 #![cfg(feature = "write")]
 
 use rars::{
-    Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind,
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile,
     ReadCancellation,
 };
 
@@ -18,7 +18,7 @@ fn recovery_service_does_not_change_rar5_member_comments() {
         .set_file_comment(b"file", Some(b"note".to_vec()))
         .unwrap();
     let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let Archive::Rar50Plus(ref rar50) = archive else {
+    let ParsedFile::Rar50Plus(ref rar50) = archive else {
         unreachable!()
     };
     assert!(rar50.blocks.iter().any(
@@ -41,7 +41,7 @@ fn rar5_comment_before_first_file_belongs_to_archive() {
         .set_file_comment(b"file", Some(b"note".to_vec()))
         .unwrap();
     let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let Archive::Rar50Plus(ref mut rar50) = archive else {
+    let ParsedFile::Rar50Plus(ref mut rar50) = archive else {
         unreachable!()
     };
     assert!(matches!(rar50.blocks[1], rars::rar50::Block::File(_)));
@@ -211,7 +211,7 @@ fn preflight_accepts_attached_comments_but_rejects_duplicates_and_read_checks_in
         archive.member_comments(None).unwrap(),
         [Some(b"directory".to_vec()), Some(b"file note".to_vec())]
     );
-    let Archive::Rar50Plus(a) = &mut archive else {
+    let ParsedFile::Rar50Plus(a) = &mut archive else {
         unreachable!()
     };
     let at = a
@@ -228,7 +228,7 @@ fn preflight_accepts_attached_comments_but_rejects_duplicates_and_read_checks_in
         archive.member_comment_at(1, None).unwrap_err().kind(),
         ErrorKind::ChecksumMismatch
     );
-    let Archive::Rar50Plus(a) = &mut archive else {
+    let ParsedFile::Rar50Plus(a) = &mut archive else {
         unreachable!()
     };
     a.blocks[at] = original.clone();
@@ -282,7 +282,7 @@ fn legacy_archive_comment_encryption_is_independent_of_member_passwords() {
         );
         assert!(output.comment(None).is_err());
         assert!(!output.members().next().unwrap().meta.is_encrypted);
-        if let Archive::Rar15To40(archive) = output {
+        if let ParsedFile::Rar15To40(archive) = output {
             assert_eq!(archive.main.has_encrypted_headers(), encrypted_headers);
             assert!(archive
                 .new_subs()

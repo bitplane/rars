@@ -1,6 +1,8 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rars::rar50::{ArchiveEntry, FilterPolicy, Rar50Writer, WriterOptions};
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, FeatureSet};
+use rars::{
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, ParsedFile,
+};
 use std::{cell::OnceCell, hint::black_box, sync::Arc, time::Duration};
 
 const MEMBER_SIZE: usize = 2 * 1024 * 1024;
@@ -30,7 +32,7 @@ fn mixed_payload() -> Vec<u8> {
     data
 }
 
-fn fixture(name: &str, data: Vec<u8>) -> Archive {
+fn fixture(name: &str, data: Vec<u8>) -> ParsedFile {
     let source = EntrySource::from_bytes(Arc::<[u8]>::from(data.clone()));
     let bytes = Rar50Writer::new(
         WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())

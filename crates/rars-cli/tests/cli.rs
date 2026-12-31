@@ -276,11 +276,11 @@ fn salvage_fixture(
     }
     builder.write_to_path(path, None).unwrap();
     let ranges = match rars::ArchiveReader::read_path(path).unwrap() {
-        rars::Archive::Rar15To40(archive) => archive
+        rars::ParsedFile::Rar15To40(archive) => archive
             .files()
             .map(|file| file.packed_range.clone())
             .collect(),
-        rars::Archive::Rar50Plus(archive) => archive
+        rars::ParsedFile::Rar50Plus(archive) => archive
             .files()
             .map(|file| file.block.data_range.clone())
             .collect(),
@@ -370,11 +370,11 @@ fn keep_broken_fixture(
     }
     builder.write_to_path(path, None).unwrap();
     let ranges = match rars::ArchiveReader::read_path(path).unwrap() {
-        rars::Archive::Rar15To40(archive) => archive
+        rars::ParsedFile::Rar15To40(archive) => archive
             .files()
             .map(|file| file.packed_range.clone())
             .collect(),
-        rars::Archive::Rar50Plus(archive) => archive
+        rars::ParsedFile::Rar50Plus(archive) => archive
             .files()
             .map(|file| file.block.data_range.clone())
             .collect(),
@@ -670,7 +670,7 @@ fn rar50_file_fields(header: &[u8]) -> Rar50FileFields {
 /// Rewrites the header of RAR 5 member `index` with `edit`, which gets the
 /// header after its size field, and reseals it.
 fn edit_rar50_header(path: &Path, index: usize, edit: impl FnOnce(&mut Vec<u8>)) {
-    let rars::Archive::Rar50Plus(archive) = rars::ArchiveReader::read_path(path).unwrap() else {
+    let rars::ParsedFile::Rar50Plus(archive) = rars::ArchiveReader::read_path(path).unwrap() else {
         unreachable!("a RAR 5 archive");
     };
     let offset = archive.files().nth(index).unwrap().block.offset;
@@ -691,13 +691,13 @@ fn edit_rar50_header(path: &Path, index: usize, edit: impl FnOnce(&mut Vec<u8>))
 
 fn forget_declared_size(path: &Path) {
     let offset = match rars::ArchiveReader::read_path(path).unwrap() {
-        rars::Archive::Rar50Plus(_) => {
+        rars::ParsedFile::Rar50Plus(_) => {
             return edit_rar50_header(path, 0, |header| {
                 let file_flags = rar50_file_fields(header).unpacked_size.start - 1;
                 header[file_flags] |= 0x08;
             });
         }
-        rars::Archive::Rar15To40(archive) => archive.files().next().unwrap().block.offset,
+        rars::ParsedFile::Rar15To40(archive) => archive.files().next().unwrap().block.offset,
         _ => unreachable!("only RAR 2.9 and 5 are written here"),
     };
     // Both size words are all ones, and the high ones take eight bytes more.
@@ -712,7 +712,7 @@ fn forget_declared_size(path: &Path) {
 /// Raises member `index`'s declared size by `delta`, in either family.
 fn raise_declared_size(path: &Path, index: usize, delta: u64) {
     match rars::ArchiveReader::read_path(path).unwrap() {
-        rars::Archive::Rar50Plus(_) => edit_rar50_header(path, index, |header| {
+        rars::ParsedFile::Rar50Plus(_) => edit_rar50_header(path, index, |header| {
             let fields = rar50_file_fields(header);
             let mut at = fields.unpacked_size.start;
             let size = read_rar50_vint(header, &mut at);
@@ -800,11 +800,11 @@ fn test_fails_on_a_damaged_archive_comment() {
         assert!(output.status.success(), "{version:?}: {}", stderr(&output));
 
         let comment_data = match rars::ArchiveReader::read_path(&path).unwrap() {
-            rars::Archive::Rar15To40(archive) => archive
+            rars::ParsedFile::Rar15To40(archive) => archive
                 .new_subs()
                 .find(|sub| sub.kind == rar15_40::NewSubKind::ArchiveComment)
                 .map(|sub| sub.file.packed_range.clone()),
-            rars::Archive::Rar50Plus(archive) => {
+            rars::ParsedFile::Rar50Plus(archive) => {
                 archive.blocks.iter().find_map(|block| match block {
                     rars::rar50::Block::Service(service) if service.name == b"CMT" => {
                         Some(service.block.data_range.clone())
@@ -1025,7 +1025,7 @@ fn test_checks_the_data_area_of_a_redirection() {
         assert!(stdout(&output).contains("OK m1.txt\n"), "solid={solid}");
 
         let data = match rars::ArchiveReader::read_path(&path).unwrap() {
-            rars::Archive::Rar50Plus(archive) => {
+            rars::ParsedFile::Rar50Plus(archive) => {
                 let file = archive.files().nth(1).unwrap();
                 assert!(file.redirection.is_some(), "solid={solid}");
                 file.block.data_range.clone()
@@ -1080,11 +1080,11 @@ fn a_damaged_member_in_a_volume_set_is_reported_and_the_others_read() {
             .iter()
             .find_map(|volume| {
                 let whole = match rars::ArchiveReader::read_path(volume).unwrap() {
-                    rars::Archive::Rar15To40(archive) => archive
+                    rars::ParsedFile::Rar15To40(archive) => archive
                         .files()
                         .find(|file| !file.is_split_before() && !file.is_split_after())
                         .map(|file| (file.name.clone(), file.packed_range.clone())),
-                    rars::Archive::Rar50Plus(archive) => archive
+                    rars::ParsedFile::Rar50Plus(archive) => archive
                         .files()
                         .find(|file| !file.is_split_before() && !file.is_split_after())
                         .map(|file| (file.name.clone(), file.block.data_range.clone())),

@@ -1,6 +1,6 @@
 use crate::cli::ProgressMode;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use rars::{Archive, WriteOperation, WriteProgress, WriteProgressEvent};
+use rars::{ParsedFile, WriteOperation, WriteProgress, WriteProgressEvent};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -234,13 +234,13 @@ impl ReadProgress {
     }
 
     /// Starts on the members of `archives`, one archive or a set's volumes.
-    pub(crate) fn begin(&self, verb: &'static str, archives: &[Archive]) {
+    pub(crate) fn begin(&self, verb: &'static str, archives: &[ParsedFile]) {
         if self.hidden() {
             return;
         }
         let mut members = Vec::new();
         let mut total = 0u64;
-        for member in archives.iter().flat_map(Archive::members) {
+        for member in archives.iter().flat_map(ParsedFile::members) {
             // Only a split member's last part is sure to record its whole size.
             if member.meta.is_split_after {
                 continue;
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(progress.plain.0.lock().unwrap().last_percent, 100);
     }
 
-    fn read_progress(archive: &Archive) -> Arc<ReadProgress> {
+    fn read_progress(archive: &ParsedFile) -> Arc<ReadProgress> {
         let mut cli = CliProgress::new(ProgressMode::Never);
         cli.mode = RenderMode::Terminal;
         let progress = Arc::new(ReadProgress {

@@ -520,20 +520,20 @@ pub fn decoded_name(
 
 #[cfg(not(feature = "cjk-names"))]
 pub(crate) fn detect_legacy_name_encoding<'a>(
-    _archives: impl Iterator<Item = &'a crate::Archive> + Clone,
+    _archives: impl Iterator<Item = &'a crate::ParsedFile> + Clone,
 ) -> Option<LegacyNameEncoding> {
     None
 }
 
 #[cfg(feature = "cjk-names")]
 pub(crate) fn detect_legacy_name_encoding<'a>(
-    archives: impl Iterator<Item = &'a crate::Archive> + Clone,
+    archives: impl Iterator<Item = &'a crate::ParsedFile> + Clone,
 ) -> Option<LegacyNameEncoding> {
     use encoding_rs::*;
     use LegacyNameEncoding::*;
 
     let mut names = archives
-        .flat_map(crate::Archive::member_refs)
+        .flat_map(crate::ParsedFile::member_refs)
         .filter(|member| !member.name_is_unicode())
         .map(crate::ArchiveMemberRef::name_bytes);
     let mut non_ascii = names.clone().filter(|name| !name.is_ascii());

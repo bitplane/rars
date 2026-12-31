@@ -11,8 +11,8 @@ use vint::read_vint;
 
 use rars::rar15_40::{write_compressed_archive, FileEntry, Rar29Method, WriterOptions};
 use rars::{
-    Archive, ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
-    ExtractionErrorAction, FeatureSet, TruncatedBlock,
+    ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
+    ExtractionErrorAction, FeatureSet, ParsedFile, TruncatedBlock,
 };
 #[cfg(feature = "encryption")]
 use rars::{ErrorKind, HeaderDamageKind};
@@ -63,18 +63,18 @@ fn build(version: ArchiveVersion, solid: bool) -> Vec<u8> {
 }
 
 /// Each member's packed data in the file.
-fn data_ranges(archive: &Archive) -> Vec<Range<usize>> {
+fn data_ranges(archive: &ParsedFile) -> Vec<Range<usize>> {
     match archive {
-        Archive::Rar13(archive) => archive
+        ParsedFile::Rar13(archive) => archive
             .entries
             .iter()
             .map(|entry| entry.packed_range.clone())
             .collect(),
-        Archive::Rar15To40(archive) => archive
+        ParsedFile::Rar15To40(archive) => archive
             .files()
             .map(|file| file.packed_range.clone())
             .collect(),
-        Archive::Rar50Plus(archive) => archive
+        ParsedFile::Rar50Plus(archive) => archive
             .files()
             .map(|file| file.block.data_range.clone())
             .collect(),
@@ -99,7 +99,7 @@ impl Failures {
 
 /// Extracts every member as the CLI does, returning each output by name.
 fn extract(
-    archive: &Archive,
+    archive: &ParsedFile,
     options: ArchiveReadOptions<'_>,
 ) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let outputs = Mutex::new(Vec::new());
@@ -124,7 +124,7 @@ fn extract(
 }
 
 /// Tests every member as the CLI does, returning the names called back.
-fn test(archive: &Archive, options: ArchiveReadOptions<'_>) -> rars::Result<Vec<Vec<u8>>> {
+fn test(archive: &ParsedFile, options: ArchiveReadOptions<'_>) -> rars::Result<Vec<Vec<u8>>> {
     let mut tested = Vec::new();
     archive.test_with_options_and_callback(options, |meta| {
         tested.push(meta.name.clone());
@@ -278,7 +278,7 @@ fn build_header_encrypted(version: ArchiveVersion) -> Vec<u8> {
 fn encrypted_header_starts(bytes: &[u8]) -> Vec<usize> {
     let options = ArchiveReadOptions::with_password(b"password");
     match ArchiveReader::read_with_options(bytes, options).unwrap() {
-        Archive::Rar15To40(archive) => archive
+        ParsedFile::Rar15To40(archive) => archive
             .blocks
             .iter()
             .filter_map(|block| match block {
@@ -287,7 +287,7 @@ fn encrypted_header_starts(bytes: &[u8]) -> Vec<usize> {
                 _ => None,
             })
             .collect(),
-        Archive::Rar50Plus(archive) => archive
+        ParsedFile::Rar50Plus(archive) => archive
             .blocks
             .iter()
             .filter_map(|block| match block {
@@ -306,7 +306,7 @@ fn read_both(
     bytes: &[u8],
     path: &std::path::Path,
     options: ArchiveReadOptions<'_>,
-) -> [rars::Result<Archive>; 2] {
+) -> [rars::Result<ParsedFile>; 2] {
     std::fs::write(path, bytes).unwrap();
     [
         ArchiveReader::read_with_options(bytes, options),
@@ -531,8 +531,8 @@ fn build_rar29(method: Rar29Method) -> Vec<u8> {
 /// header.
 fn shift_declared_size(bytes: &mut [u8], index: usize, delta: i64) {
     let archive = match ArchiveReader::read(bytes).unwrap() {
-        Archive::Rar15To40(archive) => archive,
-        Archive::Rar50Plus(archive) => {
+        ParsedFile::Rar15To40(archive) => archive,
+        ParsedFile::Rar50Plus(archive) => {
             let file = archive.files().nth(index).unwrap();
             return shift_rar50_declared_size(bytes, &file.block, delta);
         }
@@ -576,7 +576,7 @@ fn reseal_rar50(bytes: &mut [u8], block: &rars::rar50::BlockHeader) {
 /// leaves its data intact.
 fn spoil_split_crc(volumes: &mut [Vec<u8>], name: &[u8]) {
     let last = volumes.iter_mut().rev().find_map(|bytes| {
-        let Archive::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
+        let ParsedFile::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
             unreachable!("a RAR 5 volume");
         };
         let file = archive.files().find(|file| file.name == name)?.clone();
@@ -607,7 +607,7 @@ fn a_failed_split_member_leaves_its_history_to_the_solid_members_after_it() {
     }
     let mut volumes = volumes.build_volumes(None).unwrap();
     spoil_split_crc(&mut volumes, b"m1.txt");
-    let volumes: Vec<Archive> = volumes
+    let volumes: Vec<ParsedFile> = volumes
         .into_iter()
         .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
         .collect();
@@ -629,7 +629,7 @@ fn a_failed_split_member_leaves_its_history_to_the_solid_members_after_it() {
 /// way every other member is read whole.
 fn check_shifted_member_two(
     case: &str,
-    archive: &Archive,
+    archive: &ParsedFile,
     expected: &[(Vec<u8>, Vec<u8>)],
     delta: i64,
 ) {
@@ -838,7 +838,7 @@ fn strict_sizes_report_a_member_whose_stream_ends_before_its_declared_size() {
 
 /// Takes the CRC32 field out of RAR 5 member `index`'s header.
 fn strip_rar50_crc(bytes: &mut Vec<u8>, index: usize) {
-    let Archive::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
+    let ParsedFile::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
         unreachable!("a RAR 5 archive");
     };
     let file = archive.files().nth(index).unwrap();
@@ -885,7 +885,7 @@ fn a_split_member_that_ends_before_its_declared_size_is_weighed_as_a_whole_one_i
                     strip_rar50_crc(bytes, 0);
                 }
             }
-            let volumes: Vec<Archive> = volumes
+            let volumes: Vec<ParsedFile> = volumes
                 .into_iter()
                 .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
                 .collect();
@@ -937,7 +937,7 @@ fn short_in_one_archive(data: &[u8]) -> Error {
 
 /// Six stored RAR 5 members, every other one encrypted with `other`.
 #[cfg(feature = "encryption")]
-fn two_passwords(volume_size: Option<usize>) -> Vec<Archive> {
+fn two_passwords(volume_size: Option<usize>) -> Vec<ParsedFile> {
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
         .password(Some(b"mine".to_vec()))

@@ -1,9 +1,9 @@
 //! Conservative preflight for the currently supported rewrite model.
 
-use crate::{Archive, ArchiveMemberMeta, AttrSource};
+use crate::{ArchiveMemberMeta, AttrSource, ParsedFile};
 use std::collections::HashSet;
 
-impl Archive {
+impl ParsedFile {
     /// Decodes comments in member order with one metadata traversal. Like
     /// `member_comment_at`, this does not retain resource limits from parsing.
     pub fn member_comments(&self, password: Option<&[u8]>) -> crate::Result<Vec<Option<Vec<u8>>>> {
@@ -19,7 +19,7 @@ impl Archive {
     ) -> crate::Result<Vec<Option<Vec<u8>>>> {
         options.check_cancelled()?;
         match self {
-            Archive::Rar13(a) => a
+            ParsedFile::Rar13(a) => a
                 .entries
                 .iter()
                 .map(|entry| {
@@ -31,11 +31,11 @@ impl Archive {
                     Ok(comment)
                 })
                 .collect(),
-            Archive::Rar15To40(a) => a
+            ParsedFile::Rar15To40(a) => a
                 .files()
                 .map(|file| file.file_comment_with_options(options))
                 .collect(),
-            Archive::Rar50Plus(a) => {
+            ParsedFile::Rar50Plus(a) => {
                 let mut comments: Vec<Option<&crate::rar50::FileHeader>> = Vec::new();
                 for block in &a.blocks {
                     match block {
@@ -94,7 +94,7 @@ impl Archive {
     ) -> crate::Result<Option<Vec<u8>>> {
         options.check_cancelled()?;
         match self {
-            Archive::Rar13(a) => {
+            ParsedFile::Rar13(a) => {
                 let comment = a
                     .entries
                     .get(index)
@@ -106,12 +106,12 @@ impl Archive {
                 }
                 Ok(comment)
             }
-            Archive::Rar15To40(a) => a
+            ParsedFile::Rar15To40(a) => a
                 .files()
                 .nth(index)
                 .ok_or(crate::Error::EntryNotFound)?
                 .file_comment_with_options(options),
-            Archive::Rar50Plus(a) => {
+            ParsedFile::Rar50Plus(a) => {
                 let mut current = None;
                 let mut next = 0;
                 let mut found = false;
@@ -220,7 +220,7 @@ impl Archive {
         use crate::{Error, ExtractionDecision, SharedBuffer};
         use std::sync::{Arc, Mutex};
 
-        let Archive::Rar15To40(legacy) = self else {
+        let ParsedFile::Rar15To40(legacy) = self else {
             return Ok(self.members().map(|_| None).collect());
         };
         let members: Vec<_> = self.members().collect();
@@ -284,7 +284,7 @@ impl Archive {
             ));
         }
         match self {
-            Archive::Rar13(archive) => {
+            ParsedFile::Rar13(archive) => {
                 let password = if archive.entries.iter().any(|entry| entry.is_encrypted()) {
                     Some(
                         password
@@ -300,7 +300,7 @@ impl Archive {
                     .solid(archive.main.is_solid())
                     .password(password))
             }
-            Archive::Rar15To40(archive) => {
+            ParsedFile::Rar15To40(archive) => {
                 let encrypted = archive.main.has_encrypted_headers()
                     || archive.files().any(|file| file.is_encrypted())
                     || archive.new_subs().any(|sub| sub.file.is_encrypted());
@@ -341,7 +341,7 @@ impl Archive {
                     )
                     .recovery_percent(archive.rewrite_recovery_percent()))
             }
-            Archive::Rar50Plus(archive) => {
+            ParsedFile::Rar50Plus(archive) => {
                 let version = if archive
                     .files()
                     .any(|file| file.compression_info & 0x3f == 1)
@@ -428,7 +428,7 @@ impl Archive {
 
     /// Whether each member's comment payload is encrypted, in archive member order.
     pub fn member_comment_encryption(&self) -> Vec<bool> {
-        let Archive::Rar50Plus(archive) = self else {
+        let ParsedFile::Rar50Plus(archive) = self else {
             return self.members().map(|_| false).collect();
         };
         let mut encrypted = Vec::new();
@@ -501,13 +501,13 @@ impl Archive {
             }
         }
         match self {
-            Archive::Rar13(archive) => {
+            ParsedFile::Rar13(archive) => {
                 issues.extend(archive.rewrite_preservation_issues());
             }
-            Archive::Rar15To40(archive) => {
+            ParsedFile::Rar15To40(archive) => {
                 issues.extend(archive.rewrite_preservation_issues());
             }
-            Archive::Rar50Plus(archive) => {
+            ParsedFile::Rar50Plus(archive) => {
                 use crate::rar50::Block;
                 let main = &archive.main;
 

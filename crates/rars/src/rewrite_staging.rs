@@ -1,10 +1,10 @@
 //! Verified payload staging for archive rewrites.
 
-use crate::{Archive, ArchiveMember, ArchiveReadOptions, EntrySource, Error, Result};
+use crate::{ArchiveMember, ArchiveReadOptions, EntrySource, Error, ParsedFile, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Disk policy for [`Archive::stage_rewrite_sources`].
+/// Disk policy for [`ParsedFile::stage_rewrite_sources`].
 ///
 /// The directory must already exist and be trusted: private files are reopened
 /// by path. Payloads are plaintext, even for encrypted input. Cleanup on drop is
@@ -57,10 +57,10 @@ mod pipeline {
     }
 }
 
-impl Archive {
+impl ParsedFile {
     /// Set rewrites number members by this list, each counted once however many volumes it spans.
     #[doc(hidden)]
-    pub fn volume_set_members(&self, later_volumes: &[Archive]) -> Result<Vec<VolumeSetMember>> {
+    pub fn volume_set_members(&self, later_volumes: &[ParsedFile]) -> Result<Vec<VolumeSetMember>> {
         let broken = |volume: usize| Error::InVolume {
             index: volume,
             source: Box::new(Error::InvalidHeader(
@@ -109,7 +109,7 @@ impl Archive {
     #[doc(hidden)]
     pub fn with_rewrite_sources_from_volumes<T>(
         &self,
-        later_volumes: &[Archive],
+        later_volumes: &[ParsedFile],
         indices: &[usize],
         options: ArchiveReadOptions<'_>,
         staging: &RewriteStaging,
@@ -143,7 +143,7 @@ impl Archive {
     }
 
     /// Members as a rewrite numbers them: this archive's own, or the set's when it continues.
-    fn rewrite_members(&self, later_volumes: &[Archive]) -> Result<Vec<ArchiveMember>> {
+    fn rewrite_members(&self, later_volumes: &[ParsedFile]) -> Result<Vec<ArchiveMember>> {
         if later_volumes.is_empty() {
             return Ok(self.members().collect());
         }
@@ -351,8 +351,8 @@ mod native {
     }
 
     pub(super) fn stage(
-        archive: &Archive,
-        later_volumes: &[Archive],
+        archive: &ParsedFile,
+        later_volumes: &[ParsedFile],
         indices: &[usize],
         options: ArchiveReadOptions<'_>,
         staging: &RewriteStaging,

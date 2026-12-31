@@ -65,7 +65,7 @@ fn rar29(members: &[Member<'_>]) -> Vec<u8> {
 /// Each member's name and extracted data, in archive order.
 type Extracted = Vec<(Vec<u8>, Vec<u8>)>;
 
-fn extract(archive: &rars::Archive, password: Option<&[u8]>) -> rars::Result<Extracted> {
+fn extract(archive: &rars::ParsedFile, password: Option<&[u8]>) -> rars::Result<Extracted> {
     let outputs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let sink = outputs.clone();
     archive.extract_to(password, move |meta| {

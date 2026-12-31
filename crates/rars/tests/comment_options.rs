@@ -1,7 +1,7 @@
 #![cfg(feature = "write")]
 
 use rars::{
-    Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind,
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile,
     ReadCancellation,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
@@ -82,13 +82,13 @@ fn bytes(format: ArchiveVersion, comment: Option<&[u8]>, encrypted: bool) -> Vec
 
 /// Where the archive comment's data lies in a CMT service, and whether it is encrypted.
 #[cfg(feature = "encryption")]
-fn comment_service(archive: &Archive) -> (std::ops::Range<usize>, bool) {
+fn comment_service(archive: &ParsedFile) -> (std::ops::Range<usize>, bool) {
     match archive {
-        Archive::Rar15To40(archive) => archive
+        ParsedFile::Rar15To40(archive) => archive
             .new_subs()
             .find(|sub| sub.kind == rars::rar15_40::NewSubKind::ArchiveComment)
             .map(|sub| (sub.file.packed_range.clone(), sub.file.is_encrypted())),
-        Archive::Rar50Plus(archive) => archive
+        ParsedFile::Rar50Plus(archive) => archive
             .services()
             .find(|service| service.name == b"CMT")
             .map(|service| (service.block.data_range.clone(), service.encrypted)),
@@ -213,7 +213,7 @@ fn a_comment_password_wins_over_the_header_password() {
     }
 }
 
-fn assert_limits(archive: &Archive, expected: &[u8], password: Option<&[u8]>) {
+fn assert_limits(archive: &ParsedFile, expected: &[u8], password: Option<&[u8]>) {
     let defaults = ArchiveReadOptions::with_optional_password(password);
     assert_eq!(
         archive.comment(password).unwrap().as_deref(),
@@ -350,7 +350,7 @@ fn modern_comments_apply_dictionary_and_buffering_policy() {
                 .add_bytes(b"CMT".to_vec(), comment.clone(), None, None)
                 .unwrap();
             let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            if let Archive::Rar50Plus(raw) = &mut archive {
+            if let ParsedFile::Rar50Plus(raw) = &mut archive {
                 for block in &mut raw.blocks {
                     if let rars::rar50::Block::File(file) = block {
                         assert!(!file.is_stored());
@@ -391,7 +391,7 @@ fn unknown_size_modern_comments_reject_limits_before_decoding() {
         false,
     ))
     .unwrap();
-    let Archive::Rar50Plus(raw) = &mut archive else {
+    let ParsedFile::Rar50Plus(raw) = &mut archive else {
         unreachable!()
     };
     for block in &mut raw.blocks {
@@ -483,7 +483,7 @@ fn unpacked_rar13_comment_uses_the_same_output_policy() {
     let comment = b"plain legacy comment";
     let mut archive =
         ArchiveReader::read_owned(bytes(ArchiveVersion::Rar13, Some(comment), false)).unwrap();
-    if let Archive::Rar13(raw) = &mut archive {
+    if let ParsedFile::Rar13(raw) = &mut archive {
         // The writer chooses packed comments; construct the alternate plain
         // comment representation in the parsed main header.
         raw.main.flags &= !0x10;
@@ -515,7 +515,7 @@ fn filtered_comment_uses_bounded_scratch_and_cleans_up() {
     .finish()
     .unwrap();
     let mut archive = ArchiveReader::read_owned(data).unwrap();
-    if let Archive::Rar50Plus(raw) = &mut archive {
+    if let ParsedFile::Rar50Plus(raw) = &mut archive {
         for block in &mut raw.blocks {
             if let rars::rar50::Block::File(file) = block {
                 *block = rars::rar50::Block::Service(file.clone());

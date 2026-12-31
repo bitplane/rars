@@ -1,6 +1,6 @@
 //! Borrowed member traversal without copying names or format-specific records.
 
-use crate::{rar13, rar15_40, rar50, Archive, ArchiveMember, Result};
+use crate::{rar13, rar15_40, rar50, ArchiveMember, ParsedFile, Result};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -138,7 +138,7 @@ impl<'a> ArchiveMemberRef<'a> {
     }
 }
 
-/// Lazy borrowed traversal returned by [`Archive::member_refs`].
+/// Lazy borrowed traversal returned by [`ParsedFile::member_refs`].
 #[derive(Debug, Clone)]
 pub struct ArchiveMemberRefs<'a> {
     inner: MemberRefsInner<'a>,
@@ -152,11 +152,11 @@ enum MemberRefsInner<'a> {
 }
 
 impl<'a> ArchiveMemberRefs<'a> {
-    pub(crate) fn new(archive: &'a Archive) -> Self {
+    pub(crate) fn new(archive: &'a ParsedFile) -> Self {
         let inner = match archive {
-            Archive::Rar13(archive) => MemberRefsInner::Rar13(archive.entries.iter()),
-            Archive::Rar15To40(archive) => MemberRefsInner::Rar15To40(archive.blocks.iter()),
-            Archive::Rar50Plus(archive) => MemberRefsInner::Rar50Plus(archive.blocks.iter()),
+            ParsedFile::Rar13(archive) => MemberRefsInner::Rar13(archive.entries.iter()),
+            ParsedFile::Rar15To40(archive) => MemberRefsInner::Rar15To40(archive.blocks.iter()),
+            ParsedFile::Rar50Plus(archive) => MemberRefsInner::Rar50Plus(archive.blocks.iter()),
         };
         Self { inner }
     }
@@ -200,7 +200,7 @@ struct NameIndices {
 }
 
 impl<'a> ArchiveIndex<'a> {
-    pub(crate) fn new(archive: &'a Archive) -> Self {
+    pub(crate) fn new(archive: &'a ParsedFile) -> Self {
         let members: Vec<_> = archive.member_refs().collect();
         let mut names: HashMap<&[u8], NameIndices> = HashMap::new();
         for (index, member) in members.iter().enumerate() {
@@ -233,7 +233,7 @@ impl<'a> ArchiveIndex<'a> {
         self.names.get(name).map(|indices| indices.last)
     }
 
-    /// Last payload index, matching [`Archive::read_member`] selection.
+    /// Last payload index, matching [`ParsedFile::read_member`] selection.
     /// A later directory or redirection with the same name does not hide a file.
     pub fn payload_index_of(&self, name: &[u8]) -> Option<usize> {
         self.names.get(name).and_then(|indices| indices.payload)

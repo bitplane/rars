@@ -5,8 +5,8 @@ use crate::extract_engine::{walk_selected_volumes, Arriving, VolumeSet};
 use crate::output_links::is_legacy_symlink_member;
 use crate::volume_order::VolumeOrder;
 use crate::{
-    filename, Archive, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, ArchiveVersion,
-    AttrSource, Builder, EntrySource, Error, Result, RewriteStaging,
+    filename, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, ArchiveVersion, AttrSource,
+    Builder, EntrySource, Error, ParsedFile, Result, RewriteStaging,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,21 +21,21 @@ pub struct RewritePayload {
     pub size: u64,
 }
 
-impl Archive {
+impl ParsedFile {
     /// A builder holding every member of this archive, or of the volume set it
     /// begins with `later_volumes`, with names, times, attributes, comments and
     /// links carried over, and the payloads it still needs.
     ///
     /// `preserve` keeps the source's format and settings, as
-    /// [`Archive::preserving_builder`] reads them, and each member's encryption;
-    /// callers check [`Archive::rewrite_preservation_issues`] first. Otherwise
+    /// [`ParsedFile::preserving_builder`] reads them, and each member's encryption;
+    /// callers check [`ParsedFile::rewrite_preservation_issues`] first. Otherwise
     /// the builder writes RAR 5 at level 3 and older names are decoded with
     /// `options.legacy_name_encoding`. Payloads are placeholders until
-    /// [`Archive::with_rewrite_payloads`] stages them; removing a member from
+    /// [`ParsedFile::with_rewrite_payloads`] stages them; removing a member from
     /// the builder means dropping its payload from the list too.
     pub fn rewrite_builder(
         &self,
-        later_volumes: &[Archive],
+        later_volumes: &[ParsedFile],
         options: ArchiveReadOptions<'_>,
         preserve: bool,
     ) -> Result<(Builder, Vec<RewritePayload>)> {
@@ -185,7 +185,7 @@ impl Archive {
     }
 
     /// Refuses a set with a volume missing where no member is split, which its members don't show.
-    fn check_whole_set(&self, later_volumes: &[Archive]) -> Result<()> {
+    fn check_whole_set(&self, later_volumes: &[ParsedFile]) -> Result<()> {
         let mut order = VolumeOrder::after(self);
         for (index, volume) in later_volumes.iter().enumerate() {
             order
@@ -201,7 +201,7 @@ impl Archive {
     /// The targets of the legacy symlinks among `members`, this set's, by their place there.
     fn set_symlink_targets(
         &self,
-        later_volumes: &[Archive],
+        later_volumes: &[ParsedFile],
         members: &[crate::rewrite_staging::VolumeSetMember],
         options: ArchiveReadOptions<'_>,
     ) -> Result<HashMap<usize, Vec<u8>>> {
@@ -231,7 +231,7 @@ impl Archive {
         Ok(links.into_iter().zip(targets).collect())
     }
 
-    /// As [`Archive::rewrite_builder`] with `preserve`, for this archive alone,
+    /// As [`ParsedFile::rewrite_builder`] with `preserve`, for this archive alone,
     /// but the files of a non-solid archive carry their packed data over as
     /// it is, behind headers written again, and are left out of the payloads.
     /// Adding to an archive then costs the new members, not the archive.
@@ -252,7 +252,7 @@ impl Archive {
     ) -> Result<(Builder, Vec<RewritePayload>)> {
         let (mut builder, payloads) = self.rewrite_builder(&[], options, true)?;
         let copies: Vec<Option<CopiedData>> = match self {
-            Archive::Rar50Plus(archive) => {
+            ParsedFile::Rar50Plus(archive) => {
                 let files: Vec<_> = archive.files().collect();
                 payloads
                     .iter()
@@ -267,7 +267,7 @@ impl Archive {
                     })
                     .collect::<Result<_>>()?
             }
-            Archive::Rar15To40(archive) => {
+            ParsedFile::Rar15To40(archive) => {
                 let files: Vec<_> = archive.files().collect();
                 let payload_files: Vec<_> = payloads
                     .iter()
@@ -281,7 +281,7 @@ impl Archive {
                     .map(|copied| copied.map(CopiedData::Rar15To40))
                     .collect()
             }
-            Archive::Rar13(archive) => {
+            ParsedFile::Rar13(archive) => {
                 let payload_entries: Vec<_> = payloads
                     .iter()
                     .filter_map(|payload| archive.entries.get(payload.index))
@@ -311,7 +311,7 @@ impl Archive {
     #[allow(clippy::too_many_arguments)] // The staging call's own, plus the builder.
     pub fn with_rewrite_payloads<T>(
         &self,
-        later_volumes: &[Archive],
+        later_volumes: &[ParsedFile],
         payloads: &[RewritePayload],
         options: ArchiveReadOptions<'_>,
         staging: &RewriteStaging,

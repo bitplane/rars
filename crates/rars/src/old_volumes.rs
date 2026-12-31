@@ -6,7 +6,7 @@
 
 use crate::output_staging::FileIdentity;
 use crate::volume_name;
-use crate::{Archive, ArchiveReadOptions, ArchiveReader, Result};
+use crate::{ArchiveReadOptions, ArchiveReader, ParsedFile, Result};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
@@ -29,7 +29,7 @@ pub trait SetFolder {
     fn set_of(&self, volume: &Path) -> Vec<PathBuf>;
 
     /// The volume's headers, or `None` if they can't be read.
-    fn read(&self, path: &Path, options: ArchiveReadOptions<'_>) -> Option<Archive>;
+    fn read(&self, path: &Path, options: ArchiveReadOptions<'_>) -> Option<ParsedFile>;
 }
 
 struct OnDisk;
@@ -53,7 +53,7 @@ impl SetFolder for OnDisk {
         volume_name::find_set(volume)
     }
 
-    fn read(&self, path: &Path, options: ArchiveReadOptions<'_>) -> Option<Archive> {
+    fn read(&self, path: &Path, options: ArchiveReadOptions<'_>) -> Option<ParsedFile> {
         ArchiveReader::read_path_with_options(path, options).ok()
     }
 }
@@ -175,7 +175,7 @@ fn unknown(path: &Path) -> crate::Error {
 }
 
 /// Whether `volume` holds the next part of the member that `previous` ends in.
-fn goes_on(previous: &Archive, volume: &Archive) -> bool {
+fn goes_on(previous: &ParsedFile, volume: &ParsedFile) -> bool {
     let (Some(cut), Some(rest)) = (previous.members().last(), volume.members().next()) else {
         return false;
     };

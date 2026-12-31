@@ -76,7 +76,7 @@ fn compressed_encrypted_splits_keep_cancellation_ahead_of_checksum_diagnostics()
                 // the streaming case, where the sink cancellation precedes CRC.
                 if cancel && buffered == 0 {
                     match volumes.last_mut().unwrap() {
-                        rars::Archive::Rar15To40(a) => {
+                        rars::ParsedFile::Rar15To40(a) => {
                             for block in &mut a.blocks {
                                 if let rars::rar15_40::Block::File(f) = block {
                                     assert!(!f.is_stored());
@@ -84,7 +84,7 @@ fn compressed_encrypted_splits_keep_cancellation_ahead_of_checksum_diagnostics()
                                 }
                             }
                         }
-                        rars::Archive::Rar50Plus(a) => {
+                        rars::ParsedFile::Rar50Plus(a) => {
                             for block in &mut a.blocks {
                                 if let rars::rar50::Block::File(f) = block {
                                     assert!(!f.is_stored());
@@ -191,8 +191,8 @@ fn split_volumes(format: ArchiveVersion, store: bool, damaged: bool) -> Vec<Vec<
     if damaged {
         let last = volumes.last_mut().unwrap();
         let end = match ArchiveReader::read(last).unwrap() {
-            rars::Archive::Rar15To40(a) => a.files().next().unwrap().packed_range.end,
-            rars::Archive::Rar50Plus(a) => a.files().next().unwrap().block.data_range.end,
+            rars::ParsedFile::Rar15To40(a) => a.files().next().unwrap().packed_range.end,
+            rars::ParsedFile::Rar50Plus(a) => a.files().next().unwrap().block.data_range.end,
             _ => unreachable!(),
         };
         last[end - 100] ^= 1;
@@ -290,7 +290,7 @@ fn cancelling_the_last_write_of_a_salvaged_member_ends_it_as_cancelled() {
         .map(|volume| ArchiveReader::read_owned(volume).unwrap())
         .collect();
     for volume in &mut volumes {
-        let rars::Archive::Rar50Plus(volume) = volume else {
+        let rars::ParsedFile::Rar50Plus(volume) = volume else {
             unreachable!();
         };
         for block in &mut volume.blocks {

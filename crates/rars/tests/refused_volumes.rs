@@ -2,8 +2,8 @@
 
 use crate::data::half_noise;
 use rars::{
-    Archive, ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
-    ErrorKind, ExtractedEntryMeta, ExtractionErrorAction, ReadCancellation,
+    ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind,
+    ExtractedEntryMeta, ExtractionErrorAction, ParsedFile, ReadCancellation,
 };
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
@@ -113,11 +113,11 @@ impl Kind {
         }
     }
 
-    fn volumes(self, set: Set) -> (Vec<Archive>, usize) {
+    fn volumes(self, set: Set) -> (Vec<ParsedFile>, usize) {
         self.volumes_of(self.members(), set)
     }
 
-    fn volumes_of(self, members: &[(&str, usize)], set: Set) -> (Vec<Archive>, usize) {
+    fn volumes_of(self, members: &[(&str, usize)], set: Set) -> (Vec<ParsedFile>, usize) {
         let mut builder = Builder::new(self.version)
             .store(self.stored)
             .password(self.encrypted.then(|| b"secret".to_vec()))
@@ -132,7 +132,7 @@ impl Kind {
             .into_iter()
             .map(|volume| ArchiveReader::read_owned(volume).unwrap())
             .collect();
-        let has_split = |volume: &Archive| volume.members().any(|m| m.meta.name == b"split");
+        let has_split = |volume: &ParsedFile| volume.members().any(|m| m.meta.name == b"split");
         let end = volumes.iter().rposition(has_split).unwrap();
         assert!(end > 5, "{self:?}");
         for (index, volume) in volumes.iter_mut().enumerate() {
@@ -167,14 +167,14 @@ impl Kind {
 }
 
 // Every volume but the last has the size of what is split across it marked unknown.
-fn forge(volume: &mut Archive, refused: bool) {
+fn forge(volume: &mut ParsedFile, refused: bool) {
     match volume {
-        Archive::Rar13(archive) => {
+        ParsedFile::Rar13(archive) => {
             for entry in &mut archive.entries {
                 entry.header.method ^= u8::from(refused);
             }
         }
-        Archive::Rar15To40(archive) => {
+        ParsedFile::Rar15To40(archive) => {
             for block in &mut archive.blocks {
                 let rars::rar15_40::Block::File(file) = block else {
                     continue;
@@ -186,7 +186,7 @@ fn forge(volume: &mut Archive, refused: bool) {
                 file.method ^= u8::from(refused && file.name == b"split");
             }
         }
-        Archive::Rar50Plus(archive) => {
+        ParsedFile::Rar50Plus(archive) => {
             for block in &mut archive.blocks {
                 let rars::rar50::Block::File(file) = block else {
                     continue;
@@ -202,13 +202,13 @@ fn forge(volume: &mut Archive, refused: bool) {
     }
 }
 
-fn keep(volume: &mut Archive, wanted: impl Fn(&[u8]) -> bool) {
+fn keep(volume: &mut ParsedFile, wanted: impl Fn(&[u8]) -> bool) {
     match volume {
-        Archive::Rar15To40(archive) => archive.blocks.retain(|block| match block {
+        ParsedFile::Rar15To40(archive) => archive.blocks.retain(|block| match block {
             rars::rar15_40::Block::File(file) => wanted(&file.name),
             _ => true,
         }),
-        Archive::Rar50Plus(archive) => archive.blocks.retain(|block| match block {
+        ParsedFile::Rar50Plus(archive) => archive.blocks.retain(|block| match block {
             rars::rar50::Block::File(file) => wanted(&file.name),
             _ => true,
         }),
@@ -216,27 +216,27 @@ fn keep(volume: &mut Archive, wanted: impl Fn(&[u8]) -> bool) {
     }
 }
 
-fn rename(volume: &mut Archive) {
+fn rename(volume: &mut ParsedFile) {
     let name = b"renamed".to_vec();
     match volume {
-        Archive::Rar13(archive) => archive.entries[0].name = name,
-        Archive::Rar15To40(archive) => first_rar15(archive).name = name,
-        Archive::Rar50Plus(archive) => first_rar50(archive).name = name,
+        ParsedFile::Rar13(archive) => archive.entries[0].name = name,
+        ParsedFile::Rar15To40(archive) => first_rar15(archive).name = name,
+        ParsedFile::Rar50Plus(archive) => first_rar50(archive).name = name,
         _ => unreachable!(),
     }
 }
 
-fn go_on(volume: &mut Archive) {
+fn go_on(volume: &mut ParsedFile) {
     match volume {
-        Archive::Rar15To40(archive) => first_rar15(archive).block.flags |= FHD_SPLIT_AFTER,
-        Archive::Rar50Plus(archive) => first_rar50(archive).block.flags |= HFL_SPLIT_AFTER,
+        ParsedFile::Rar15To40(archive) => first_rar15(archive).block.flags |= FHD_SPLIT_AFTER,
+        ParsedFile::Rar50Plus(archive) => first_rar50(archive).block.flags |= HFL_SPLIT_AFTER,
         _ => unreachable!("a RAR 1.4 volume has nothing else"),
     }
 }
 
-fn crowd(volume: &mut Archive) {
+fn crowd(volume: &mut ParsedFile) {
     match volume {
-        Archive::Rar15To40(archive) => {
+        ParsedFile::Rar15To40(archive) => {
             let mut file = first_rar15(archive).clone();
             file.name = b"small".to_vec();
             file.block.flags = 0x8000;
@@ -246,7 +246,7 @@ fn crowd(volume: &mut Archive) {
             let at = archive.blocks.iter().rposition(is_rar15_file).unwrap() + 1;
             archive.blocks.insert(at, rars::rar15_40::Block::File(file));
         }
-        Archive::Rar50Plus(archive) => {
+        ParsedFile::Rar50Plus(archive) => {
             let mut file = first_rar50(archive).clone();
             file.name = b"small".to_vec();
             file.block.flags &= !(HFL_SPLIT_BEFORE | HFL_SPLIT_AFTER);
@@ -328,7 +328,7 @@ impl Outcome {
     }
 }
 
-fn extract(volumes: &[Archive], options: ArchiveReadOptions<'_>, fails: Fails) -> Outcome {
+fn extract(volumes: &[ParsedFile], options: ArchiveReadOptions<'_>, fails: Fails) -> Outcome {
     let token = ReadCancellation::new();
     let told = Mutex::new(Vec::new());
     let tell = |member: &ArchiveMember, error: &Error| {
