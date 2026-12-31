@@ -131,7 +131,7 @@ def test_a_set_opened_with_its_volumes_names_the_damaged_one(tmp_path):
 def test_a_damaged_volume_given_as_bytes_has_an_index_but_no_path(tmp_path):
     paths = write_set(tmp_path, "rar50")
     flip_byte(paths[2], 8)
-    with rars.RarFile(paths[0], first_volume_only=True) as archive:
+    with rars.RarFile(paths[0]) as archive:
         with pytest.raises(rars.BadRarFile) as raised:
             archive.testrar(volumes=[path.read_bytes() for path in paths[1:]])
     assert raised.value.volume_index == 2

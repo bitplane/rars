@@ -1318,6 +1318,9 @@ impl SetListing {
     }
 }
 
+const ONLY_THIS_VOLUME: &str =
+    "first_volume_only=True reads just the volume given, so it can't be combined with volumes=";
+
 /// Where the volumes given to a call or at opening are, by index, once they have been asked for.
 #[derive(Clone, Default)]
 struct VolumePaths(Arc<Mutex<HashMap<usize, PathBuf>>>);
@@ -1444,12 +1447,15 @@ impl RarFile {
         let options = call_options.as_ref();
         let password = py_optional_bytes(password)?;
         let cancellation = options.and_then(|options| options.cancellation.as_ref());
+        if first_volume_only && volumes.is_some() {
+            return Err(PyValueError::new_err(ONLY_THIS_VOLUME));
+        }
         let volumes = stored_volumes(volumes, cancellation)?;
-        // Volumes given follow the one given.
-        let start = if first_volume_only || volumes.is_some() {
-            VolumeStart::Here
-        } else {
-            VolumeStart::Set
+        let start = match &volumes {
+            _ if first_volume_only => VolumeStart::OnlyThis,
+            // They follow the volume given.
+            Some(_) => VolumeStart::Here,
+            None => VolumeStart::Set,
         };
         let source = archive_input(source, cancellation)?;
         let read = python_read_options(options, password.clone()).start(start);
@@ -1880,7 +1886,7 @@ impl RarFile {
                 "an archive opened from bytes or a file object has no volume paths",
             ));
         }
-        if self.start_volume().is_first_volume() == Some(false) {
+        if !self.first_volume_only && self.start_volume().is_first_volume() == Some(false) {
             return Err(PyValueError::new_err(
                 "volume_paths names a set's volumes from its first volume, and this is a later one",
             ));
@@ -2012,6 +2018,9 @@ impl RarFile {
         cancellation: Option<&CancellationToken>,
         new_volumes: bool,
     ) -> PyResult<Option<ReadOptions>> {
+        if new_volumes && self.first_volume_only {
+            return Err(PyValueError::new_err(ONLY_THIS_VOLUME));
+        }
         let defaults = self.options.as_ref().map(ReadOptions::policies);
         let mut call =
             ReadOptions::for_call(options.or(defaults.as_ref()), progress, cancellation)?;
@@ -2128,6 +2137,9 @@ impl RarFile {
 
     /// `given` is where the volumes given to the call are, if any were.
     fn raise(&self, py: Python<'_>, error: rars_rs::Error, given: Option<&VolumePaths>) -> PyErr {
+        if self.first_volume_only && error.volume_index() > Some(0) {
+            return map_error_with(error, "; first_volume_only=True reads no other");
+        }
         raise_from(py, error, &self.set, given)
     }
 
@@ -2365,7 +2377,7 @@ impl RarFile {
         }
         if self.first_volume_only {
             return PyKeyError::new_err(format!(
-                "{name} is not in the first volume; members that start in a later volume cannot be selected with first_volume_only=True"
+                "{name} is not in this volume, and first_volume_only=True reads no other"
             ));
         }
         if self.has_path() || self.given.is_some() {
@@ -2386,7 +2398,7 @@ impl RarFile {
     ) -> PyResult<Self> {
         let salvage = settings.is_some_and(|settings| settings.salvage);
         let volume = opened.start_volume();
-        let first = if volume.is_volume() {
+        let first = if volume.is_volume() && !first_volume_only {
             opened.alone()
         } else {
             opened.clone()
@@ -2396,18 +2408,13 @@ impl RarFile {
                 let (set, paths) = followed_by(&first, volumes);
                 (set, Some(paths))
             }
-            // Members of the first volume may go on into others, but a later one is read as it is.
-            _ if first_volume_only && (salvage || volume.is_first_volume() == Some(false)) => {
-                (first.clone(), None)
-            }
             _ => (opened.clone(), None),
         };
         let raise = |error| raise_from(py, error, &set, given.as_ref());
 
         let mut encoding = settings.and_then(|settings| settings.encoding);
         if encoding == Some(LegacyNameEncoding::Detect) {
-            let named_by = if first_volume_only { &first } else { &set };
-            encoding = py.detach(|| named_by.detect_legacy_name_encoding());
+            encoding = py.detach(|| set.detect_legacy_name_encoding());
         }
         // Without salvage, what is wrong with a later volume waits until a call needs it.
         let described = if salvage { &set } else { &first };

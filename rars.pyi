@@ -485,7 +485,7 @@ class RarFile:
         opens the first, as long as it and every volume between them are beside it, and
         the volumes after it are found by name when a call needs them. With `volumes` the
         set is `source` and those. `first_volume_only=True` reads just the file given,
-        whichever volume it is.
+        whichever volume it is, so a member that goes on into another raises `MissingVolume`.
 
         `salvage=True` reads what survives. Opening reads past damaged headers (see
         `header_damage`), lists a member the file is cut short inside (see `truncation`),

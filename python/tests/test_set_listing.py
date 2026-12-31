@@ -189,13 +189,44 @@ def test_a_missing_middle_volume_is_named_by_the_listing(tmp_path):
             archive.read("tail.bin")
 
 
-def test_first_volume_only_lists_just_the_first_volume(tmp_path):
+def test_first_volume_only_reads_just_the_volume_given(tmp_path):
     paths = write_set(tmp_path)
     with rars.RarFile(paths[0], first_volume_only=True) as archive:
         assert archive.namelist() == ["head.txt", "large.bin"]
-        assert archive.read("large.bin") == MEMBERS["large.bin"]
+        assert archive.volume_paths() == [paths[0]]
+        assert archive.read("head.txt") == MEMBERS["head.txt"]
         with pytest.raises(KeyError, match="first_volume_only"):
             archive.read("after.bin")
+        # The next volume is there, and isn't looked at.
+        for read in [
+            lambda: archive.read("large.bin"),
+            lambda: archive.extract("large.bin", tmp_path / "one"),
+            archive.testrar,
+            lambda: archive.extractall(tmp_path / "all"),
+        ]:
+            with pytest.raises(rars.MissingVolume, match="first_volume_only") as raised:
+                read()
+            assert raised.value.volume_index == 1
+            assert raised.value.path is None
+        assert raised.value.written == [tmp_path / "all" / "head.txt"]
+
+
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_first_volume_only_takes_no_other_volumes(tmp_path, as_bytes):
+    paths = write_set(tmp_path)
+    first = paths[0].read_bytes() if as_bytes else paths[0]
+    with pytest.raises(ValueError, match="first_volume_only"):
+        rars.RarFile(first, first_volume_only=True, volumes=paths[1:])
+    with rars.RarFile(first, first_volume_only=True) as archive:
+        for call in [
+            lambda: archive.testrar(volumes=paths[1:]),
+            lambda: archive.read("large.bin", volumes=paths[1:]),
+            lambda: archive.read("head.txt", volumes=paths[1:]),
+            lambda: archive.extractall(tmp_path / "out", volumes=iter(paths[1:])),
+        ]:
+            with pytest.raises(ValueError, match="first_volume_only"):
+                call()
+    assert not (tmp_path / "out").exists()
 
 
 def test_a_set_opened_from_bytes_lists_only_its_first_volume(tmp_path):
