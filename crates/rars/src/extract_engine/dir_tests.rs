@@ -907,6 +907,76 @@ fn a_windows_link_where_a_member_goes_is_replaced_not_followed() {
     }
 }
 
+#[test]
+fn a_time_or_mode_the_drive_refuses_costs_the_file_nothing_else() {
+    use crate::MetadataKind::{Mode, Time};
+    let with = |name: &str, time: i64, mode: u32, directory: bool| {
+        let time = Some(crate::Timestamp::from_unix_seconds(time));
+        crate::ExtractedEntryMeta::new(name.as_bytes().to_vec(), time, mode.into(), directory)
+            .with_attr_source(crate::AttrSource::Unix)
+    };
+    let refused_time = crate::output_times::REFUSED_TIME;
+    #[cfg(unix)]
+    let refused_mode = crate::output_modes::REFUSED_MODE;
+    #[cfg(not(unix))]
+    let refused_mode = 0o427;
+    for threads in THREADS {
+        for (in_place, elsewhere) in [(false, true), (false, false), (true, false)] {
+            capped(threads, || {
+                let root = crate::scratch::case("dir-extraction-refused-metadata");
+                let mode = DirMode {
+                    in_place,
+                    restore_times: true,
+                    restore_modes: true,
+                    ..mode(OverwritePolicy::Never)
+                };
+                let mut outputs = outputs(&root, mode);
+                outputs.written_elsewhere(elsewhere);
+                open_and_write(&mut outputs, &with("dir", refused_time, 0o755, true), b"");
+                open_and_write(
+                    &mut outputs,
+                    &with("time", refused_time, 0o600, false),
+                    b"t",
+                );
+                open_and_write(
+                    &mut outputs,
+                    &with("mode", 1_000, refused_mode, false),
+                    b"m",
+                );
+                open_and_write(&mut outputs, &with("neither", 1_000, 0o600, false), b"b");
+                let extracted = outputs.finish(Ok(())).unwrap();
+                let case = format!("threads={threads} in_place={in_place} elsewhere={elsewhere}");
+                assert_eq!(extracted.paths.len(), 4, "{case}");
+                for (name, bytes) in [("time", b"t"), ("mode", b"m"), ("neither", b"b")] {
+                    assert_eq!(fs::read(root.join(name)).unwrap(), bytes, "{case}");
+                }
+                let refused: Vec<_> = extracted
+                    .refused_metadata
+                    .iter()
+                    .map(|refused| (refused.path.clone(), refused.kind))
+                    .collect();
+                let mut expected = vec![(root.join("time"), Time), (root.join("dir"), Time)];
+                if cfg!(unix) {
+                    expected.push((root.join("mode"), Mode));
+                }
+                assert_eq!(refused, expected, "{case}");
+                // The mode is set where only the time is refused, and the other way round.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let time = fs::metadata(root.join("time")).unwrap();
+                    assert_eq!(time.permissions().mode() & 0o777, 0o600, "{case}");
+                }
+                for name in ["mode", "neither"] {
+                    let modified = fs::metadata(root.join(name)).unwrap().modified().unwrap();
+                    let stored = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+                    assert_eq!(modified, stored, "{case} {name}");
+                }
+            });
+        }
+    }
+}
+
 /// exFAT refuses these only as the file is created, which staging puts off.
 #[cfg(unix)]
 #[test]

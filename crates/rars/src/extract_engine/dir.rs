@@ -119,6 +119,7 @@ impl<'a> DirExtraction<'a> {
     /// Members verified before a failure stay published, with their times and modes, and are
     /// reported with the error; the rest never reach their destinations.
     pub fn finish(mut self, result: crate::Result<()>) -> Result<ExtractedDir, Stopped> {
+        let mut refused_metadata = Vec::new();
         let (ended, result) = match result.and_then(|()| self.engine.queued_failure()) {
             Err(error) => {
                 // The extraction error wins over one ending the run.
@@ -127,8 +128,8 @@ impl<'a> DirExtraction<'a> {
             }
             Ok(()) => {
                 let (ended, published) = self.engine.publish_reporting();
-                let restored = restore_output_metadata(&ended.published).map_err(Into::into);
-                (ended, published.and(restored))
+                refused_metadata = restore_output_metadata(&ended.published);
+                (ended, published)
             }
         };
         let mut paths: Vec<_> = ended
@@ -162,6 +163,7 @@ impl<'a> DirExtraction<'a> {
         Ok(ExtractedDir {
             paths,
             skipped_links,
+            refused_metadata,
         })
     }
 }

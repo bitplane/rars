@@ -126,7 +126,8 @@ pub mod read_session;
 pub use read_control::ReadCancellation;
 mod extract_dir;
 pub use extract_dir::{
-    extract_volumes_to_dir, ExtractDirOptions, ExtractedDir, SkippedLink, SymlinkPolicy,
+    extract_volumes_to_dir, ExtractDirOptions, ExtractedDir, MetadataKind, RefusedMetadata,
+    SkippedLink, SymlinkPolicy,
 };
 mod extraction_control;
 mod extraction_links;

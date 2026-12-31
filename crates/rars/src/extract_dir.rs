@@ -38,7 +38,8 @@ pub struct ExtractDirOptions<'a> {
     pub overwrite: OverwritePolicy,
     /// Gives each file and directory the modification time the archive
     /// records, once extraction ends. On by default. Symbolic links keep
-    /// their own times.
+    /// their own times. One the file system refuses is listed in
+    /// [`ExtractedDir::refused_metadata`], as a refused mode is.
     pub restore_times: bool,
     /// Gives each file and directory the permissions the archive records, on
     /// Unix. On by default. A Unix mode is applied as stored, a directory's
@@ -146,6 +147,32 @@ pub struct ExtractedDir {
     /// Symbolic links and junctions left out because they could lead outside
     /// the directory.
     pub skipped_links: Vec<SkippedLink>,
+    /// Times and modes the file system refused to set. Some drives do, such as
+    /// an exFAT one owned by another user; what they were for is extracted all
+    /// the same.
+    pub refused_metadata: Vec<RefusedMetadata>,
+}
+
+/// A time or mode the file system refused to set on what was extracted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefusedMetadata {
+    /// What was extracted, as [`ExtractedDir::paths`] lists it.
+    pub path: PathBuf,
+    /// What was refused. One path can have both.
+    pub kind: MetadataKind,
+    /// Why.
+    pub error: Error,
+}
+
+/// What [`RefusedMetadata`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MetadataKind {
+    /// The modification time.
+    Time,
+    /// The permissions.
+    Mode,
 }
 
 /// A link [`Archive::extract_to_dir`] left out because it could lead outside

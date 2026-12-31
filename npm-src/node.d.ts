@@ -81,7 +81,8 @@ export class RarArchive {
    * last kept, or numbered the same way; `flatten` drops stored directories;
    * `restoreTimes` (default true) sets modification times. `restoreModes` (default true)
    * sets the Unix modes the archive records, a directory's less the umask, and 0o444 on a
-   * DOS read-only file; off Windows only. Links are written too, as `symlinks` says, after
+   * DOS read-only file; off Windows only. A time or mode the file system refuses is left as
+   * it is. Links are written too, as `symlinks` says, after
    * unrar's -ol, -ola and -ol-: "inside" (the default) skips one that could lead outside
    * `directory` with an `UnsafeLinkWarning` process warning, and a hard link to a symlink
    * that could from where the hard link is; "all" makes every one as

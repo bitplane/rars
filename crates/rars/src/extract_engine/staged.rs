@@ -1,3 +1,4 @@
+use crate::extract_dir::{MetadataKind, RefusedMetadata};
 use crate::output_modes::{applied_mode, create_mode, waits_for_end, CreatedModes};
 use crate::output_staging::OverwritePolicy;
 use crate::{Error, ExtractedEntryMeta};
@@ -44,8 +45,9 @@ pub(crate) fn open_output_writer(
     Ok((out_path, Box::new(file)))
 }
 
-/// Restores every output's time and mode that it can, and returns the first failure.
-pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<()> {
+/// Restores every output's time and mode that it can, and returns what it can't:
+/// some drives refuse them, which costs an output nothing else.
+pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> Vec<RefusedMetadata> {
     // Only the last of the outputs on one path is there still. One replaced by
     // a link is not restored through it, whatever name the link came by.
     let mut last = std::collections::HashSet::new();
@@ -69,8 +71,18 @@ pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<(
     }
     times.finish();
     // Times first: setting one opens its file, which its mode can deny.
-    let times = times.restore();
-    times.and(modes.restore())
+    let times = times.restore().into_iter();
+    let times = times.map(|(path, error)| (path, error, MetadataKind::Time));
+    let modes = modes.restore().into_iter();
+    let modes = modes.map(|(path, error)| (path, error, MetadataKind::Mode));
+    times
+        .chain(modes)
+        .map(|(path, error, kind)| RefusedMetadata {
+            path,
+            kind,
+            error: error.into(),
+        })
+        .collect()
 }
 
 /// The modified time and mode a regular file can take before it is
@@ -212,7 +224,7 @@ impl Drop for StagedFile {
         };
         let set = (|| {
             if let Some(modified) = modified {
-                file.set_modified(modified)?;
+                crate::output_times::set_file_time(file, modified)?;
             }
             // Created with its early mode.
             if let Some(mode) = mode {
