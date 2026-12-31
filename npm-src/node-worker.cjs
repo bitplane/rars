@@ -77,6 +77,13 @@ function linkOrCopy(source, target) {
   return false;
 }
 
+// link() elsewhere, as on macOS, links what a symlink points at. A copy would hold that too.
+function linkSymlink(source, target) {
+  const fsSync = require("node:fs");
+  if (["linux", "android", "win32"].includes(process.platform)) fsSync.linkSync(source, target);
+  else fsSync.symlinkSync(fsSync.readlinkSync(source), target);
+}
+
 // The same for every name of one file, or undefined when nothing has the name.
 function identify(file) {
   const fsSync = require("node:fs");
@@ -229,6 +236,9 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       if (overwrite === true && sameEntry(source, target)) return target;
       if (kind === "copy") {
         return place(target, (file) => fsSync.copyFileSync(source, file, fsSync.constants.COPYFILE_EXCL));
+      }
+      if (fsSync.lstatSync(source).isSymbolicLink()) {
+        return place(target, (file) => linkSymlink(source, file));
       }
       let linked;
       const placed = place(target, (file) => { linked = linkOrCopy(source, file); });

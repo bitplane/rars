@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -247,19 +247,34 @@ try {
     assert.equal(await readlink(path.join(out, "link")), victim);
   });
 
-  // Elsewhere a hard link to a symlink can be one to what it points at.
-  if (process.platform === "linux") {
-    await check("a member under a hard link to a made link is refused", async () => {
-      const victim = fresh();
-      await mkdir(victim);
-      const bytes = redirect(await new RarWriter({ level: 0 })
-        .addSymlink("link", victim).addSymlink("hard", "link").add("hard/file.txt", "under").bytes(),
-      "hard", HARD_LINK);
-      await assert.rejects((await RarArchive.open(bytes)).extractAll(fresh(), { symlinks: "all" }),
-        (error) => error.code === "UNSAFE_ENTRY_NAME");
-      assert.deepEqual(await readdir(victim), []);
-    });
-  }
+  await check("a hard link to a symlink leading outside is never one to the file there", async () => {
+    const victim = fresh();
+    await writeFile(victim, "outside");
+    const bytes = redirect(await new RarWriter({ level: 0 })
+      .addSymlink("link", victim).addSymlink("hard", "link").bytes(), "hard", HARD_LINK);
+    for (const overwrite of [false, true, "rename"]) {
+      const out = fresh();
+      const archive = await RarArchive.open(bytes);
+      const names = ["link", "hard"];
+      if (overwrite !== false) await archive.extractAll(out, { symlinks: "all" });
+      if (overwrite === "rename") names.push("link(1)", "hard(1)");
+      await archive.extractAll(out, { symlinks: "all", overwrite });
+      assert.deepEqual((await readdir(out)).sort(), names.sort());
+      for (const name of names) assert.equal(await readlink(path.join(out, name)), victim, name);
+    }
+    assert.equal((await lstat(victim)).nlink, 1);
+  });
+
+  await check("a member under a hard link to a made link is refused", async () => {
+    const victim = fresh();
+    await mkdir(victim);
+    const bytes = redirect(await new RarWriter({ level: 0 })
+      .addSymlink("link", victim).addSymlink("hard", "link").add("hard/file.txt", "under").bytes(),
+    "hard", HARD_LINK);
+    await assert.rejects((await RarArchive.open(bytes)).extractAll(fresh(), { symlinks: "all" }),
+      (error) => error.code === "UNSAFE_ENTRY_NAME");
+    assert.deepEqual(await readdir(victim), []);
+  });
 
   await check("symlinks takes only its three values", async () => {
     const archive = await linksArchive(fresh());
