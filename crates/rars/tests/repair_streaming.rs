@@ -176,6 +176,80 @@ fn the_damaged_header_fallback_leaves_the_destination_alone_when_it_fails() {
     assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
 }
 
+#[test]
+fn a_record_in_several_chunks_a_shard_repairs_more_shards_than_it_has() {
+    // Above 200 * 64 KiB a shard no longer fits one chunk.
+    let payload: Vec<u8> = (0..14_000_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .recovery_percent(Some(1));
+    builder
+        .add_bytes(b"file".to_vec(), payload, None, None)
+        .unwrap();
+    let original = builder.to_bytes().unwrap();
+    let chunks = markers(&original);
+    assert_eq!(chunks.len(), 4);
+    let width = u64::from_le_bytes(
+        original[chunks[0] + 0x2a..chunks[0] + 0x32]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+
+    let mut damaged = original.clone();
+    for at in [5 * width + 500, 90 * width + 500, 40 * width + 65_536 + 50] {
+        damaged[at..at + 64]
+            .iter_mut()
+            .for_each(|byte| *byte ^= 0xff);
+    }
+    // The second shard's chunk for the slice with one damaged shard.
+    damaged[chunks[3] + 2000] ^= 0xff;
+
+    let streamed = ArchiveReader::read(&damaged)
+        .unwrap()
+        .repair_recovery_with_report(None)
+        .unwrap();
+    assert!(streamed.data == original);
+    assert_eq!(streamed.report.available_recovery_shards, Some(1));
+    assert_eq!(streamed.report.expected_recovery_shards, Some(2));
+    assert!(streamed.report.data_repaired && streamed.report.recovery_record_rebuilt);
+
+    let dir = scratch::case("sliced-repair-to-path");
+    let output = dir.join("repaired.rar");
+    let largest = Arc::new(AtomicUsize::new(0));
+    let report = rars::rar50::repair_inline_recovery_to_path_with_options(
+        Largest {
+            input: Cursor::new(with_damaged_header(damaged.clone())),
+            largest: largest.clone(),
+        },
+        &output,
+        ArchiveReadOptions::new(),
+    );
+    // The broken header is a third damaged shard in the first slice.
+    assert!(matches!(
+        report,
+        Err(Error::Rar5Recovery(
+            rars::recovery::rar5::Error::TooManyDamagedShards
+        ))
+    ));
+    damaged[90 * width + 500..90 * width + 564]
+        .iter_mut()
+        .for_each(|byte| *byte ^= 0xff);
+    let report = rars::rar50::repair_inline_recovery_to_path_with_options(
+        Largest {
+            input: Cursor::new(with_damaged_header(damaged)),
+            largest: largest.clone(),
+        },
+        &output,
+        ArchiveReadOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(report, streamed.report);
+    assert!(std::fs::read(&output).unwrap() == original);
+    assert!(largest.load(Ordering::Relaxed) < 1 << 20);
+}
+
 /// Fails with an OS error at one byte, once that byte has been read `spare` times.
 struct Unreadable {
     input: Cursor<Vec<u8>>,

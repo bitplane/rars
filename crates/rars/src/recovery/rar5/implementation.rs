@@ -11,6 +11,8 @@ const ZERO_LOG_SENTINEL: u32 = (FIELD_SIZE * 2) as u32;
 const MAX_WINRAR602_DATA_SHARDS: u64 = 200;
 const KIB: u64 = 1024;
 const RAR5_RECOVERY_CHUNK_FIXED_HEADER_SIZE: u64 = 0x48;
+/// The most parity RAR takes in one chunk.
+const MAX_CHUNK_PARITY: u64 = 64 * KIB;
 /// Resident parity a record rebuild may allocate. The archive itself is
 /// already in memory by the time a rebuild starts, so this bounds the extra.
 const MAX_REBUILD_PARITY_BYTES: u64 = 256 * 1024 * 1024;
@@ -93,8 +95,11 @@ fn shared_gf16() -> &'static Gf16 {
 pub struct InlineRecoveryPlan {
     pub data_shards: u64,
     pub recovery_shards: u64,
+    /// Bytes in each shard, data and recovery alike.
     pub group_count: u64,
+    /// Bytes in the header of each chunk.
     pub header_size: u64,
+    /// Bytes in all the chunks of one recovery shard, headers included.
     pub shard_size: u64,
 }
 
@@ -104,6 +109,44 @@ impl InlineRecoveryPlan {
             .checked_mul(self.shard_size)
             .ok_or(Error::PlanOverflow)
     }
+
+    /// RAR splits shards wider than a chunk, but rars up to 0.13.7 didn't, and
+    /// RAR can't use the widest of those.
+    fn is_one_chunk(self) -> bool {
+        self.header_size.checked_add(self.group_count) == Some(self.shard_size)
+    }
+
+    fn is_framed(self) -> bool {
+        self.is_one_chunk()
+            || sliced_shard_size(self.header_size, self.group_count) == Some(self.shard_size)
+    }
+
+    /// Each slice of the shards is a code of its own, with one chunk in each
+    /// recovery shard. The last can be shorter than this.
+    fn slice_len(self) -> u64 {
+        if self.is_one_chunk() {
+            self.group_count.max(1)
+        } else {
+            MAX_CHUNK_PARITY
+        }
+    }
+
+    fn slices(self) -> u64 {
+        self.group_count.div_ceil(self.slice_len()).max(1)
+    }
+
+    fn slice_range(self, slice: u64) -> std::ops::Range<u64> {
+        let start = slice.saturating_mul(self.slice_len()).min(self.group_count);
+        start..start.saturating_add(self.slice_len()).min(self.group_count)
+    }
+}
+
+fn sliced_shard_size(header_size: u64, group_count: u64) -> Option<u64> {
+    group_count
+        .div_ceil(MAX_CHUNK_PARITY)
+        .max(1)
+        .checked_mul(header_size)?
+        .checked_add(group_count)
 }
 
 pub fn plan_inline_recovery(
@@ -124,9 +167,9 @@ pub fn plan_inline_recovery(
     let mut group_count = archive_size.div_ceil(data_shards);
     group_count += group_count & 1;
     // data_shards is capped at 200 and group_count is at most
-    // ceil(size / 200) + 1 for large inputs, so both additions fit at u64::MAX.
+    // ceil(size / 200) + 1 for large inputs, so both sizes fit at u64::MAX.
     let header_size = data_shards * 8 + RAR5_RECOVERY_CHUNK_FIXED_HEADER_SIZE;
-    let shard_size = header_size + group_count;
+    let shard_size = sliced_shard_size(header_size, group_count).ok_or(Error::PlanOverflow)?;
 
     Ok(InlineRecoveryPlan {
         data_shards,
@@ -276,6 +319,13 @@ pub(crate) enum RecoveryMemoryMode {
     Striped { stripe_len: usize },
 }
 
+/// The checksums held while a record is built: 100 MiB for the largest.
+fn shard_state_bytes(plan: InlineRecoveryPlan) -> u64 {
+    plan.data_shards
+        .saturating_mul(plan.slices())
+        .saturating_mul(std::mem::size_of::<u64>() as u64)
+}
+
 /// Picks a memory mode for `plan` under `memory_limit`, returning the mode and
 /// the number of bytes the caller should reserve for it.
 #[cfg(any(test, feature = "write"))]
@@ -287,14 +337,17 @@ pub(crate) fn choose_recovery_memory_mode(
         .recovery_shards
         .checked_mul(plan.group_count)
         .ok_or(Error::PlanOverflow)?;
-    let resident_bytes = parity_bytes.saturating_add(RECOVERY_IO_BLOCK as u64);
+    let states = shard_state_bytes(plan);
+    let resident_bytes = parity_bytes
+        .saturating_add(RECOVERY_IO_BLOCK as u64)
+        .saturating_add(states);
     if resident_bytes <= memory_limit {
         return Ok((RecoveryMemoryMode::Resident, resident_bytes));
     }
 
     // One buffer per parity row plus one for the data being read.
     let rows = plan.recovery_shards.saturating_add(1).max(1);
-    let budget = memory_limit.min(STRIPE_BUDGET_CAP);
+    let budget = memory_limit.saturating_sub(states).min(STRIPE_BUDGET_CAP);
     let mut stripe_len = (budget / rows).min(plan.group_count) & !1;
     if stripe_len < MIN_STRIPE_LEN {
         stripe_len = MIN_STRIPE_LEN.min(plan.group_count.max(2));
@@ -302,7 +355,7 @@ pub(crate) fn choose_recovery_memory_mode(
     stripe_len = stripe_len.max(2);
     // The budget caps this width at 64 MiB on every supported host.
     let stripe_len_usize = stripe_len as usize;
-    let required = rows.saturating_mul(stripe_len);
+    let required = rows.saturating_mul(stripe_len).saturating_add(states);
     Ok((
         RecoveryMemoryMode::Striped {
             stripe_len: stripe_len_usize,
@@ -324,7 +377,7 @@ pub(crate) fn choose_recovery_capacity_mode(
     let fixed = rows
         .saturating_mul(descriptor)
         .saturating_add(rows.saturating_mul(plan.data_shards).saturating_mul(2))
-        .saturating_add(plan.data_shards.saturating_mul(8));
+        .saturating_add(shard_state_bytes(plan));
     let io = plan.group_count.max(1).min(RECOVERY_IO_BLOCK as u64);
     let framing = fixed.saturating_add(io).saturating_add(plan.header_size);
     let parity_descriptors = rows.saturating_mul(descriptor);
@@ -339,17 +392,19 @@ pub(crate) fn choose_recovery_capacity_mode(
     let minimum =
         framing.max(stripe_fixed.saturating_add(rows.saturating_add(1).saturating_mul(2)));
     allowance.check_capacity(minimum)?;
-    let width = allowance
-        .available()
-        .saturating_sub(stripe_fixed)
-        .min(memory_limit.min(STRIPE_BUDGET_CAP))
-        / rows.saturating_add(1);
+    let width = allowance.available().saturating_sub(stripe_fixed).min(
+        memory_limit
+            .saturating_sub(shard_state_bytes(plan))
+            .min(STRIPE_BUDGET_CAP),
+    ) / rows.saturating_add(1);
     let stripe_len = width.min(plan.group_count).max(2) & !1;
     Ok((
         RecoveryMemoryMode::Striped {
             stripe_len: stripe_len as usize,
         },
-        rows.saturating_add(1).saturating_mul(stripe_len),
+        rows.saturating_add(1)
+            .saturating_mul(stripe_len)
+            .saturating_add(shard_state_bytes(plan)),
     ))
 }
 
@@ -436,10 +491,12 @@ pub(crate) fn build_streamed_inline_recovery_for_plan(
 /// Checks that [`streamed_recovery_with_allowance`] can write `plan`, and
 /// returns its payload size.
 ///
-/// A chunk header stores the shard size in 32 bits and the shard counts in
-/// 16. With 200 data shards, the shard size caps what one record protects at
-/// 858,993,124,400 bytes. A writer checks this when it lays out the archive,
-/// before any of it is written.
+/// A chunk header stores the shard counts in 16 bits. It has 64 for the
+/// shard's width, but rars stops where a single chunk of that width would
+/// outgrow its 32-bit size, so that widths fit 32-bit hosts. With 200 data
+/// shards, that caps what one record protects at 858,993,124,400 bytes. A
+/// writer checks this when it lays out the archive, before any of it is
+/// written.
 pub(crate) fn check_streamable_plan(plan: InlineRecoveryPlan) -> Result<u64> {
     let payload_len = plan.payload_size()?;
     if plan.header_size
@@ -449,15 +506,13 @@ pub(crate) fn check_streamable_plan(plan: InlineRecoveryPlan) -> Result<u64> {
     {
         return Err(Error::PlanOverflow);
     }
-    if plan.shard_size
-        != plan
-            .header_size
-            .checked_add(plan.group_count)
-            .ok_or(Error::PlanOverflow)?
-    {
+    if !plan.is_framed() {
         return Err(Error::PlanOverflow);
     }
-    u32::try_from(plan.shard_size).map_err(|_| Error::PlanOverflow)?;
+    plan.header_size
+        .checked_add(plan.group_count)
+        .and_then(|size| u32::try_from(size).ok())
+        .ok_or(Error::PlanOverflow)?;
     u16::try_from(plan.data_shards).map_err(|_| Error::PlanOverflow)?;
     u16::try_from(plan.recovery_shards).map_err(|_| Error::PlanOverflow)?;
     Ok(payload_len)
@@ -485,14 +540,12 @@ pub(crate) fn streamed_recovery_with_allowance(
     check_recovery_cancelled(progress)?;
     // Fail on unrepresentable geometry before doing any work.
     let payload_len = check_streamable_plan(plan)?;
-    // The check admitted every one of these narrowings, and shard_size >=
-    // header_size.
-    let total_size = plan.shard_size as u32;
+    // The check admitted every one of these narrowings.
     let header_size_u32 = plan.header_size as u32;
     let data_shards_u16 = plan.data_shards as u16;
     let recovery_shards_u16 = plan.recovery_shards as u16;
-    // Both shard counts fit u16; group_count and header_size are bounded by
-    // the admitted u32 shard_size. All four fit native usize, including i386.
+    // Both shard counts fit u16, and the sum of group_count and header_size
+    // fits u32. All four fit native usize, including i386.
     let data_shards = plan.data_shards as usize;
     let recovery_shards = plan.recovery_shards as usize;
     let group_count = plan.group_count as usize;
@@ -531,7 +584,11 @@ pub(crate) fn streamed_recovery_with_allowance(
     let field = shared_gf16();
     let gf = field.view();
     let matrix = encoder_matrix_with_allowance(data_shards, recovery_shards, &gf, allowance)?;
-    let mut shard_states = Buffer::filled(data_shards, 0u64, allowance)?;
+    // One row of slices for each data shard. There are far fewer slices than
+    // the group_count that fits above.
+    let slices = plan.slices() as usize;
+    let state_count = data_shards.checked_mul(slices).ok_or(Error::PlanOverflow)?;
+    let mut shard_states = Buffer::filled(state_count, 0u64, allowance)?;
 
     let mut rows = match mode {
         RecoveryMemoryMode::Resident => {
@@ -572,7 +629,7 @@ pub(crate) fn streamed_recovery_with_allowance(
     // known before the first chunk can be framed.
     let mut buffer = Buffer::filled(RECOVERY_IO_BLOCK.min(group_count.max(1)), 0u8, allowance)?;
     let mut final_state = 0u64;
-    rows.for_each_chunk(0, &mut buffer, |chunk| {
+    rows.for_each_chunk(0, 0..plan.group_count, &mut buffer, |chunk| {
         final_state = crc64_update(chunk, final_state);
     })?;
 
@@ -582,62 +639,73 @@ pub(crate) fn streamed_recovery_with_allowance(
                 .saturating_mul(plan.data_shards.saturating_sub(1)),
         )
         .min(plan.group_count);
-    // The extent cannot exceed group_count, already bounded by shard_size.
-    let chunk_data_extent_u32 = chunk_data_extent as u32;
 
     let mut payload_crc32 = crate::crc32::Crc32::new();
     let mut written = 0u64;
+    let mut headers = 0u64;
     for shard_index in 0..recovery_shards {
-        check_recovery_cancelled(progress)?;
-        let mut header = Buffer::filled(header_size, 0u8, allowance)?;
-        // The validated header size is exactly 0x48 + 8 * data_shards.
-        // Writing its fields directly removes impossible short writes to a
-        // fixed-size in-memory Cursor while retaining the RAR wire layout.
-        header[0x00..0x04].copy_from_slice(b"{RB}");
-        header[0x0c..0x10].copy_from_slice(&total_size.to_le_bytes());
-        header[0x10..0x14].copy_from_slice(&header_size_u32.to_le_bytes());
-        header[0x14] = 1;
-        header[0x15] = 1;
-        header[0x1e..0x22].copy_from_slice(&chunk_data_extent_u32.to_le_bytes());
-        header[0x22..0x2a].copy_from_slice(&body_len.to_le_bytes());
-        header[0x2a..0x32].copy_from_slice(&plan.group_count.to_le_bytes());
-        header[0x32..0x3a].copy_from_slice(&plan.shard_size.to_le_bytes());
-        header[0x3a..0x3c].copy_from_slice(&data_shards_u16.to_le_bytes());
-        header[0x3c..0x3e].copy_from_slice(&recovery_shards_u16.to_le_bytes());
-        header[0x3e..0x40].copy_from_slice(&(shard_index as u16).to_le_bytes());
-        for (index, &state) in shard_states.iter().enumerate() {
-            header[0x40 + index * 8..0x48 + index * 8].copy_from_slice(&state.to_le_bytes());
-        }
-        header[header_size - 8..].copy_from_slice(&final_state.to_le_bytes());
-        // The chunk CRC covers everything from 0x0c onwards, so compute it
-        // over the header and the parity row before either is emitted.
-        let mut chunk_crc = crc64_update(&header[0x0c..], CRC64_XZ_INIT);
-        rows.for_each_chunk(shard_index, &mut buffer, |chunk| {
-            chunk_crc = crc64_update(chunk, chunk_crc);
-        })?;
-        header[0x04..0x0c].copy_from_slice(&(chunk_crc ^ CRC64_XZ_INIT).to_le_bytes());
-
-        sink.write_all(&header)?;
-        payload_crc32.update(&header);
-        written += header.len() as u64;
-
-        let mut sink_error = None;
-        rows.for_each_chunk(shard_index, &mut buffer, |chunk| {
-            if sink_error.is_some() {
-                return;
+        for slice in 0..slices {
+            check_recovery_cancelled(progress)?;
+            let range = plan.slice_range(slice as u64);
+            let slice_width = range.end - range.start;
+            // Neither exceeds group_count, which fits u32 with a header.
+            let total_size = (plan.header_size + slice_width) as u32;
+            let slice_extent = chunk_data_extent
+                .saturating_sub(range.start)
+                .min(slice_width) as u32;
+            let mut header = Buffer::filled(header_size, 0u8, allowance)?;
+            // The validated header size is exactly 0x48 + 8 * data_shards.
+            // Writing its fields directly removes impossible short writes to a
+            // fixed-size in-memory Cursor while retaining the RAR wire layout.
+            header[0x00..0x04].copy_from_slice(b"{RB}");
+            header[0x0c..0x10].copy_from_slice(&total_size.to_le_bytes());
+            header[0x10..0x14].copy_from_slice(&header_size_u32.to_le_bytes());
+            header[0x14] = 1;
+            header[0x15] = 1;
+            header[0x16..0x1e].copy_from_slice(&range.start.to_le_bytes());
+            header[0x1e..0x22].copy_from_slice(&slice_extent.to_le_bytes());
+            header[0x22..0x2a].copy_from_slice(&body_len.to_le_bytes());
+            header[0x2a..0x32].copy_from_slice(&plan.group_count.to_le_bytes());
+            header[0x32..0x3a].copy_from_slice(&plan.shard_size.to_le_bytes());
+            header[0x3a..0x3c].copy_from_slice(&data_shards_u16.to_le_bytes());
+            header[0x3c..0x3e].copy_from_slice(&recovery_shards_u16.to_le_bytes());
+            header[0x3e..0x40].copy_from_slice(&(shard_index as u16).to_le_bytes());
+            for (index, states) in shard_states.chunks_exact(slices).enumerate() {
+                header[0x40 + index * 8..0x48 + index * 8]
+                    .copy_from_slice(&states[slice].to_le_bytes());
             }
-            if let Err(error) = sink.write_all(chunk) {
-                sink_error = Some(error);
-                return;
-            }
-            payload_crc32.update(chunk);
-        })?;
-        if let Some(error) = sink_error {
-            return Err(error.into());
-        }
-        written += plan.group_count;
+            header[header_size - 8..].copy_from_slice(&final_state.to_le_bytes());
+            // The chunk CRC covers everything from 0x0c onwards, so compute it
+            // over the header and the parity before either is emitted.
+            let mut chunk_crc = crc64_update(&header[0x0c..], CRC64_XZ_INIT);
+            rows.for_each_chunk(shard_index, range.clone(), &mut buffer, |chunk| {
+                chunk_crc = crc64_update(chunk, chunk_crc);
+            })?;
+            header[0x04..0x0c].copy_from_slice(&(chunk_crc ^ CRC64_XZ_INIT).to_le_bytes());
 
-        report(encode_units + (shard_index as u64 + 1) * plan.header_size)?;
+            sink.write_all(&header)?;
+            payload_crc32.update(&header);
+            written += header.len() as u64;
+
+            let mut sink_error = None;
+            rows.for_each_chunk(shard_index, range, &mut buffer, |chunk| {
+                if sink_error.is_some() {
+                    return;
+                }
+                if let Err(error) = sink.write_all(chunk) {
+                    sink_error = Some(error);
+                    return;
+                }
+                payload_crc32.update(chunk);
+            })?;
+            if let Some(error) = sink_error {
+                return Err(error.into());
+            }
+            written += slice_width;
+
+            headers += plan.header_size;
+            report(encode_units + headers)?;
+        }
     }
 
     debug_assert_eq!(written, payload_len);
@@ -711,16 +779,17 @@ enum ParityRows<'a> {
 }
 
 impl ParityRows<'_> {
-    /// Feeds row `index` to `visit` in buffer-sized pieces.
+    /// Feeds `range` of row `index` to `visit` in buffer-sized pieces.
     fn for_each_chunk(
         &mut self,
         index: usize,
+        range: std::ops::Range<u64>,
         buffer: &mut [u8],
         mut visit: impl FnMut(&[u8]),
     ) -> Result<()> {
         match self {
             Self::Resident(rows) => {
-                let row = &rows[index];
+                let row = &rows[index][range.start as usize..range.end as usize];
                 if !row.is_empty() {
                     visit(row);
                 }
@@ -732,9 +801,9 @@ impl ParityRows<'_> {
             } => {
                 // The admitted payload contains every recovery row, and the
                 // caller supplies only row zero or an in-range shard index.
-                let start = index as u64 * *group_count;
+                let start = index as u64 * *group_count + range.start;
                 scratch.seek(std::io::SeekFrom::Start(start))?;
-                let mut remaining = *group_count;
+                let mut remaining = range.end - range.start;
                 while remaining != 0 {
                     let want = remaining.min(buffer.len() as u64) as usize;
                     scratch.read_exact(&mut buffer[..want])?;
@@ -914,6 +983,19 @@ fn accumulate_shard(
     });
 }
 
+/// Takes `data`, at `offset` in its shard, into the checksums of the slices it
+/// falls in.
+fn update_shard_states(states: &mut [u64], slice_len: u64, mut offset: u64, mut data: &[u8]) {
+    while !data.is_empty() {
+        let left = slice_len - offset % slice_len;
+        let (part, rest) = data.split_at(left.min(data.len() as u64) as usize);
+        let state = &mut states[(offset / slice_len) as usize];
+        *state = crc64_update(part, *state);
+        offset += part.len() as u64;
+        data = rest;
+    }
+}
+
 /// Single forward pass over the body, holding every parity row in memory.
 #[allow(clippy::too_many_arguments)]
 fn encode_parity_resident(
@@ -938,7 +1020,8 @@ fn encode_parity_resident(
     body.seek(std::io::SeekFrom::Start(0))?;
 
     let mut consumed = 0u64;
-    for (shard_index, state) in shard_states.iter_mut().enumerate() {
+    let slices = plan.slices() as usize;
+    for (shard_index, states) in shard_states.chunks_exact_mut(slices).enumerate() {
         // The wire limits admit at most u16::MAX data shards of u32-sized
         // groups, so every data-shard offset fits u64.
         let shard_start = shard_index as u64 * plan.group_count;
@@ -951,7 +1034,7 @@ fn encode_parity_resident(
         while offset < shard_bytes {
             let want = (shard_bytes - offset).min(buffer.len() as u64) as usize;
             body.read_exact(&mut buffer[..want])?;
-            *state = crc64_update(&buffer[..want], *state);
+            update_shard_states(states, plan.slice_len(), offset, &buffer[..want]);
 
             accumulate_shard(
                 &mut parity,
@@ -994,6 +1077,7 @@ fn encode_parity_striped(
     let mut stripe = rows_with_allowance(recovery_shards, stripe_len, allowance)?;
     let mut buffer = Buffer::filled(stripe_len, 0u8, allowance)?;
     let mut consumed = 0u64;
+    let slices = plan.slices() as usize;
 
     let mut column = 0u64;
     while column < plan.group_count {
@@ -1003,7 +1087,7 @@ fn encode_parity_striped(
             row[..width_usize].fill(0);
         }
 
-        for (shard_index, state) in shard_states.iter_mut().enumerate() {
+        for (shard_index, states) in shard_states.chunks_exact_mut(slices).enumerate() {
             let shard_start = shard_index as u64 * plan.group_count;
             let shard_bytes = plan.group_count.min(body_len.saturating_sub(shard_start));
             if column >= shard_bytes {
@@ -1014,7 +1098,7 @@ fn encode_parity_striped(
 
             body.seek(std::io::SeekFrom::Start(shard_start + column))?;
             body.read_exact(&mut buffer[..span_usize])?;
-            *state = crc64_update(&buffer[..span_usize], *state);
+            update_shard_states(states, plan.slice_len(), column, &buffer[..span_usize]);
 
             accumulate_shard(
                 &mut stripe,
@@ -1048,29 +1132,117 @@ fn scaled_progress(consumed: u64, total: u64, units: u64) -> u64 {
 }
 
 #[derive(Debug, Clone)]
-struct InlineRecoveryChunk {
+struct ChunkHeader {
     plan: InlineRecoveryPlan,
     protected_size: u64,
+    /// Bytes the last data shard has in this chunk's slice.
     last_shard_len: u64,
     shard_index: usize,
-    data_shard_states: Vec<u64>,
-    parity: Vec<u8>,
+    slice: u64,
+    chunk_size: usize,
 }
 
-impl InlineRecoveryChunk {
+impl ChunkHeader {
+    /// Checks the fields against each other. `None` for any header that no
+    /// whole chunk can have.
+    fn parse(head: &[u8]) -> Option<Self> {
+        if head.len() < 0x48 || &head[..4] != b"{RB}" {
+            return None;
+        }
+        let field = |at: usize, width: usize| {
+            head[at..at + width]
+                .iter()
+                .rev()
+                .fold(0u64, |value, &byte| (value << 8) | u64::from(byte))
+        };
+        let chunk_size = field(0x0c, 4);
+        let plan = InlineRecoveryPlan {
+            data_shards: field(0x3a, 2),
+            recovery_shards: field(0x3c, 2),
+            group_count: field(0x2a, 8),
+            header_size: field(0x10, 4),
+            shard_size: field(0x32, 8),
+        };
+        let shard_index = field(0x3e, 2);
+        let counts_fit = plan.data_shards != 0
+            && plan.recovery_shards != 0
+            && plan.data_shards + plan.recovery_shards <= FIELD_SIZE as u64
+            && shard_index < plan.recovery_shards;
+        if head[0x14] != 1
+            || head[0x15] != 1
+            || !counts_fit
+            || plan.header_size != RAR5_RECOVERY_CHUNK_FIXED_HEADER_SIZE + plan.data_shards * 8
+            || !plan.group_count.is_multiple_of(2)
+            || !plan.is_framed()
+        {
+            return None;
+        }
+        let offset = field(0x16, 8);
+        let slice = offset / plan.slice_len();
+        let range = plan.slice_range(slice);
+        if slice >= plan.slices()
+            || range.start != offset
+            || chunk_size != plan.header_size + (range.end - range.start)
+        {
+            return None;
+        }
+        Some(Self {
+            plan,
+            protected_size: field(0x22, 8),
+            last_shard_len: field(0x1e, 4),
+            shard_index: shard_index as usize,
+            slice,
+            chunk_size: chunk_size as usize,
+        })
+    }
+
     /// How many bytes after the protected prefix the last data shard takes in.
     /// Where one shard holds an odd-sized prefix, RAR fills its last word with
     /// the byte that follows, the first of the recovery record's own header,
     /// and not with the zero it uses elsewhere.
     fn overrun(&self) -> usize {
-        let last_start = (self.plan.data_shards - 1) * self.plan.group_count;
+        let range = self.plan.slice_range(self.slice);
+        let last_start = (self.plan.data_shards - 1) * self.plan.group_count + range.start;
         self.protected_size
             .checked_sub(last_start)
             .map_or(0, |inside| {
-                let covered = self.last_shard_len.min(self.plan.group_count);
+                let covered = self.last_shard_len.min(range.end - range.start);
                 covered.saturating_sub(inside) as usize
             })
     }
+
+    /// Where the chunk starts in its record.
+    fn position(&self) -> Option<usize> {
+        let chunk = self.plan.header_size + self.plan.slice_len();
+        let in_shard = self.slice.checked_mul(chunk)?;
+        let position = (self.shard_index as u64)
+            .checked_mul(self.plan.shard_size)?
+            .checked_add(in_shard)?;
+        usize::try_from(position).ok()
+    }
+}
+
+/// How many recovery shards of `plan` have all their chunks among `chunks`.
+fn whole_recovery_shards<'a>(
+    plan: InlineRecoveryPlan,
+    chunks: impl Iterator<Item = &'a InlineRecoveryChunk>,
+) -> u64 {
+    let mut found = chunks
+        .map(|chunk| (chunk.header.shard_index, chunk.header.slice))
+        .collect::<Vec<_>>();
+    found.sort_unstable();
+    found.dedup();
+    found
+        .chunk_by(|left, right| left.0 == right.0)
+        .filter(|shard| shard.len() as u64 == plan.slices())
+        .count() as u64
+}
+
+#[derive(Debug, Clone)]
+struct InlineRecoveryChunk {
+    header: ChunkHeader,
+    data_shard_states: Vec<u64>,
+    parity: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -1179,157 +1351,282 @@ fn repair_inline_recovery_prefix_shards_with_workspace_limit<F>(
     protected_size: usize,
     readable: usize,
     recovery_data: &[u8],
-    mut read_range: F,
+    read_range: F,
     control: &crate::read_control::ReadControl,
     workspace_limit: u64,
 ) -> Result<Vec<(std::ops::Range<usize>, Vec<u8>)>>
 where
     F: FnMut(std::ops::Range<usize>) -> Result<Vec<u8>>,
 {
+    let SliceRepairs { repaired, failed } = repair_inline_recovery_slices(
+        protected_size,
+        readable,
+        recovery_data,
+        read_range,
+        control,
+        workspace_limit,
+    )?;
+    match failed.into_iter().next() {
+        Some((_, error)) => Err(error),
+        None => Ok(repaired),
+    }
+}
+
+/// What came of repairing each slice of a protected prefix by itself.
+#[derive(Debug)]
+struct SliceRepairs {
+    /// In order.
+    repaired: Vec<(std::ops::Range<usize>, Vec<u8>)>,
+    /// In order. Still damaged, or can't be checked for want of chunks that
+    /// agree with one another.
+    failed: Vec<(u64, Error)>,
+}
+
+/// A slice that can't be repaired is no error here, so the others can be used.
+fn repair_inline_recovery_slices<F>(
+    protected_size: usize,
+    readable: usize,
+    recovery_data: &[u8],
+    mut read_range: F,
+    control: &crate::read_control::ReadControl,
+    workspace_limit: u64,
+) -> Result<SliceRepairs>
+where
+    F: FnMut(std::ops::Range<usize>) -> Result<Vec<u8>>,
+{
     let mut poller = control.poller();
     check_repair(control)?;
-    let chunks = parse_available_inline_recovery_chunks_with_control(recovery_data, control)?;
-    let first = chunks.first().ok_or(Error::BadRecoveryChunk)?;
-    if first.protected_size != protected_size as u64 {
+    let mut chunks = parse_available_inline_recovery_chunks_with_control(recovery_data, control)?;
+    let first = &chunks.first().ok_or(Error::BadRecoveryChunk)?.header;
+    let plan = first.plan;
+    if first.protected_size != protected_size as u64
+        || chunks.iter().any(|chunk| {
+            chunk.header.plan != plan || chunk.header.protected_size != protected_size as u64
+        })
+    {
         return Err(Error::BadRecoveryChunk);
     }
-    if chunks.iter().any(|chunk| {
-        chunk.plan != first.plan
-            || chunk.protected_size != first.protected_size
-            || chunk.data_shard_states != first.data_shard_states
-    }) {
-        return Err(Error::BadRecoveryChunk);
+    let shard_ranges = split_prefix_shard_ranges(protected_size, plan)?;
+    let slice_len =
+        usize::try_from(plan.slice_len().min(plan.group_count)).map_err(|_| Error::PlanOverflow)?;
+
+    // A record can claim any number of slices beyond the prefix. They hold
+    // nothing to repair.
+    let slices = plan
+        .slices()
+        .min((protected_size as u64).div_ceil(plan.slice_len()).max(1));
+    chunks.sort_by_key(|chunk| chunk.header.slice);
+    let mut groups = chunks
+        .chunk_by(|left, right| left.header.slice == right.header.slice)
+        .peekable();
+    let mut intact = Vec::new();
+    let mut failed = Vec::new();
+    for slice in 0..slices {
+        poller.check(0).map_err(|_| Error::Cancelled)?;
+        match groups.next_if(|group| group[0].header.slice == slice) {
+            Some(group)
+                if group
+                    .iter()
+                    .all(|chunk| chunk.data_shard_states == group[0].data_shard_states) =>
+            {
+                intact.push(SliceChunks::new(group, &shard_ranges, readable));
+            }
+            _ => failed.push((slice, Error::BadRecoveryChunk)),
+        }
     }
 
-    let plan = first.plan;
-    let shard_len = usize::try_from(plan.group_count).map_err(|_| Error::PlanOverflow)?;
-    let shard_ranges = split_prefix_shard_ranges(protected_size, plan)?;
-    let overrun = first.overrun();
-    let covered_size = protected_size
-        .checked_add(overrun)
-        .filter(|&size| size <= readable)
-        .unwrap_or(protected_size);
-    // What a shard's checksum and parity take in, which only for the last one
-    // can be more than its part of the prefix.
-    let mut covered = shard_ranges.clone();
-    if let Some(last) = covered.last_mut() {
-        last.end = covered_size;
-    }
     // Admit the largest requested range before CRC discovery asks the caller
     // to materialize it. Arbitrary additional callback allocations are outside
     // our policy; the requested byte range is bounded here.
+    let scratch = slice_len.min(readable);
     admit_repair_workspace_with_limit(
-        repair_solve_workspace_required(
-            shard_ranges.len(),
-            0,
-            shard_len,
-            0,
-            shard_len.min(covered_size),
-        )?,
+        repair_solve_workspace_required(shard_ranges.len(), 0, slice_len, 0, scratch)?,
         workspace_limit,
     )?;
-    let mut damaged = Vec::new();
-    for (index, range) in covered.iter().enumerate() {
-        poller.check(0).map_err(|_| Error::Cancelled)?;
-        let shard = read_range(range.clone())?;
-        if shard.len() != range.len() {
-            return Err(Error::ShardSizeMismatch);
+    // Shard by shard, to read the prefix in order.
+    let mut damaged = vec![Vec::new(); intact.len()];
+    for index in 0..shard_ranges.len() {
+        for (slice, damaged) in intact.iter().zip(&mut damaged) {
+            poller.check(0).map_err(|_| Error::Cancelled)?;
+            let shard = read_exactly(&mut read_range, slice.covered(index))?;
+            if repair_crc(&shard, 0, control)? != slice.chunks[0].data_shard_states[index] {
+                damaged.push(index);
+            }
         }
-        if repair_crc(&shard, 0, control)? != first.data_shard_states[index] {
-            damaged.push(index);
-        }
-    }
-    if damaged.is_empty() {
-        return Ok(Vec::new());
-    }
-    if damaged.len() > chunks.len() {
-        return Err(Error::TooManyDamagedShards);
     }
 
-    let output_bytes = damaged.iter().try_fold(0u64, |bytes, &index| {
-        bytes
-            .checked_add(shard_ranges[index].len().next_multiple_of(2) as u64)
-            .ok_or(Error::PlanOverflow)
-    })?;
-    admit_repair_workspace_with_limit(
-        repair_solve_workspace_required(
-            shard_ranges.len(),
-            damaged.len(),
-            shard_len,
-            output_bytes,
-            shard_len.min(covered_size),
-        )?,
-        workspace_limit,
-    )?;
-
-    let recovery_rows: Vec<_> = chunks[..damaged.len()]
-        .iter()
-        .map(|chunk| (chunk.shard_index, chunk.parity.as_slice()))
-        .collect();
-    let gf = shared_gf16();
-    // Only damaged columns and available rows participate in the solve. A
-    // high row index is an index, not a request to allocate preceding rows.
-    let equations = recovery_equations(gf, shard_ranges.len(), &damaged, &recovery_rows, control)?;
-    let inverse = invert_linear_system_matrix_with_control(gf, &equations, control)?;
-    // Each row's right-hand side starts as its parity and has every surviving
-    // shard folded out of it, leaving only the damaged shards' terms.
-    let mut rhs = Vec::with_capacity(recovery_rows.len());
-    for (_, parity) in &recovery_rows {
-        check_repair(control)?;
-        rhs.push(parity.to_vec());
-    }
-    let mut damaged_lookup = vec![false; shard_ranges.len()];
-    for &index in &damaged {
-        damaged_lookup[index] = true;
-    }
-
-    for (data_index, range) in covered.iter().enumerate() {
-        if damaged_lookup[data_index] || range.is_empty() {
+    let mut repaired = Vec::new();
+    let mut output_bytes = 0u64;
+    for (slice, damaged) in intact.iter().zip(damaged) {
+        if damaged.is_empty() {
             continue;
         }
-        check_repair(control)?;
-        let shard = read_range(range.clone())?;
-        if shard.len() != range.len() {
-            return Err(Error::ShardSizeMismatch);
+        if damaged.len() > slice.chunks.len() {
+            failed.push((slice.chunks[0].header.slice, Error::TooManyDamagedShards));
+            continue;
         }
-        for (&(row, _), rhs) in recovery_rows.iter().zip(&mut rhs) {
+        output_bytes = damaged.iter().try_fold(output_bytes, |bytes, &index| {
+            bytes
+                .checked_add(slice.part(index).len().next_multiple_of(2) as u64)
+                .ok_or(Error::PlanOverflow)
+        })?;
+        admit_repair_workspace_with_limit(
+            repair_solve_workspace_required(
+                shard_ranges.len(),
+                damaged.len(),
+                slice_len,
+                output_bytes,
+                scratch,
+            )?,
+            workspace_limit,
+        )?;
+        repaired.extend(slice.repair(damaged, &mut read_range, control)?);
+    }
+    repaired.sort_by_key(|(range, _)| range.start);
+    failed.sort_by_key(|&(slice, _)| slice);
+    Ok(SliceRepairs { repaired, failed })
+}
+
+fn read_exactly<F>(read_range: &mut F, range: std::ops::Range<usize>) -> Result<Vec<u8>>
+where
+    F: FnMut(std::ops::Range<usize>) -> Result<Vec<u8>>,
+{
+    let len = range.len();
+    let bytes = read_range(range)?;
+    if bytes.len() != len {
+        return Err(Error::ShardSizeMismatch);
+    }
+    Ok(bytes)
+}
+
+/// The intact chunks of one slice, at least one, and the bytes of the prefix
+/// they protect.
+struct SliceChunks<'a> {
+    chunks: &'a [InlineRecoveryChunk],
+    shard_ranges: &'a [std::ops::Range<usize>],
+    /// Bytes after the prefix that the last shard takes in and that are within
+    /// reach.
+    overrun: usize,
+}
+
+impl<'a> SliceChunks<'a> {
+    fn new(
+        chunks: &'a [InlineRecoveryChunk],
+        shard_ranges: &'a [std::ops::Range<usize>],
+        readable: usize,
+    ) -> Self {
+        let mut slice = Self {
+            chunks,
+            shard_ranges,
+            overrun: 0,
+        };
+        let overrun = chunks[0].header.overrun();
+        let end = slice.part(shard_ranges.len() - 1).end;
+        if overrun <= readable.saturating_sub(end) {
+            slice.overrun = overrun;
+        }
+        slice
+    }
+
+    fn part(&self, index: usize) -> std::ops::Range<usize> {
+        let shard = &self.shard_ranges[index];
+        let header = &self.chunks[0].header;
+        // Both lie within a shard, whose width split_prefix_shard_ranges
+        // admitted as a native size.
+        let range = header.plan.slice_range(header.slice);
+        let at = |offset: u64| shard.start.saturating_add(offset as usize).min(shard.end);
+        at(range.start)..at(range.end)
+    }
+
+    /// What a shard's checksum and parity take in, which only for the last one
+    /// can be more than its part of the prefix.
+    fn covered(&self, index: usize) -> std::ops::Range<usize> {
+        let mut part = self.part(index);
+        if index == self.shard_ranges.len() - 1 {
+            part.end += self.overrun;
+        }
+        part
+    }
+
+    /// Solves for the `damaged` shards' parts, no more than there are chunks.
+    fn repair<F>(
+        &self,
+        mut damaged: Vec<usize>,
+        read_range: &mut F,
+        control: &crate::read_control::ReadControl,
+    ) -> Result<Vec<(std::ops::Range<usize>, Vec<u8>)>>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<u8>>,
+    {
+        let data_count = self.shard_ranges.len();
+        let recovery_rows: Vec<_> = self.chunks[..damaged.len()]
+            .iter()
+            .map(|chunk| (chunk.header.shard_index, chunk.parity.as_slice()))
+            .collect();
+        let gf = shared_gf16();
+        // Only damaged columns and available rows participate in the solve. A
+        // high row index is an index, not a request to allocate preceding rows.
+        let equations = recovery_equations(gf, data_count, &damaged, &recovery_rows, control)?;
+        let inverse = invert_linear_system_matrix_with_control(gf, &equations, control)?;
+        // Each row's right-hand side starts as its parity and has every surviving
+        // shard folded out of it, leaving only the damaged shards' terms.
+        let mut rhs = Vec::with_capacity(recovery_rows.len());
+        for (_, parity) in &recovery_rows {
             check_repair(control)?;
-            let coefficient = recovery_coefficient(gf, shard_ranges.len(), row, data_index)?;
-            accumulate_scaled(rhs, &shard, coefficient);
+            rhs.push(parity.to_vec());
         }
-    }
-
-    // Whole words, so the folds never split one; the padding byte is dropped after.
-    let mut repaired = damaged
-        .iter()
-        .map(|&index| vec![0; shard_ranges[index].len().next_multiple_of(2)])
-        .collect::<Vec<_>>();
-    fold_inverse(
-        &inverse,
-        &rhs,
-        &mut repaired
-            .iter_mut()
-            .map(Vec::as_mut_slice)
-            .collect::<Vec<_>>(),
-        control,
-    )?;
-    for (output, &index) in repaired.iter_mut().zip(&damaged) {
-        output.truncate(shard_ranges[index].len());
-    }
-
-    // The damage can be in the bytes after the prefix alone.
-    if overrun != 0 && damaged.last() == Some(&(shard_ranges.len() - 1)) {
-        let range = shard_ranges[shard_ranges.len() - 1].clone();
-        if repaired.last() == Some(&read_range(range)?) {
-            damaged.pop();
-            repaired.pop();
+        let mut damaged_lookup = vec![false; data_count];
+        for &index in &damaged {
+            damaged_lookup[index] = true;
         }
+
+        for (data_index, &is_damaged) in damaged_lookup.iter().enumerate() {
+            let range = self.covered(data_index);
+            if is_damaged || range.is_empty() {
+                continue;
+            }
+            check_repair(control)?;
+            let shard = read_exactly(read_range, range)?;
+            for (&(row, _), rhs) in recovery_rows.iter().zip(&mut rhs) {
+                check_repair(control)?;
+                let coefficient = recovery_coefficient(gf, data_count, row, data_index)?;
+                accumulate_scaled(rhs, &shard, coefficient);
+            }
+        }
+
+        // Whole words, so the folds never split one; the padding byte is dropped after.
+        let mut repaired = damaged
+            .iter()
+            .map(|&index| vec![0; self.part(index).len().next_multiple_of(2)])
+            .collect::<Vec<_>>();
+        fold_inverse(
+            &inverse,
+            &rhs,
+            &mut repaired
+                .iter_mut()
+                .map(Vec::as_mut_slice)
+                .collect::<Vec<_>>(),
+            control,
+        )?;
+        for (output, &index) in repaired.iter_mut().zip(&damaged) {
+            output.truncate(self.part(index).len());
+        }
+
+        // The damage can be in the bytes after the prefix alone.
+        let has_overrun = self.chunks[0].header.overrun() != 0;
+        if has_overrun && damaged.last() == Some(&(data_count - 1)) {
+            let range = self.part(data_count - 1);
+            if repaired.last() == Some(&read_range(range)?) {
+                damaged.pop();
+                repaired.pop();
+            }
+        }
+        Ok(damaged
+            .into_iter()
+            .zip(repaired)
+            .map(|(index, data)| (self.part(index), data))
+            .collect())
     }
-    Ok(damaged
-        .into_iter()
-        .zip(repaired)
-        .map(|(index, data)| (shard_ranges[index].clone(), data))
-        .collect())
 }
 
 /// What a raw inline-recovery repair knows beyond the archive bytes.
@@ -1496,7 +1793,7 @@ fn admit_record_rebuild(plan: InlineRecoveryPlan, input_len: u64) -> Result<()> 
             repair_workspace_product(matrix_cells, std::mem::size_of::<u16>() as u64)?,
             parity_bytes,
             repair_workspace_product(plan.recovery_shards, row_descriptors)?,
-            repair_workspace_product(plan.data_shards, std::mem::size_of::<u64>() as u64)?,
+            shard_state_bytes(plan),
             // At most twice the framed record capacity plus its previous buffer
             // while Vec growth replaces it. This is deliberately conservative.
             repair_workspace_product(plan.payload_size()?, 3)?,
@@ -1515,6 +1812,7 @@ pub(crate) struct RecordLayout {
     pub(crate) record: std::ops::Range<usize>,
     /// The chunks belonging to the record, as the prefix repair takes them.
     pub(crate) recovery_data: Vec<u8>,
+    /// Recovery shards with every chunk intact.
     pub(crate) available: u64,
 }
 
@@ -1535,30 +1833,19 @@ pub(crate) fn record_layout(
         record_range,
     )?;
     let first = found.first().ok_or(Error::BadRecoveryChunk)?;
-    let plan = first.chunk.plan;
+    let plan = first.chunk.header.plan;
     let protected_size =
-        usize::try_from(first.chunk.protected_size).map_err(|_| Error::PlanOverflow)?;
+        usize::try_from(first.chunk.header.protected_size).map_err(|_| Error::PlanOverflow)?;
     let mut recovery_data = Vec::new();
     for chunk in &found {
         check_repair(control)?;
-        let shard_size = chunk.chunk.plan.shard_size as usize;
-        recovery_data.extend_from_slice(&read(chunk.offset..chunk.offset + shard_size)?);
+        let end = chunk.offset + chunk.chunk.header.chunk_size;
+        recovery_data.extend_from_slice(&read(chunk.offset..end)?);
     }
-    let mut indices = found
-        .iter()
-        .map(|chunk| chunk.chunk.shard_index)
-        .collect::<Vec<_>>();
-    indices.sort_unstable();
-    indices.dedup();
+    let available = whole_recovery_shards(plan, found.iter().map(|found| &found.chunk));
     let start = found
         .iter()
-        .filter_map(|chunk| {
-            let distance = chunk
-                .chunk
-                .shard_index
-                .checked_mul(plan.shard_size as usize)?;
-            chunk.offset.checked_sub(distance)
-        })
+        .filter_map(|found| found.offset.checked_sub(found.chunk.header.position()?))
         .min()
         .ok_or(Error::BadRecoveryChunk)?;
     let payload_len = usize::try_from(plan.payload_size()?).map_err(|_| Error::PlanOverflow)?;
@@ -1568,7 +1855,7 @@ pub(crate) fn record_layout(
         protected_size,
         record: start..end,
         recovery_data,
-        available: indices.len() as u64,
+        available,
     })
 }
 
@@ -1629,10 +1916,10 @@ fn select_record_chunks(
     };
     let protected_size = chunks
         .iter()
-        .map(|found| found.chunk.protected_size)
+        .map(|found| found.chunk.header.protected_size)
         .max()
         .ok_or(Error::BadRecoveryChunk)?;
-    chunks.retain(|found| found.chunk.protected_size == protected_size);
+    chunks.retain(|found| found.chunk.header.protected_size == protected_size);
     Ok(chunks)
 }
 
@@ -1659,13 +1946,13 @@ fn find_inline_recovery_chunks_in(
     let mut offset = 0usize;
     while let Some(start) = next_recovery_marker(read, offset, len, control)? {
         if let Some(chunk) = recovery_chunk_at(read, start, len, control)? {
-            // Parsing already checked that this entire declared shard fits.
-            let shard_size = chunk.plan.shard_size as usize;
+            // Parsing already checked that the whole chunk fits.
+            let chunk_size = chunk.header.chunk_size;
             chunks.push(FoundInlineRecoveryChunk {
                 offset: start,
                 chunk,
             });
-            offset = start + shard_size;
+            offset = start + chunk_size;
             continue;
         }
         check_repair(control)?;
@@ -1710,33 +1997,12 @@ fn recovery_chunk_at(
     if remaining < 0x48 {
         return Ok(None);
     }
-    let head = read(start..start + 0x48)?;
-    let field = |at: usize, width: usize| {
-        head[at..at + width]
-            .iter()
-            .rev()
-            .fold(0u64, |value, &byte| (value << 8) | u64::from(byte))
-    };
-    let total_size = field(0x0c, 4);
-    let header_size = field(0x10, 4);
-    let data_shards = field(0x3a, 2);
-    let recovery_shards = field(0x3c, 2);
-    let plausible = header_size >= RAR5_RECOVERY_CHUNK_FIXED_HEADER_SIZE
-        && header_size <= total_size
-        && total_size <= remaining as u64
-        && head[0x14] == 1
-        && head[0x15] == 1
-        && field(0x2a, 8).is_multiple_of(2)
-        && field(0x32, 8) == total_size
-        && data_shards != 0
-        && recovery_shards != 0
-        && data_shards + recovery_shards <= FIELD_SIZE as u64
-        && field(0x3e, 2) < recovery_shards
-        && header_size == 0x48 + data_shards * 8;
-    if !plausible {
+    let Some(header) = ChunkHeader::parse(&read(start..start + 0x48)?)
+        .filter(|header| header.chunk_size <= remaining)
+    else {
         return Ok(None);
-    }
-    let chunk = read(start..start + total_size as usize)?;
+    };
+    let chunk = read(start..start + header.chunk_size)?;
     match parse_inline_recovery_chunk_with_control(&chunk, control) {
         Ok(chunk) => Ok(Some(chunk)),
         Err(Error::Cancelled) => Err(Error::Cancelled),
@@ -1859,15 +2125,11 @@ pub(crate) fn inline_recovery_chunk_counts_with_control(
 ) -> Result<(u64, u64)> {
     check_repair(control)?;
     let chunks = parse_available_inline_recovery_chunks_with_control(recovery_data, control)?;
-    let first = chunks.first().ok_or(Error::BadRecoveryChunk)?;
-    let expected = first.plan.recovery_shards;
-    let mut indices = chunks
-        .iter()
-        .map(|chunk| chunk.shard_index)
-        .collect::<Vec<_>>();
-    indices.sort_unstable();
-    indices.dedup();
-    Ok((indices.len() as u64, expected))
+    let plan = chunks.first().ok_or(Error::BadRecoveryChunk)?.header.plan;
+    Ok((
+        whole_recovery_shards(plan, chunks.iter()),
+        plan.recovery_shards,
+    ))
 }
 
 fn parse_inline_recovery_chunk_with_control(
@@ -1875,77 +2137,28 @@ fn parse_inline_recovery_chunk_with_control(
     control: &crate::read_control::ReadControl,
 ) -> Result<InlineRecoveryChunk> {
     check_repair(control)?;
-    if input.len() < 0x48 || &input[..4] != b"{RB}" {
-        return Err(Error::BadRecoveryChunk);
-    }
-    // The fixed 0x48-byte prefix is present, so all fixed fields fit.
-    let total_size = u32::from_le_bytes(input[0x0c..0x10].try_into().unwrap()) as u64;
-    let header_size = u32::from_le_bytes(input[0x10..0x14].try_into().unwrap()) as u64;
-    if header_size < RAR5_RECOVERY_CHUNK_FIXED_HEADER_SIZE || header_size > total_size {
-        return Err(Error::BadRecoveryChunk);
-    }
-    // Both values came from u32 fields, which fit usize on supported targets.
-    let total_size_usize = total_size as usize;
-    let header_size_usize = header_size as usize;
-    if input.len() < total_size_usize {
-        return Err(Error::BadRecoveryChunk);
-    }
+    let header = ChunkHeader::parse(input)
+        .filter(|header| header.chunk_size <= input.len())
+        .ok_or(Error::BadRecoveryChunk)?;
+    let input = &input[..header.chunk_size];
     let expected_crc = u64::from_le_bytes(input[0x04..0x0c].try_into().unwrap());
-    let actual_crc = !repair_crc(&input[0x0c..total_size_usize], CRC64_XZ_INIT, control)?;
+    let actual_crc = !repair_crc(&input[0x0c..], CRC64_XZ_INIT, control)?;
     if actual_crc != expected_crc {
         return Err(Error::BadRecoveryChunk);
     }
-    if input[0x14] != 1 || input[0x15] != 1 {
-        return Err(Error::BadRecoveryChunk);
-    }
 
-    let last_shard_len = u32::from_le_bytes(input[0x1e..0x22].try_into().unwrap()) as u64;
-    let protected_size = u64::from_le_bytes(input[0x22..0x2a].try_into().unwrap());
-    let group_count = u64::from_le_bytes(input[0x2a..0x32].try_into().unwrap());
-    if !group_count.is_multiple_of(2) {
-        return Err(Error::BadRecoveryChunk);
-    }
-    let shard_size = u64::from_le_bytes(input[0x32..0x3a].try_into().unwrap());
-    let data_shards = u16::from_le_bytes(input[0x3a..0x3c].try_into().unwrap()) as u64;
-    let recovery_shards = u16::from_le_bytes(input[0x3c..0x3e].try_into().unwrap()) as u64;
-    if data_shards == 0 || recovery_shards == 0 || data_shards + recovery_shards > FIELD_SIZE as u64
-    {
-        return Err(Error::BadRecoveryChunk);
-    }
-    let shard_index = u16::from_le_bytes(input[0x3e..0x40].try_into().unwrap()) as usize;
-    let plan = InlineRecoveryPlan {
-        data_shards,
-        recovery_shards,
-        group_count,
-        header_size,
-        shard_size,
-    };
-    if shard_size != total_size
-        || shard_index >= recovery_shards as usize
-        || header_size_usize != 0x48 + data_shards as usize * 8
-    {
-        return Err(Error::BadRecoveryChunk);
-    }
-
-    let mut data_shard_states = Vec::with_capacity(data_shards as usize);
-    let mut pos = 0x40;
-    for _ in 0..data_shards {
+    // The header ends in one more checksum, the same in every chunk, which
+    // isn't of a data shard.
+    let (fields, parity) = input.split_at(header.plan.header_size as usize);
+    let mut data_shard_states = Vec::with_capacity(header.plan.data_shards as usize);
+    for state in fields[0x40..fields.len() - 8].as_chunks::<8>().0 {
         check_repair(control)?;
-        data_shard_states.push(u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap()));
-        pos += 8;
-    }
-    let _final_state = u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap());
-    let parity = input[header_size_usize..total_size_usize].to_vec();
-    if parity.len() as u64 != group_count {
-        return Err(Error::BadRecoveryChunk);
+        data_shard_states.push(u64::from_le_bytes(*state));
     }
     Ok(InlineRecoveryChunk {
-        plan,
-        protected_size,
-        last_shard_len,
-        shard_index,
+        header,
         data_shard_states,
-        parity,
+        parity: parity.to_vec(),
     })
 }
 
@@ -2384,6 +2597,9 @@ mod legacy_reference {
 }
 
 #[cfg(test)]
+mod slice_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         build_inline_recovery_data_for_plan, build_structural_inline_recovery_data,
@@ -2396,7 +2612,7 @@ mod tests {
         MAX_WINRAR602_DATA_SHARDS,
     };
 
-    fn recovery_test_bytes(len: usize, seed: u32) -> Vec<u8> {
+    pub(super) fn recovery_test_bytes(len: usize, seed: u32) -> Vec<u8> {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         (0..len)
             .map(|index| {
@@ -3450,7 +3666,8 @@ mod tests {
             (0, 0, [1, 1, 0, 80, 80]),
             (200 * 1024, 1000, [200, 200, 1024, 1672, 2696]),
             (boundary, 1, [200, 2, 65_536, 1672, 67_208]),
-            (boundary + 1, 1, [200, 2, 65_538, 1672, 67_210]),
+            (boundary + 1, 1, [200, 2, 65_538, 1672, 68_882]),
+            (20_000_154, 3, [200, 6, 100_002, 1672, 103_346]),
         ] {
             assert_eq!(
                 plan_inline_recovery(prefix, percent).unwrap(),
@@ -3470,22 +3687,25 @@ mod tests {
         assert_eq!(largest.group_count, u64::MAX.div_ceil(200) + 1);
         assert_eq!(
             largest.shard_size,
-            largest.header_size + largest.group_count
+            largest.group_count.div_ceil(0x10000) * largest.header_size + largest.group_count
         );
     }
 
     #[test]
-    fn the_streamed_plan_check_stops_where_the_shard_size_outgrows_32_bits() {
+    fn the_streamed_plan_check_stops_where_one_chunk_would_outgrow_32_bits() {
         assert_eq!(MAX_STREAMED_RECOVERY_PREFIX, 858_993_124_400);
         for percent in [1, 5, 100] {
             let largest = plan_inline_recovery(MAX_STREAMED_RECOVERY_PREFIX, percent).unwrap();
-            assert_eq!(largest.shard_size, u64::from(u32::MAX) - 1);
+            assert_eq!(
+                largest.header_size + largest.group_count,
+                u64::from(u32::MAX) - 1
+            );
             assert_eq!(
                 check_streamable_plan(largest),
                 Ok(largest.payload_size().unwrap())
             );
             let over = plan_inline_recovery(MAX_STREAMED_RECOVERY_PREFIX + 1, percent).unwrap();
-            assert_eq!(over.shard_size, u64::from(u32::MAX) + 1);
+            assert_eq!(over.header_size + over.group_count, u64::from(u32::MAX) + 1);
             assert_eq!(check_streamable_plan(over), Err(Error::PlanOverflow));
         }
         assert_eq!(
@@ -3960,14 +4180,11 @@ mod tests {
         assert_eq!(plan.header_size, 1672);
         assert_eq!(plan.group_count, 65_538);
         assert_eq!(recovery_data.len(), plan.payload_size().unwrap() as usize);
-        for shard_index in 0..plan.recovery_shards as usize {
-            let chunk_start = shard_index * plan.shard_size as usize;
-            let chunk_end = chunk_start + plan.shard_size as usize;
-            let chunk = &recovery_data[chunk_start..chunk_end];
-            assert_eq!(
-                u32::from_le_bytes(chunk[0x0c..0x10].try_into().unwrap()) as u64,
-                plan.shard_size
-            );
+        let mut sizes = Vec::new();
+        let mut rest = &recovery_data[..];
+        while !rest.is_empty() {
+            let size = u32::from_le_bytes(rest[0x0c..0x10].try_into().unwrap()) as usize;
+            let (chunk, after) = rest.split_at(size);
             assert_eq!(
                 u32::from_le_bytes(chunk[0x10..0x14].try_into().unwrap()) as u64,
                 plan.header_size
@@ -3976,7 +4193,11 @@ mod tests {
                 u64::from_le_bytes(chunk[0x04..0x0c].try_into().unwrap()),
                 crc64_xz(&chunk[0x0c..])
             );
+            sizes.push(size);
+            rest = after;
         }
+        // The two groups past 64 Ki are a slice of their own.
+        assert_eq!(sizes, [67_208, 1674, 67_208, 1674]);
 
         assert_eq!(
             repair_inline_recovery_prefix(&prefix, &recovery_data).unwrap(),

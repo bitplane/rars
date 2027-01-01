@@ -2235,6 +2235,8 @@ pub struct RecoveryRepairReport {
     pub data_repaired: bool,
     pub recovery_record_rebuilt: bool,
     pub end_record_rebuilt: bool,
+    /// Recovery shards found whole: one that lost some of its chunks doesn't
+    /// count, though the rest are used.
     pub available_recovery_shards: Option<u64>,
     pub expected_recovery_shards: Option<u64>,
 }

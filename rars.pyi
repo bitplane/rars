@@ -808,7 +808,8 @@ class RepairReport:
     @property
     def end_record_rebuilt(self) -> bool: ...
     @property
-    def available_recovery_shards(self) -> int | None: ...
+    def available_recovery_shards(self) -> int | None:
+        """Recovery shards found whole: one that lost some of its chunks doesn't count, though the rest are used."""
     @property
     def expected_recovery_shards(self) -> int | None: ...
 
