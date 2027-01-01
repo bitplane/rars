@@ -31,24 +31,7 @@ pub(super) fn filter_search_bytes() -> usize {
 /// and on the workers of the pool it runs in.
 #[cfg(test)]
 pub(super) fn with_filter_search_bytes<T: Send>(bytes: usize, run: impl FnOnce() -> T + Send) -> T {
-    let was = FILTER_SEARCH_HERE.replace(bytes);
-    #[cfg(all(
-        feature = "parallel",
-        not(all(target_arch = "wasm32", target_os = "unknown"))
-    ))]
-    let result = rayon::ThreadPoolBuilder::new()
-        .num_threads(rayon::current_num_threads())
-        .start_handler(move |_| FILTER_SEARCH_HERE.set(bytes))
-        .build()
-        .unwrap()
-        .install(run);
-    #[cfg(any(
-        not(feature = "parallel"),
-        all(target_arch = "wasm32", target_os = "unknown")
-    ))]
-    let result = run();
-    FILTER_SEARCH_HERE.set(was);
-    result
+    crate::parallel::with_setting(&FILTER_SEARCH_HERE, bytes, run)
 }
 
 /// The most one filter search covers: a run, or a piece of one.

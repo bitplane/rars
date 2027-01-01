@@ -148,6 +148,29 @@ mod threaded {
             .unwrap()
     }
 
+    // A pool's workers start with every thread local at its default, so the
+    // test's own setting, and being private, have to be set on each.
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn with_setting<T: Send>(
+        setting: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+        value: usize,
+        run: impl FnOnce() -> T + Send,
+    ) -> T {
+        let was = setting.replace(value);
+        let private = PRIVATE_POOL.get();
+        let result = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads())
+            .start_handler(move |_| {
+                setting.set(value);
+                PRIVATE_POOL.set(private);
+            })
+            .build()
+            .unwrap()
+            .install(run);
+        setting.set(was);
+        result
+    }
+
     #[cfg(any(test, feature = "write"))]
     impl Drop for FanOut {
         fn drop(&mut self) {
@@ -611,6 +634,25 @@ mod threaded {
     all(target_arch = "wasm32", target_os = "unknown")
 ))]
 mod sequential {
+    #[cfg(all(
+        test,
+        feature = "write",
+        any(
+            not(feature = "parallel"),
+            all(target_arch = "wasm32", target_os = "unknown")
+        )
+    ))]
+    pub(crate) fn with_setting<T>(
+        setting: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+        value: usize,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let was = setting.replace(value);
+        let result = run();
+        setting.set(was);
+        result
+    }
+
     /// Process preallocated slots without allocating a separate result vector.
     /// Returns only after every admitted callback has finished.
     #[cfg(any(test, feature = "write", feature = "encryption", feature = "recovery"))]

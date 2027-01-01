@@ -30,16 +30,30 @@ fn integers(count: usize) -> Vec<u8> {
         .collect()
 }
 
-fn nearest(input: &[u8], pos: usize, length: usize, reach: usize) -> usize {
-    (1..=reach.min(pos))
-        .find(|&back| input[pos - back..pos - back + length] == input[pos..pos + length])
-        .unwrap_or(0)
+fn nearest(input: &[u8], length: usize, reach: usize) -> Vec<usize> {
+    let mut last = std::collections::HashMap::new();
+    input
+        .windows(length)
+        .enumerate()
+        .map(|(pos, bytes)| {
+            let back = last.insert(bytes, pos).map_or(0, |at| pos - at);
+            if back <= reach {
+                back
+            } else {
+                0
+            }
+        })
+        .collect()
 }
 
 #[test]
 fn short_matches_are_real_and_mostly_the_nearest() {
     for symbols in [2, 16, 64, 256] {
         let input = noise(symbols, 20_000, symbols);
+        let copies = [
+            nearest(&input, 2, TWO_REACH),
+            nearest(&input, 3, THREE_REACH),
+        ];
         for start in [0, 1, 300, THREE_REACH + 100] {
             let mut finder = ShortMatches::new(&input, start);
             let (mut there, mut found) = ([0usize; 2], [0usize; 2]);
@@ -49,7 +63,7 @@ fn short_matches_are_real_and_mostly_the_nearest() {
                     [(2, TWO_REACH), (3, THREE_REACH)].into_iter().enumerate()
                 {
                     let back = at[kind] as usize;
-                    let near = nearest(&input, pos, length, reach);
+                    let near = copies[kind][pos];
                     there[kind] += usize::from(near != 0);
                     found[kind] += usize::from(back != 0 && back == near);
                     if back != 0 {
