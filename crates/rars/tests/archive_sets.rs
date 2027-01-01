@@ -1458,6 +1458,31 @@ fn starting_here_leaves_out_what_began_before_whether_or_not_it_is_there() {
 }
 
 #[test]
+fn starting_here_leaves_out_what_began_before_even_in_a_volume_numbered_as_the_first() {
+    let set = set(ArchiveVersion::Rar50, true, false);
+    let last = set.volumes.len() - 1;
+    let (whole, cut) = set.within(last..last + 1);
+    assert_eq!(cut.len(), 1, "the last volume starts inside a member");
+    let mut volume = set.volumes[last].clone();
+    // The main header: a checksum, its size, its type and flags, the archive's flags, its number.
+    assert_eq!(volume[13..17], [1, 0, 3, last as u8]);
+    volume[16] = 0;
+    let end = 13 + usize::from(volume[12]);
+    let crc = rars::crc32::crc32(&volume[12..end]);
+    volume[8..12].copy_from_slice(&crc.to_le_bytes());
+
+    let here = ReadOptions::new().start(VolumeStart::Here);
+    let archive = Archive::open_with_options(volume.clone(), here).unwrap();
+    assert_eq!(archive.is_first_volume(), Some(true));
+    assert_eq!(listed(&archive), names(&whole));
+    assert_eq!(archive.incomplete_members().unwrap()[0].name, cut[0].0);
+    assert_eq!(extracted(&archive).unwrap(), whole);
+    // Read as a whole set, its headers are damaged.
+    let damaged = Archive::open(volume).unwrap().test().unwrap_err();
+    assert_eq!(damaged.kind(), ErrorKind::InvalidArchive);
+}
+
+#[test]
 fn only_this_file_reads_no_other_volume() {
     for set in plain_sets() {
         let count = set.volumes.len();

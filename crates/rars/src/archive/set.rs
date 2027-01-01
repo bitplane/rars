@@ -501,7 +501,12 @@ impl VolumeSet {
         let Some(at) = index.checked_sub(1) else {
             return self.start_volume.file_source_path().map(Path::to_path_buf);
         };
-        if let Rest::Beside(path) = &self.rest {
+        let named = match &self.rest {
+            Rest::Beside(path) => Some(path.as_path()),
+            _ if self.is_alone() => self.start_volume.file_source_path(),
+            _ => None,
+        };
+        if let Some(path) = named {
             return self.start_volume.volume_path_from(path, index);
         }
         let known = self.known();
@@ -533,9 +538,11 @@ impl VolumeSet {
     }
 
     pub(super) fn cut_start(&self) -> CutStart {
-        if !self.starts_late {
+        if self.start == VolumeStart::Here {
+            CutStart::LeftOut
+        } else if !self.starts_late {
             CutStart::Damage
-        } else if self.is_partial() || self.start == VolumeStart::Here {
+        } else if self.is_partial() {
             CutStart::LeftOut
         } else {
             CutStart::Missing
