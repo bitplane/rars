@@ -420,9 +420,7 @@ try {
     await assert.rejects(salvaged.extractAll(out, { keepBroken: true }),
       (error) => coded("INVALID_OPTION")(error) && /onMemberError/.test(error.message));
     await assert.rejects(salvaged.extractAll(out, { onMemberError: () => {}, keepBroken: "yes" }), TypeError);
-    await assert.rejects(strict.extractAll(out, { members: ["m0.bin"], onMemberError: () => {} }),
-      (error) => coded("INVALID_OPTION")(error) && /members/.test(error.message));
-    await assert.rejects(strict.get("m0.bin").extract(out, { onMemberError: () => {} }), coded("INVALID_OPTION"));
+    await assert.rejects(strict.get("m0.bin").extract(out, { onMemberError: () => {} }), TypeError);
     await assert.rejects(strict.test({ onMemberError: 1 }), TypeError);
     await assert.rejects(strict.get("m0.bin").bytes({ onMemberError: "no" }), TypeError);
     await assert.rejects(strict.readMany(NAMES, { onMemberError: {} }), TypeError);

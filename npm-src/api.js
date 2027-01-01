@@ -34,12 +34,12 @@ const READ_OPTIONS = Object.freeze([
   ...OPERATION_OPTIONS, ...LIMIT_OPTIONS, "legacyNameEncoding", "allowRar3VmPrograms", "salvage",
 ]);
 const READ_MEMBERS_OPTIONS = Object.freeze([...READ_OPTIONS, "onMemberError"]);
-// extractAll() says why `onMemberError`, and so `keepBroken`, can't be used for one entry.
+// One entry that fails leaves no path to return, so it takes no `onMemberError`.
 const EXTRACT_ENTRY_OPTIONS = Object.freeze([
-  ...READ_MEMBERS_OPTIONS, "keepBroken", "overwrite", "flatten", "restoreTimes", "restoreModes", "symlinks",
+  ...READ_OPTIONS, "overwrite", "flatten", "restoreTimes", "restoreModes", "symlinks",
 ]);
 const EXTRACT_ALL_OPTIONS = Object.freeze([
-  ...EXTRACT_ENTRY_OPTIONS, "members", "volumes",
+  ...EXTRACT_ENTRY_OPTIONS, "onMemberError", "keepBroken", "members", "volumes",
 ]);
 const TEST_OPTIONS = Object.freeze([...READ_MEMBERS_OPTIONS, "volumes"]);
 const OPEN_OPTIONS = Object.freeze([...READ_OPTIONS, "start"]);
@@ -385,11 +385,6 @@ export function createApi(runtime) {
       }
       if (keepBroken && onMemberError === undefined) {
         throw new RarError("INVALID_OPTION", "keepBroken needs onMemberError, which reports each member kept");
-      }
-      if (operation.members !== undefined && onMemberError !== undefined) {
-        // Selection counts the outputs opened, which a member failing before its output would upset.
-        throw new RarError("INVALID_OPTION",
-          "onMemberError reads every member, so it can't be combined with members");
       }
       let indices;
       if (operation.members !== undefined) {

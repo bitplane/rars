@@ -534,7 +534,7 @@ class RarFile:
     ) -> bytes:
         """`on_member_error` reports a member that fails instead of raising, as in
         `testrar`, and the member reads as what was delivered for it: everything decoded
-        before the failure with `salvage=True`, else `b""`. Not for a member in a later volume."""
+        before the failure with `salvage=True`, else `b""`."""
     def open(
         self,
         member: _Member,

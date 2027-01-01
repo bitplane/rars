@@ -1486,7 +1486,6 @@ impl RarFile {
     /// `on_member_error` reports a member that fails instead of raising, as in
     /// `testrar`, and the call returns what was delivered for it: everything
     /// decoded before the failure under `salvage=True`, and `b""` otherwise.
-    /// It can't be combined with a member in a later volume.
     #[pyo3(signature = (member, *, password = None, options = None, progress = None, cancellation = None, volumes = None, on_member_error = None))]
     #[allow(clippy::too_many_arguments)] // Python keyword arguments.
     fn read(
@@ -1668,10 +1667,10 @@ impl RarFile {
     /// and could not be removed.
     ///
     /// `on_member_error` carries on past members that fail, as `testrar` does,
-    /// and none of their output is kept. It can't be combined with `members`.
-    /// `keep_broken=True`, on a `RarFile` opened with `salvage=True`, keeps
-    /// it: each member `on_member_error` is given keeps its file under its own
-    /// name, holding what was delivered for it, unless it failed on its password.
+    /// and none of their output is kept. `keep_broken=True`, on a `RarFile`
+    /// opened with `salvage=True`, keeps it: each member `on_member_error` is
+    /// given keeps its file under its own name, holding what was delivered for
+    /// it, unless it failed on its password.
     #[pyo3(signature = (path = None, members = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, restore_modes = true, symlinks = Symlinks(rars_rs::SymlinkPolicy::Inside), in_place = false, flatten = false, on_member_error = None, keep_broken = false, mark_of_the_web = MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone)))]
     #[allow(clippy::too_many_arguments)]
     fn extractall(
@@ -1703,11 +1702,6 @@ impl RarFile {
         if keep_broken && on_member_error.is_none() {
             return Err(PyValueError::new_err(
                 "keep_broken=True needs on_member_error, which reports each member kept",
-            ));
-        }
-        if members.is_some() && on_member_error.is_some() {
-            return Err(PyValueError::new_err(
-                "on_member_error reads every member, so it can't be combined with members",
             ));
         }
         let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
@@ -2250,11 +2244,6 @@ impl RarFile {
         on_member_error: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<Vec<u8>>> {
         let needs_set = indices.iter().any(|&index| self.needs_later_volumes(index));
-        if needs_set && on_member_error.is_some() {
-            return Err(PyValueError::new_err(
-                "on_member_error can't be combined with reading a member in a later volume; testrar and extractall can carry on past those",
-            ));
-        }
         for &index in indices {
             let info = self.info_at(py, index)?;
             if !info.has_payload {

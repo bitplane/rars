@@ -122,6 +122,21 @@ try {
     }
   });
 
+  await check("only the members chosen are reported, and gone past", async () => {
+    for (const settings of [{}, { volumeSize: 2000 }]) {
+      const archive = await RarArchive.open(await failing(settings, true));
+      for (const members of [[0, 2, 3], [0, 3]]) {
+        const failed = [];
+        const written = await archive.extractAll(fresh(), {
+          members: members.map((index) => archive.entries[index]),
+          onMemberError: (error) => failed.push([error.member, error.code]),
+        });
+        assert.deepEqual(written.map((file) => path.basename(file)), ["same.txt", "last.txt"]);
+        assert.deepEqual(failed, members.includes(2) ? [["same.txt", "CHECKSUM_MISMATCH"]] : []);
+      }
+    }
+  });
+
   await check("a link nobody chose is not read", async () => {
     const writer = new RarWriter({ version: "rar29", level: 0 }).addSymlink("link", "the target").add("a.txt", "a");
     const data = await writer.bytes();
