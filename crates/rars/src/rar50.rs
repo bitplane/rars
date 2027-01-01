@@ -4994,47 +4994,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "recovery")]
-    fn recovery_end_header_requires_keys_for_encrypted_archive() {
-        let bytes = include_bytes!("../tests/fixtures/rar50/header_encrypted.rar");
-        #[cfg(feature = "encryption")]
-        {
-            assert!(matches!(
-                recovery_end_header(bytes, &[], crate::ArchiveReadOptions::new()),
-                Err(Error::NeedPassword)
-            ));
-            assert!(matches!(
-                recovery_end_header(
-                    bytes,
-                    &[],
-                    crate::ArchiveReadOptions::with_password(b"wrong")
-                ),
-                Err(Error::WrongPasswordOrCorruptData)
-            ));
-            let password = crate::ArchiveReadOptions::with_password(b"password");
-            let end = recovery_end_header(bytes, &[], password).unwrap().unwrap();
-            assert_eq!(end.len(), ENCRYPTED_END_LEN);
-        }
-        #[cfg(not(feature = "encryption"))]
-        for options in [
-            crate::ArchiveReadOptions::new(),
-            crate::ArchiveReadOptions::with_password(b"wrong"),
-            crate::ArchiveReadOptions::with_password(b"password"),
-        ] {
-            let error = recovery_end_header(bytes, &[], options).unwrap_err();
-            assert!(
-                matches!(
-                    error.root_cause(),
-                    Error::FeatureDisabled {
-                        feature: "encryption"
-                    }
-                ),
-                "{error:?}"
-            );
-        }
-    }
-
-    #[test]
     fn header_fields_reject_truncation_overflow_and_unexpected_encryption() {
         let image = |body: &[u8]| {
             assert!(body.len() < 128);
@@ -6543,6 +6502,51 @@ fn redirection_preservation_refuses_inconsistent_header_metadata() {
                 Err(Error::InvalidArgument("unsupported redirection metadata"))
             );
             assert!(output.is_empty());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "recovery"))]
+mod end_header_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_end_header_requires_keys_for_encrypted_archive() {
+        let bytes = include_bytes!("../tests/fixtures/rar50/header_encrypted.rar");
+        #[cfg(feature = "encryption")]
+        {
+            assert!(matches!(
+                recovery_end_header(bytes, &[], crate::ArchiveReadOptions::new()),
+                Err(Error::NeedPassword)
+            ));
+            assert!(matches!(
+                recovery_end_header(
+                    bytes,
+                    &[],
+                    crate::ArchiveReadOptions::with_password(b"wrong")
+                ),
+                Err(Error::WrongPasswordOrCorruptData)
+            ));
+            let password = crate::ArchiveReadOptions::with_password(b"password");
+            let end = recovery_end_header(bytes, &[], password).unwrap().unwrap();
+            assert_eq!(end.len(), ENCRYPTED_END_LEN);
+        }
+        #[cfg(not(feature = "encryption"))]
+        for options in [
+            crate::ArchiveReadOptions::new(),
+            crate::ArchiveReadOptions::with_password(b"wrong"),
+            crate::ArchiveReadOptions::with_password(b"password"),
+        ] {
+            let error = recovery_end_header(bytes, &[], options).unwrap_err();
+            assert!(
+                matches!(
+                    error.root_cause(),
+                    Error::FeatureDisabled {
+                        feature: "encryption"
+                    }
+                ),
+                "{error:?}"
+            );
         }
     }
 }

@@ -36,10 +36,10 @@ def create_venv(path: Path, keep: bool) -> Path:
 def install_dev_tools(python: Path) -> None:
     uv = shutil.which("uv")
     if uv:
-        run([uv, "pip", "install", "--python", str(python), "maturin>=1.8,<2", "pytest", "mypy"])
+        run([uv, "pip", "install", "--python", str(python), "maturin>=1.8,<2", "pytest", "pytest-xdist", "mypy"])
     else:
         run([str(python), "-m", "pip", "install", "--upgrade", "pip"])
-        run([str(python), "-m", "pip", "install", "maturin>=1.8,<2", "pytest", "mypy"])
+        run([str(python), "-m", "pip", "install", "maturin>=1.8,<2", "pytest", "pytest-xdist", "mypy"])
 
 
 def smoke_script() -> str:
@@ -113,7 +113,7 @@ def main() -> int:
             "--features",
             "extension-module",
             "--profile",
-            "dev",
+            "fast-test",
         ],
         env=env,
     )
@@ -131,10 +131,10 @@ def main() -> int:
     )
     if not args.skip_pytest:
         # The tests compare the installed `unrars` command with the binary.
-        run(["cargo", "build", "-p", "rars-cli", "--bin", "unrars"], env=env)
+        run(["cargo", "build", "-p", "rars-cli", "--bin", "unrars", "--profile", "fast-test"], env=env)
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         exe = ".exe" if os.name == "nt" else ""
-        env["RARS_UNRARS_BIN"] = str(target / "debug" / f"unrars{exe}")
+        env["RARS_UNRARS_BIN"] = str(target / "fast-test" / f"unrars{exe}")
         # --basetemp keeps pytest's tmp_path fixtures off /tmp too.
         run(
             [
@@ -142,6 +142,8 @@ def main() -> int:
                 "-m",
                 "pytest",
                 "python/tests",
+                "--numprocesses",
+                "auto",
                 "--basetemp",
                 str(ROOT / "target/pytest-tmp"),
             ],

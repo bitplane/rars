@@ -121,12 +121,21 @@ opt-level = 3
 opt-level = 3
 
 # `just check`, the release gate and CI's larger test jobs build tests here: the
-# dev profile with rars and rars-cli at opt-level 1, because unoptimised rars
-# spends test runs decoding. It has its own target directory (target/fast-test),
+# dev profile with rars and rars-cli at opt-level 1 and their dependencies at 3,
+# because unoptimised rars spends test runs decoding. It has its own target directory (target/fast-test),
 # so switching between it and ordinary debug builds rebuilds neither, and debug
 # builds keep opt-level 0 for stepping through.
 [profile.fast-test]
 inherits = "dev"
+debug = "line-tables-only"
+# Otherwise an edit to one function optimises every codegen unit again.
+lto = "off"
+
+# Below opt-level 2 a crate links the generic code its dependencies already
+# compiled, so with these unoptimised much of `Vec` and `Option` inside rars is
+# too.
+[profile.fast-test.package."*"]
+opt-level = 3
 
 [profile.fast-test.package.rars]
 opt-level = 1

@@ -359,8 +359,8 @@ jobs:
 
   # Every optional-feature combination of the library, without workspace
   # feature unification. Running the unit tests is most of each set's time, so
-  # every write set gets a job of its own; the read and recovery sets are
-  # quicker and share two jobs, reusing their dependency builds.
+  # the write sets are spread over five jobs; the read and recovery sets are
+  # quicker and share one, reusing their dependency builds.
   unit-features:
     name: Library unit features (${{ matrix.group }})
     runs-on: ubuntu-latest
@@ -368,8 +368,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # On pull requests only the empty set and the three-feature sets run
-        # their tests; the rest build them, so they share jobs.
+        # On pull requests only the empty set, the single features and
+        # write+recovery+encryption run their tests; the rest are linted.
         include:
           - group: read & recovery
             features: none parallel encryption encryption,parallel recovery recovery,parallel recovery,encryption recovery,encryption,parallel
@@ -405,7 +405,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           key: ${{ matrix.group }}
-      # Pull requests run a pairwise set's tests and build the rest; pushes to
+      # Pull requests run a pairwise set's tests and lint the rest; pushes to
       # master, and pull requests labelled `full-tests`, run every set.
       - name: Lint and test the library without workspace feature unification
         env:

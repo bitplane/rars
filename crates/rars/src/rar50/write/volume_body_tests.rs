@@ -809,6 +809,8 @@ fn large_members_ending_at_a_volume_edge_match_spooled_ones() {
     }
     for recovery in recoveries {
         for volume_size in 2016..2032 {
+            // These bodies are so small that the pool mostly waits; a few sizes still use it.
+            let _cap = crate::parallel::ThreadCap::set((volume_size % 4 != 0).then_some(1));
             let write = |sink: &mut dyn VolumeSink, above| {
                 seeded(|| {
                     let _above = crate::write_stream::StreamAbove::set(above);
@@ -1011,6 +1013,8 @@ fn small_recovery_volumes_stay_within_the_volume_size() {
     let mut written = 0;
     for (members, case) in runs {
         for volume_size in 2000..4200 {
+            // These bodies are so small that the pool mostly waits; a few sizes still use it.
+            let _cap = crate::parallel::ThreadCap::set((volume_size % 70 != 0).then_some(1));
             let volumes = match write_small(members, case, volume_size, &resources) {
                 Ok(volumes) => volumes,
                 Err(error) => {

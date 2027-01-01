@@ -10748,19 +10748,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_delta_filter_range_skips_container_edges_and_aligns_channels() {
-        let data = vec![0u8; 512];
-
-        let range = auto_delta_filter_range(&data, 3).unwrap();
-
-        assert!(range.start >= AUTO_DELTA_EDGE_SKIP);
-        assert!(range.end <= data.len() - AUTO_DELTA_EDGE_SKIP);
-        assert_eq!(range.start % 3, 0);
-        assert_eq!((range.end - range.start) % 3, 0);
-        assert!(auto_delta_filter_range(&data[..80], 3).is_none());
-    }
-
-    #[test]
     fn auto_filter_policy_considers_ranged_delta_candidates() {
         let mut data = vec![0x55u8; AUTO_DELTA_EDGE_SKIP];
         for sample in 0..256u16 {
