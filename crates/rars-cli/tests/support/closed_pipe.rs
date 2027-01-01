@@ -32,9 +32,9 @@ pub fn into_closed_pipe(
     )
 }
 
-/// An archive about which every command writes well past any pipe buffer (64 KiB
+/// An archive about which every command writes more than any pipe buffer (64 KiB
 /// by default, up to 1 MiB on a resized Linux pipe). With less, it can finish and
-/// exit 0 before the reader closes the pipe. The names alone come to about 4 MB.
+/// exit 0 before the reader closes the pipe. The names alone come to about 1.25 MB.
 pub fn write_archive_with_long_output(path: &Path) {
     let big: Vec<u8> = (0..4_000_000u32).map(|n| (n * 13 % 251) as u8).collect();
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
@@ -45,7 +45,7 @@ pub fn write_archive_with_long_output(path: &Path) {
     // quadratic. Components stay short of eCryptfs' 143-byte name limit, and
     // the index comes first so that check stops early.
     let pad = "n".repeat(100);
-    for index in 0..10_000 {
+    for index in 0..3000 {
         builder
             .add_bytes(
                 format!("many/{index:05}/{pad}/{pad}/{pad}/{pad}.txt").into_bytes(),

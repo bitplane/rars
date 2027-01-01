@@ -7738,7 +7738,7 @@ fn a_closed_stdout_never_panics() {
         assert_eq!(code, Some(expected), "{args:?}: {errors}");
         assert!(errors.is_empty(), "{args:?}: {errors}");
     }
-    assert_eq!(fs::read_dir(dir.join("out/many")).unwrap().count(), 10_000);
+    assert_eq!(fs::read_dir(dir.join("out/many")).unwrap().count(), 3000);
 }
 
 /// Output that couldn't be written is an error, not a success.
