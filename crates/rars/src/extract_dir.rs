@@ -136,8 +136,8 @@ impl<'a> ExtractDirOptions<'a> {
     }
 }
 
-/// How [`Archive::extract_all`](crate::Archive::extract_all) and
-/// [`Archive::extract`](crate::Archive::extract) write.
+/// How [`Archive::extract_all_with_options`](crate::Archive::extract_all_with_options)
+/// and [`Archive::extract_with_options`](crate::Archive::extract_with_options) write.
 ///
 /// The password, limits, cancellation, error handler and progress are
 /// [`ReadOptions`](crate::ReadOptions).

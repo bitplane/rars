@@ -720,49 +720,23 @@ fn python_read_options(
     settings: Option<&ReadOptions>,
     password: Option<Vec<u8>>,
 ) -> rars_rs::ReadOptions<'static> {
-    type Core = rars_rs::ReadOptions<'static>;
-    fn set<T>(options: Core, value: Option<T>, setter: fn(Core, T) -> Core) -> Core {
-        match value {
-            Some(value) => setter(options, value),
-            None => options,
-        }
+    let mut options = rars_rs::ReadOptions::new();
+    if let Some(password) = password {
+        options = options.password(password);
     }
-    let options = set(Core::new(), password, Core::password);
     let Some(settings) = settings else {
         return options;
     };
-    let options = match &settings.cancellation {
-        Some(cancellation) => options.cancellation(cancellation),
-        None => options,
-    };
-    let options = set(options, settings.max_header_count, Core::max_header_count);
-    let options = set(options, settings.max_header_bytes, Core::max_header_bytes);
-    let options = set(
-        options,
-        settings.max_member_output_bytes,
-        Core::max_member_output_bytes,
-    );
-    let options = set(
-        options,
-        settings.max_total_output_bytes,
-        Core::max_total_output_bytes,
-    );
-    let options = set(
-        options,
-        settings.max_reader_workspace_bytes,
-        Core::max_reader_workspace_bytes,
-    );
-    let options = set(
-        options,
-        settings.max_rar50_dictionary_bytes,
-        Core::max_rar50_dictionary_bytes,
-    );
-    let options = set(
-        options,
-        settings.max_rar50_buffered_member_bytes,
-        Core::max_rar50_buffered_member_bytes,
-    );
-    set(options, settings.threads, Core::threads)
+    options
+        .cancellation(settings.cancellation.as_ref())
+        .max_header_count(settings.max_header_count)
+        .max_header_bytes(settings.max_header_bytes)
+        .max_member_output_bytes(settings.max_member_output_bytes)
+        .max_total_output_bytes(settings.max_total_output_bytes)
+        .max_reader_workspace_bytes(settings.max_reader_workspace_bytes)
+        .max_rar50_dictionary_bytes(settings.max_rar50_dictionary_bytes)
+        .max_rar50_buffered_member_bytes(settings.max_rar50_buffered_member_bytes)
+        .threads(settings.threads)
         .rar3_vm_programs(settings.allow_rar3_vm_programs)
         .salvage(settings.salvage)
 }
@@ -2155,9 +2129,7 @@ impl RarFile {
         if !needs_set {
             archive = self.with_options(&self.first, settings, password)?;
         }
-        if let Some(encoding) = encoding {
-            archive = archive.with(|options| options.legacy_name_encoding(encoding));
-        }
+        archive = archive.with(|options| options.legacy_name_encoding(encoding));
         Ok(Call {
             archive,
             given,
@@ -2314,8 +2286,8 @@ impl RarFile {
             "; pass overwrite=True to replace it or overwrite=\"rename\" to keep both",
         );
         let extracted = call.run(py, errors.as_ref(), |archive| match selected {
-            Some(selected) => archive.extract_all(&dir, write.members(selected)),
-            None => archive.extract_all(&dir, write),
+            Some(selected) => archive.extract_all_with_options(&dir, write.members(selected)),
+            None => archive.extract_all_with_options(&dir, write),
         });
         // Whatever fails from here on, what is on disk goes with the exception.
         let (extracted, written) = match extracted {
@@ -2586,7 +2558,7 @@ fn open_archive(
         ArchiveInput::Path(path) => Some(path.clone()),
         _ => None,
     };
-    py.detach(|| Archive::open(Input::from(source), options))
+    py.detach(|| Archive::open_with_options(Input::from(source), options))
         .map_err(|error| raise_unopened(py, error, path.as_deref()))
 }
 
@@ -4955,7 +4927,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let archive = Archive::open(builder.to_bytes().unwrap(), options).unwrap();
+            let archive = Archive::open_with_options(builder.to_bytes().unwrap(), options).unwrap();
             let error = map_error(archive.test().unwrap_err());
             assert!(error.is_instance_of::<LimitExceeded>(py));
         });
@@ -5009,7 +4981,7 @@ mod tests {
                     started,
                     resume: resumed,
                 });
-                let archive = Archive::open(input, rars_rs::ReadOptions::new()).unwrap();
+                let archive = Archive::open(input).unwrap();
                 let file = opened(py, archive, None, None);
                 let token = CancellationToken::new();
                 let options =
@@ -5067,7 +5039,7 @@ mod tests {
                 .set_entry_encryption(b"secret", Some(b"password".to_vec()), None)
                 .unwrap();
             let archive = builder.to_bytes().unwrap();
-            let archive = Archive::open(archive, rars_rs::ReadOptions::new()).unwrap();
+            let archive = Archive::open(archive).unwrap();
             let directory = root.join(format.to_string());
             Python::attach(|py| {
                 let file = opened(py, archive, None, None);
@@ -5157,7 +5129,7 @@ mod tests {
                         input: Cursor::new(input.to_bytes().unwrap()),
                         bytes: bytes.clone(),
                     });
-                    let opened_archive = Archive::open(input, rars_rs::ReadOptions::new()).unwrap();
+                    let opened_archive = Archive::open(input).unwrap();
                     let archive = opened_archive.start_volume();
                     bytes.store(0, Ordering::Relaxed);
                     archive

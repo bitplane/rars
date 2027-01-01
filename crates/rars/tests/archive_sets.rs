@@ -5,12 +5,13 @@ use crate::scratch;
 use crate::sinks::SyncCapture;
 
 use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry};
+use rars::filename::LegacyNameEncoding;
 use rars::rar15_40::{CollectedVolumes, EntrySource};
 use rars::{
     Archive, ArchiveMember, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind,
     ExtractedLink, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, FeatureSet, Input,
-    MemberCoding, MemberSink, MissingPart, ReadCancellation, ReadOptions, VolumeStart,
-    WriterResources,
+    MemberCoding, MemberSink, MissingPart, Rar50Scratch, ReadCancellation, ReadOptions,
+    VolumeStart, WriterResources,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -306,7 +307,7 @@ pub(crate) fn later(volumes: &[Vec<u8>]) -> Vec<rars::Result<Input>> {
 fn a_set_given_when_opened_is_one_archive() {
     for set in plain_sets().iter().chain(&solid_sets()) {
         let case = &set.label;
-        let archive = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
+        let archive = Archive::open(set.volumes.clone()).unwrap();
         assert_whole(&archive, set, case);
 
         let members = archive.members().unwrap();
@@ -340,13 +341,13 @@ fn a_set_is_found_by_name_from_any_of_its_volumes() {
         let paths = set.write(&dir, 0..set.volumes.len());
         for path in [&paths[0], &paths[set.cut_volume()], paths.last().unwrap()] {
             let case = format!("{} from {}", set.label, path.display());
-            let archive = Archive::open(path, ReadOptions::new()).unwrap();
+            let archive = Archive::open(path).unwrap();
             assert_whole(&archive, set, &case);
         }
         // A list of one is that file, whose set is still found.
-        let archive = Archive::open([&paths[0]], ReadOptions::new()).unwrap();
+        let archive = Archive::open([&paths[0]]).unwrap();
         assert_whole(&archive, set, &set.label);
-        let archive = Archive::open(paths, ReadOptions::new()).unwrap();
+        let archive = Archive::open(paths).unwrap();
         assert_whole(&archive, set, &set.label);
     }
 }
@@ -356,7 +357,7 @@ fn opening_waits_for_no_later_volume_and_a_failed_look_is_not_remembered() {
     for set in plain_sets() {
         let dir = scratch::case("archive-late-volumes");
         let paths = set.write(&dir, 0..1);
-        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+        let archive = Archive::open(&paths[0]).unwrap();
         assert!(is_missing(archive.members()), "{}", set.label);
         assert!(is_missing(archive.test()), "{}", set.label);
 
@@ -373,13 +374,13 @@ fn a_set_stays_what_it_was_when_it_was_listed() {
         let dir = scratch::case("archive-listed-early");
         let paths = set.write(&dir, 0..there);
         let salvage = ReadOptions::new().salvage(true);
-        let archive = Archive::open(&paths[0], salvage.clone()).unwrap();
+        let archive = Archive::open_with_options(&paths[0], salvage.clone()).unwrap();
         assert_eq!(listed(&archive), names(&whole), "{}", set.label);
 
         set.write(&dir, there..there + 1);
         assert_eq!(extracted(&archive).unwrap(), whole, "{}", set.label);
         archive.test().unwrap();
-        let again = Archive::open(&paths[0], salvage).unwrap();
+        let again = Archive::open_with_options(&paths[0], salvage).unwrap();
         assert_whole(&again, &set, &set.label);
     }
 }
@@ -387,7 +388,7 @@ fn a_set_stays_what_it_was_when_it_was_listed() {
 #[test]
 fn arriving_volumes_follow_the_ones_given() {
     for set in plain_sets().iter().chain(&solid_sets()) {
-        let given = Archive::open(&set.volumes[..2], ReadOptions::new()).unwrap();
+        let given = Archive::open(&set.volumes[..2]).unwrap();
         let arriving = given.arriving(later(&set.volumes[1..]));
         let extracted = extracted(&arriving).unwrap();
         assert_eq!(extracted, set.members, "{}", set.label);
@@ -397,7 +398,7 @@ fn arriving_volumes_follow_the_ones_given() {
 #[test]
 fn dropping_a_reader_does_not_wait_for_a_volume_that_never_arrives() {
     let set = set(ArchiveVersion::Rar50, true, false);
-    let archive = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(set.volumes[0].clone()).unwrap();
     let split = archive.members().unwrap().last().unwrap();
     assert!(split.meta.is_split_after);
     let (asked, was_asked) = std::sync::mpsc::channel();
@@ -424,7 +425,7 @@ fn the_first_volume_alone_misses_no_other() {
         let case = &set.label;
         let dir = scratch::case("archive-alone");
         let paths = set.write(&dir, 0..1);
-        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+        let archive = Archive::open(&paths[0]).unwrap();
         let alone = archive.alone(VolumeStart::Set);
         let (whole, cut) = set.within(0..1);
         assert_eq!(
@@ -484,7 +485,7 @@ fn volumes_found_by_the_caller_are_asked_for_when_needed_and_kept() {
             }
         };
         // Those given at opening, and any found by name, are left out of it.
-        let opened = Archive::open(&set.volumes[..2], ReadOptions::new()).unwrap();
+        let opened = Archive::open(&set.volumes[..2]).unwrap();
         let archive = opened.with_volumes(find);
         assert_eq!(*asked.lock().unwrap(), [], "{case}");
         assert!(is_missing(archive.members()), "{case}");
@@ -504,7 +505,7 @@ fn volumes_found_by_the_caller_are_asked_for_when_needed_and_kept() {
 #[test]
 fn a_volume_the_caller_can_not_give_fails_with_its_own_error() {
     let set = set(ArchiveVersion::Rar50, true, false);
-    let archive = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(set.volumes[0].clone()).unwrap();
     let archive = archive.with_volumes(|_| Some(Err(io::Error::other("no more disks").into())));
     let error = archive.members().unwrap_err();
     assert_eq!(error.volume_index(), Some(1));
@@ -517,7 +518,7 @@ fn a_volume_the_caller_can_not_give_fails_with_its_own_error() {
 fn a_member_read_alone_still_checks_the_order_of_its_volumes() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let mut set = set_of(version, true, false, &[300, 20_000, 300]);
-        let order = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
+        let order = Archive::open(set.volumes.clone()).unwrap();
         set.volumes.swap(1, 2);
         let split = &order.members().unwrap()[1];
         assert!(split.runs_on(), "{version:?}");
@@ -533,7 +534,7 @@ fn a_member_read_alone_still_checks_the_order_of_its_volumes() {
 fn arriving_volumes_are_read_in_one_pass() {
     for set in plain_sets().iter().chain(&solid_sets()) {
         let case = &set.label;
-        let archive = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+        let archive = Archive::open(set.volumes[0].clone()).unwrap();
         let arriving = archive.arriving(later(&set.volumes));
         assert_eq!(extracted(&arriving).unwrap(), set.members, "{case}");
         let last = ArchiveReader::read(set.volumes.last().unwrap()).unwrap();
@@ -584,7 +585,7 @@ fn an_arriving_volume_is_dropped_once_it_is_finished_with() {
     assert!(volumes.len() > 6);
     let held = Arc::new(AtomicUsize::new(0));
     let most = Arc::new(AtomicUsize::new(0));
-    let archive = Archive::open(volumes[0].clone(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(volumes[0].clone()).unwrap();
     let (counted, peak) = (Arc::clone(&held), Arc::clone(&most));
     let mut rest = volumes.clone().into_iter().skip(1);
     archive
@@ -608,7 +609,7 @@ fn an_arriving_volume_is_dropped_once_it_is_finished_with() {
 fn a_set_that_breaks_off_between_members_is_still_cut_short() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let set = set_with_a_clean_break(version);
-        let first = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+        let first = Archive::open(set.volumes[0].clone()).unwrap();
         assert_eq!(listed(&first), names(&set.members[..1]), "{version:?}");
         let mut sink = Collect::default();
         assert!(is_missing(first.extract_to(&mut sink)), "{version:?}");
@@ -623,7 +624,7 @@ fn a_set_that_breaks_off_between_members_is_still_cut_short() {
             ReadOptions::new().salvage(true),
             ReadOptions::new().start(VolumeStart::OnlyThis),
         ] {
-            let archive = Archive::open(set.volumes[0].clone(), options).unwrap();
+            let archive = Archive::open_with_options(set.volumes[0].clone(), options).unwrap();
             assert_eq!(extracted(&archive).unwrap(), set.members[..1]);
             archive.test().unwrap();
         }
@@ -650,7 +651,7 @@ fn an_error_names_the_volume_it_comes_from_in_a_set_only() {
         (rars::Source::from(volumes), index, Some(volume)),
         (rars::Source::from(file), 0, None),
     ] {
-        let archive = Archive::open(source, ReadOptions::new()).unwrap();
+        let archive = Archive::open(source).unwrap();
         let member = &archive.members().unwrap()[at];
         for error in [
             archive.test().unwrap_err(),
@@ -664,7 +665,7 @@ fn an_error_names_the_volume_it_comes_from_in_a_set_only() {
 
     let mut volumes = set.volumes;
     volumes[2] = b"not an archive".to_vec();
-    let error = Archive::open(volumes, ReadOptions::new()).unwrap_err();
+    let error = Archive::open(volumes).unwrap_err();
     assert_eq!(error.volume_index(), Some(2));
 }
 
@@ -675,15 +676,15 @@ fn a_missing_last_volume_fails_after_the_members_before_it() {
         let (whole, _) = set.within(0..there);
         let dir = scratch::case("archive-missing-last");
         let paths = set.write(&dir, 0..there);
-        let found = Archive::open(&paths[0], ReadOptions::new()).unwrap();
-        let given = Archive::open(&set.volumes[..there], ReadOptions::new()).unwrap();
+        let found = Archive::open(&paths[0]).unwrap();
+        let given = Archive::open(&set.volumes[..there]).unwrap();
         for (archive, how) in [(&found, "found"), (&given, "given")] {
             let case = format!("{} {how}", set.label);
             assert!(is_missing(archive.members()), "{case}");
             assert!(is_missing(archive.incomplete_members()), "{case}");
             assert!(is_missing(archive.test()), "{case}");
         }
-        let first = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+        let first = Archive::open(set.volumes[0].clone()).unwrap();
         let arriving = first.arriving(later(&set.volumes[..there]));
         for archive in [&found, &given, &arriving] {
             let mut sink = Collect::default();
@@ -701,8 +702,8 @@ fn a_salvaged_set_that_ends_early_reads_the_members_it_has_whole() {
         let salvage = ReadOptions::new().salvage(true);
         let dir = scratch::case("archive-salvaged");
         let paths = set.write(&dir, 0..there);
-        let found = Archive::open(&paths[0], salvage.clone()).unwrap();
-        let given = Archive::open(&set.volumes[..there], salvage).unwrap();
+        let found = Archive::open_with_options(&paths[0], salvage.clone()).unwrap();
+        let given = Archive::open_with_options(&set.volumes[..there], salvage).unwrap();
         for (archive, how) in [(found, "found"), (given, "given")] {
             let case = format!("{} {how}", set.label);
             assert_eq!(listed(&archive), names(&whole), "{case}");
@@ -731,7 +732,7 @@ fn one_member_can_be_read_from_arriving_volumes() {
             for start in [VolumeStart::Set, VolumeStart::Here] {
                 let case = format!("{} from {from} {start:?}", set.label);
                 let options = ReadOptions::new().start(start);
-                let first = Archive::open(set.volumes[from].clone(), options).unwrap();
+                let first = Archive::open_with_options(set.volumes[from].clone(), options).unwrap();
                 for member in first.members().unwrap() {
                     let arriving = || first.arriving(later(&set.volumes[from..]));
                     let name = &member.meta.name;
@@ -762,7 +763,7 @@ fn a_member_from_arriving_volumes_reads_as_itself_or_not_at_all() {
             for start in [VolumeStart::Set, VolumeStart::Here] {
                 let case = format!("{} from {from} salvage={salvage} {start:?}", set.label);
                 let options = ReadOptions::new().salvage(salvage).start(start);
-                let first = Archive::open(set.volumes[from].clone(), options).unwrap();
+                let first = Archive::open_with_options(set.volumes[from].clone(), options).unwrap();
                 let mut sink = Collect::default();
                 let _ = first
                     .arriving(later(&set.volumes[from..]))
@@ -822,9 +823,9 @@ fn a_set_whose_start_is_missing_reads_on_from_the_volume_given() {
         let (whole, cut) = set.within(from..count);
         let dir = scratch::case("archive-start-missing");
         let paths = set.write(&dir, from..count);
-        let found = Archive::open(&paths[from], ReadOptions::new()).unwrap();
-        let given = Archive::open(&set.volumes[from..], ReadOptions::new()).unwrap();
-        let first = Archive::open(set.volumes[from].clone(), ReadOptions::new()).unwrap();
+        let found = Archive::open(&paths[from]).unwrap();
+        let given = Archive::open(&set.volumes[from..]).unwrap();
+        let first = Archive::open(set.volumes[from].clone()).unwrap();
         let expected: Vec<_> = names(&cut).into_iter().chain(names(&whole)).collect();
         for archive in [&found, &given] {
             assert_eq!(listed(archive), expected, "{}", set.label);
@@ -903,17 +904,17 @@ fn a_volume_wrongly_marked_as_the_first_is_known_by_its_name() {
         }
         for from in 0..3 {
             let case = format!("solid={solid} from {from}");
-            let archive = Archive::open(path(from), ReadOptions::new()).unwrap();
+            let archive = Archive::open(path(from)).unwrap();
             assert_eq!(listed(&archive), names(&members), "{case}");
             assert_eq!(read_each(&archive), members, "{case}");
             assert_eq!(extracted(&archive).unwrap(), members, "{case}");
             archive.test().unwrap();
         }
         let here = ReadOptions::new().start(VolumeStart::Here);
-        let here = Archive::open(path(1), here).unwrap();
+        let here = Archive::open_with_options(path(1), here).unwrap();
         assert_eq!(listed(&here), names(&members[2..]), "solid={solid}");
         std::fs::remove_file(path(0)).unwrap();
-        let cut = Archive::open(path(1), ReadOptions::new()).unwrap();
+        let cut = Archive::open(path(1)).unwrap();
         assert_eq!(listed(&cut), names(&members[2..]), "solid={solid}");
         for archive in [here, cut] {
             if solid {
@@ -941,7 +942,7 @@ fn a_part_number_in_an_old_style_name_is_not_the_volumes() {
         }
         for from in 0..set.volumes.len() {
             let case = format!("{} from {from}", set.label);
-            let archive = Archive::open(path(from), ReadOptions::new()).unwrap();
+            let archive = Archive::open(path(from)).unwrap();
             assert_eq!(listed(&archive), names(&set.members), "{case}");
             archive.test().unwrap();
         }
@@ -968,8 +969,8 @@ fn a_member_left_out_still_needs_the_volumes_it_goes_on_into() {
         for threads in [1, 2, 8] {
             let case = format!("{version:?} at {threads} threads");
             let here = ReadOptions::new().start(VolumeStart::Here).threads(threads);
-            let found = Archive::open(&paths[1], here.clone()).unwrap();
-            let given = Archive::open(&set.volumes[1..3], here.clone()).unwrap();
+            let found = Archive::open_with_options(&paths[1], here.clone()).unwrap();
+            let given = Archive::open_with_options(&set.volumes[1..3], here.clone()).unwrap();
             for archive in [&found, &given] {
                 assert!(is_missing(archive.members()), "{case}");
                 assert!(is_missing(archive.incomplete_members()), "{case}");
@@ -979,12 +980,13 @@ fn a_member_left_out_still_needs_the_volumes_it_goes_on_into() {
                 assert_eq!(error.volume_index(), Some(2), "{case}");
                 assert!(is_missing(extracted(archive)), "{case}");
             }
-            let first = Archive::open(set.volumes[1].clone(), here.clone()).unwrap();
+            let first = Archive::open_with_options(set.volumes[1].clone(), here.clone()).unwrap();
             let arriving = || first.arriving(later(&set.volumes[1..3]));
             assert!(is_missing(arriving().test()), "{case}");
             assert!(is_missing(extracted(&arriving())), "{case}");
 
-            let salvaged = Archive::open(&set.volumes[1..3], here.salvage(true)).unwrap();
+            let salvaged =
+                Archive::open_with_options(&set.volumes[1..3], here.salvage(true)).unwrap();
             salvaged.test().unwrap();
             let incomplete = salvaged.incomplete_members().unwrap();
             assert_eq!(incomplete[0].missing, MissingPart::Both, "{case}");
@@ -997,7 +999,7 @@ fn rewriting_needs_the_start_of_a_member_cut_off_by_a_lost_volume() {
     for set in plain_sets() {
         let from = set.cut_volume();
         let (_, cut) = set.within(from..set.volumes.len());
-        let archive = Archive::open(&set.volumes[from..], ReadOptions::new()).unwrap();
+        let archive = Archive::open(&set.volumes[from..]).unwrap();
         let error = archive.parsed_volumes().unwrap_err();
         assert_eq!(*error.root_cause(), Error::MissingVolume, "{}", set.label);
         let name = String::from_utf8_lossy(&cut[0].0).into_owned();
@@ -1013,7 +1015,7 @@ fn a_set_goes_back_only_through_volumes_that_are_there() {
         let dir = scratch::case("archive-gap");
         set.write(&dir, 0..from - 1);
         let paths = set.write(&dir, from..count);
-        let archive = Archive::open(&paths[from], ReadOptions::new()).unwrap();
+        let archive = Archive::open(&paths[from]).unwrap();
         let (whole, cut) = set.within(from..count);
         let expected: Vec<_> = names(&cut).into_iter().chain(names(&whole)).collect();
         assert_eq!(listed(&archive), expected, "{}", set.label);
@@ -1031,10 +1033,11 @@ fn starting_here_leaves_out_what_began_before_whether_or_not_it_is_there() {
             let case = format!("{} with volumes {there:?}", set.label);
             let dir = scratch::case("archive-from-here");
             let paths = set.write(&dir, there);
-            let found = Archive::open(&paths[from], here.clone()).unwrap();
-            let given = Archive::open(&set.volumes[from..], here.clone()).unwrap();
+            let found = Archive::open_with_options(&paths[from], here.clone()).unwrap();
+            let given = Archive::open_with_options(&set.volumes[from..], here.clone()).unwrap();
             let volumes = set.volumes[from..].to_vec();
-            let asked = Archive::open(set.volumes[from].clone(), here.clone()).unwrap();
+            let asked =
+                Archive::open_with_options(set.volumes[from].clone(), here.clone()).unwrap();
             let asked =
                 asked.with_volumes(move |index| Some(Ok(volumes.get(index)?.clone().into())));
             for archive in [&found, &given, &asked] {
@@ -1061,7 +1064,8 @@ fn starting_here_leaves_out_what_began_before_whether_or_not_it_is_there() {
                     assert!(read.iter().eq(expected), "{case} after {skipped}");
                 }
             }
-            let first = Archive::open(set.volumes[from].clone(), here.clone()).unwrap();
+            let first =
+                Archive::open_with_options(set.volumes[from].clone(), here.clone()).unwrap();
             let arriving = first.arriving(later(&set.volumes[from..]));
             assert_eq!(extracted(&arriving).unwrap(), whole, "{case}");
         }
@@ -1079,7 +1083,7 @@ fn only_this_file_reads_no_other_volume() {
                 let dir = scratch::case("archive-only-this");
                 let paths = set.write(&dir, there);
                 let only = ReadOptions::new().start(VolumeStart::OnlyThis);
-                let archive = Archive::open(&paths[at], only).unwrap();
+                let archive = Archive::open_with_options(&paths[at], only).unwrap();
                 let members = archive.members().unwrap();
                 assert_eq!(members.len(), whole.len() + cut.len(), "{case}");
                 for member in members {
@@ -1120,7 +1124,7 @@ fn a_solid_set_without_its_earlier_volumes_says_so_before_decoding() {
                 let dir = scratch::case("archive-solid-start");
                 let paths = set.write(&dir, there);
                 let options = ReadOptions::new().start(start);
-                let archive = Archive::open(&paths[from], options).unwrap();
+                let archive = Archive::open_with_options(&paths[from], options).unwrap();
                 let members = archive.members().unwrap();
                 assert!(!members.is_empty(), "{case}");
                 for member in members {
@@ -1144,7 +1148,7 @@ fn a_solid_set_without_its_earlier_volumes_says_so_before_decoding() {
         }
         // The first volume alone needs none before it.
         let only = ReadOptions::new().start(VolumeStart::OnlyThis);
-        let archive = Archive::open(set.volumes[0].clone(), only).unwrap();
+        let archive = Archive::open_with_options(set.volumes[0].clone(), only).unwrap();
         let first = &archive.members().unwrap()[0];
         assert!(archive.read(first).unwrap() == set.members[0].1);
     }
@@ -1168,7 +1172,7 @@ fn a_salvaged_solid_set_gives_what_decodes_without_its_earlier_volumes() {
         let case = &set.label;
         let from = set.cut_volume();
         let options = ReadOptions::new().salvage(true);
-        let archive = Archive::open(set.volumes[from..].to_vec(), options).unwrap();
+        let archive = Archive::open_with_options(set.volumes[from..].to_vec(), options).unwrap();
         let (whole, cut) = set.within(from..set.volumes.len());
         assert_eq!(listed(&archive), names(&whole), "{case}");
         let left_out = archive.incomplete_members().unwrap().iter();
@@ -1229,7 +1233,7 @@ fn one_file_that_is_no_volume_is_an_archive_too() {
             std::fs::write(&path, &bytes).unwrap();
             let reader = Input::reader(Cursor::new(bytes.clone()));
             for source in [Input::from(&path), Input::from(bytes), reader] {
-                let archive = Archive::open(source, ReadOptions::new()).unwrap();
+                let archive = Archive::open(source).unwrap();
                 assert_eq!(listed(&archive), names(&members), "{case}");
                 assert_eq!(read_each(&archive), members, "{case}");
                 assert_eq!(extracted(&archive).unwrap(), members, "{case}");
@@ -1253,8 +1257,8 @@ fn one_file_that_is_no_volume_is_an_archive_too() {
 #[test]
 fn a_member_of_another_archive_is_refused() {
     let bytes = single(&[(b"a", b"same")], ArchiveVersion::Rar50);
-    let ours = Archive::open(bytes.clone(), ReadOptions::new()).unwrap();
-    let theirs = Archive::open(bytes.clone(), ReadOptions::new()).unwrap();
+    let ours = Archive::open(bytes.clone()).unwrap();
+    let theirs = Archive::open(bytes.clone()).unwrap();
     let foreign = &theirs.members().unwrap()[0];
     let own = &ours.members().unwrap()[0];
     assert_eq!(own, foreign);
@@ -1284,26 +1288,26 @@ fn a_member_of_another_archive_is_refused() {
 #[test]
 fn what_can_not_be_opened_or_read_is_refused() {
     let empty: Vec<Vec<u8>> = Vec::new();
-    assert!(Archive::open(empty, ReadOptions::new()).is_err());
+    assert!(Archive::open(empty).is_err());
     let set = set(ArchiveVersion::Rar50, true, false);
     let only = ReadOptions::new().start(VolumeStart::OnlyThis);
-    let error = Archive::open(set.volumes.clone(), only.clone()).unwrap_err();
+    let error = Archive::open_with_options(set.volumes.clone(), only.clone()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
     // Nor does one volume alone take those that arrive, which would pass for the whole set.
-    let alone = Archive::open(set.volumes[0].clone(), only).unwrap();
+    let alone = Archive::open_with_options(set.volumes[0].clone(), only).unwrap();
     let error = alone.arriving(later(&set.volumes)).test().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 
     let mut swapped = set.volumes.clone();
     swapped.swap(1, 2);
-    let archive = Archive::open(swapped, ReadOptions::new()).unwrap();
+    let archive = Archive::open(swapped).unwrap();
     let error = archive.members().unwrap_err();
     assert_eq!(*error.root_cause(), Error::VolumeOutOfOrder);
     assert_eq!(error.volume_index(), Some(1));
 
     let mut builder = Builder::new(ArchiveVersion::Rar50);
     builder.add_directory(b"dir".to_vec(), None, None).unwrap();
-    let archive = Archive::open(builder.to_bytes().unwrap(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     let directory = &archive.members().unwrap()[0];
     for error in [
         archive.read(directory).unwrap_err(),
@@ -1328,7 +1332,7 @@ fn settings_can_change_for_one_call() {
         return;
     }
     let volumes = builder.build_volumes(None).unwrap();
-    let archive = Archive::open(volumes, ReadOptions::new()).unwrap();
+    let archive = Archive::open(volumes).unwrap();
     let member = &archive.members().unwrap()[0];
     assert!(archive.read(member).is_err());
     let password = b"right".to_vec();
@@ -1356,7 +1360,7 @@ fn a_stored_member_in_one_volume_can_seek() {
     for solid in [false, true] {
         let path = dir.join(format!("solid-{solid}.part1.rar"));
         std::fs::write(&path, rar300_volume(&members, solid, false)).unwrap();
-        let archive = Archive::open(&path, ReadOptions::new()).unwrap();
+        let archive = Archive::open(&path).unwrap();
         let mut reader = archive.open_member(&archive.members().unwrap()[1]).unwrap();
         assert!(reader.is_seekable(), "solid={solid}");
         reader.seek(SeekFrom::Start(30)).unwrap();
@@ -1381,9 +1385,9 @@ fn every_limit_reaches_the_call_it_is_set_for() {
         ReadOptions::new().max_header_count(1),
         ReadOptions::new().max_header_bytes(1),
     ] {
-        limit(Archive::open(bytes.clone(), options).unwrap_err());
+        limit(Archive::open_with_options(bytes.clone(), options).unwrap_err());
     }
-    let archive = Archive::open(bytes, ReadOptions::new()).unwrap();
+    let archive = Archive::open(bytes).unwrap();
     let last = &archive.members().unwrap()[1];
     limit(
         archive
@@ -1423,6 +1427,61 @@ fn every_limit_reaches_the_call_it_is_set_for() {
 }
 
 #[test]
+fn a_setting_given_as_none_is_unset() {
+    let (name, data) = &members(&[9_000])[0];
+    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    builder
+        .add_bytes(name.clone(), data.clone(), None, None)
+        .unwrap();
+    let bytes = builder.to_bytes().unwrap();
+    let test = |options| {
+        Archive::open_with_options(bytes.clone(), options).and_then(|archive| archive.test())
+    };
+    type Limit = fn(ReadOptions<'static>, Option<u64>) -> ReadOptions<'static>;
+    let limits: [Limit; 7] = [
+        |options, limit| options.max_header_count(limit),
+        |options, limit| options.max_header_bytes(limit),
+        |options, limit| options.max_member_output_bytes(limit),
+        |options, limit| options.max_total_output_bytes(limit),
+        |options, limit| options.max_reader_workspace_bytes(limit),
+        |options, limit| options.max_rar50_dictionary_bytes(limit),
+        |options, limit| {
+            let scratch = limit.map(|limit| Rar50Scratch::new(std::env::temp_dir(), limit));
+            options
+                .max_rar50_buffered_member_bytes(1)
+                .rar50_scratch(scratch)
+        },
+    ];
+    for (index, limit) in limits.iter().enumerate() {
+        let set = limit(ReadOptions::new(), Some(1));
+        let error = test(set.clone()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{index}: {error}");
+        test(limit(set, None)).unwrap();
+    }
+
+    let stop = ReadCancellation::new();
+    stop.cancel();
+    let set = ReadOptions::new().cancellation(&stop);
+    assert_eq!(test(set.clone()).unwrap_err(), Error::Cancelled);
+    test(set.cancellation(None)).unwrap();
+
+    // Reading this archive doesn't show whether these are set.
+    let set = ReadOptions::new()
+        .threads(1)
+        .legacy_name_encoding(LegacyNameEncoding::Detect)
+        .max_rar50_buffered_member_bytes(1)
+        .solid_skip_budget(1)
+        .rar50_decode_workers(1);
+    let unset = set
+        .threads(None)
+        .legacy_name_encoding(None)
+        .max_rar50_buffered_member_bytes(None)
+        .solid_skip_budget(None)
+        .rar50_decode_workers(None);
+    assert_eq!(format!("{unset:?}"), format!("{:?}", ReadOptions::new()));
+}
+
+#[test]
 fn an_error_names_the_member_by_index_when_names_repeat() {
     let copies: [(&[u8], &[u8]); 4] = [
         (b"twin", b"the first copy "),
@@ -1443,7 +1502,8 @@ fn an_error_names_the_member_by_index_when_names_repeat() {
         bytes[at] ^= 1;
         for threads in [1, 2, 8] {
             let case = format!("{version:?} on {threads}");
-            let archive = Archive::open(bytes.clone(), ReadOptions::new().threads(threads));
+            let archive =
+                Archive::open_with_options(bytes.clone(), ReadOptions::new().threads(threads));
             let archive = archive.unwrap();
             let failed = Mutex::new(Vec::new());
             let handler = |member: &ArchiveMember, _: &Error| {
@@ -1490,7 +1550,7 @@ fn a_solid_members_error_carries_its_own_index_at_any_thread_count() {
         let options = ReadOptions::new()
             .threads(threads)
             .on_member_error(&handler);
-        let archive = Archive::open(bytes.clone(), options).unwrap();
+        let archive = Archive::open_with_options(bytes.clone(), options).unwrap();
         archive.test().unwrap();
         archive.extract_to(&mut Collect::default()).unwrap();
         // Extraction to a directory settles members on other threads.
@@ -1516,10 +1576,10 @@ fn a_solid_members_error_carries_its_own_index_at_any_thread_count() {
 #[test]
 fn a_sink_can_stop_and_its_error_is_the_members_own() {
     let set = set(ArchiveVersion::Rar50, true, false);
-    let whole = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
+    let whole = Archive::open(set.volumes.clone()).unwrap();
     let plain = members(&[10, 20, 30, 40]);
     let plain: Vec<_> = plain.iter().map(|(n, d)| (&n[..], &d[..])).collect();
-    let file = Archive::open(single(&plain, ArchiveVersion::Rar50), ReadOptions::new()).unwrap();
+    let file = Archive::open(single(&plain, ArchiveVersion::Rar50)).unwrap();
 
     struct Refuses(Vec<usize>);
     impl MemberSink for &mut Refuses {
@@ -1578,7 +1638,7 @@ fn links_go_to_a_sink_that_takes_them_and_are_left_out_otherwise() {
         builder
             .add_bytes(b"next".to_vec(), b"more".to_vec(), None, None)
             .unwrap();
-        let archive = Archive::open(builder.to_bytes().unwrap(), ReadOptions::new()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         let mut sink = Collect::default();
         archive.extract_to(&mut sink).unwrap();
         assert_eq!(names(&sink.members()), [b"file", b"next"], "{version:?}");
@@ -1613,7 +1673,7 @@ fn a_link_that_can_not_be_made_fails_only_a_sink_that_takes_links() {
         builder
             .add_bytes(b"next".to_vec(), b"more".to_vec(), None, None)
             .unwrap();
-        let archive = Archive::open(builder.to_bytes().unwrap(), ReadOptions::new()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         assert!(archive.extract_to(&mut Collect::default()).is_err());
         let mut seen = Vec::new();
         archive
@@ -1635,7 +1695,7 @@ fn a_link_left_out_is_not_read() {
     let mut bytes = builder.to_bytes().unwrap();
     let at = bytes.windows(10).position(|window| window == b"the target");
     bytes[at.unwrap()] ^= 1;
-    let archive = Archive::open(bytes, ReadOptions::new()).unwrap();
+    let archive = Archive::open(bytes).unwrap();
     assert!(archive.extract_to(&mut Collect::default()).is_err());
     let outcome = archive.extract_to(|_: &ArchiveMember| Ok(ExtractionDecision::Skip));
     assert_eq!(outcome.unwrap(), ExtractionOutcome::Complete);
@@ -1646,7 +1706,7 @@ fn a_set_reads_the_same_at_any_thread_count() {
     for set in plain_sets().iter().chain(&solid_sets()) {
         for threads in [1, 2, 8] {
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(set.volumes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(set.volumes.clone(), options).unwrap();
             assert_whole(&archive, set, &format!("{} on {threads}", set.label));
         }
     }

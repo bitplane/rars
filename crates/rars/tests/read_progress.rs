@@ -133,7 +133,7 @@ fn every_call_reports_each_member_when_names_repeat() {
         for threads in THREADS {
             let case = &format!("{version:?} on {threads}");
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(single(&twins, version), options).unwrap();
+            let archive = Archive::open_with_options(single(&twins, version), options).unwrap();
             let (result, seen) = watched(&archive, |archive| archive.test());
             result.unwrap();
             assert_eq!(seen.volumes, [], "{case}");
@@ -151,8 +151,9 @@ fn every_call_reports_each_member_when_names_repeat() {
                 options.in_place(true),
                 options.members(&[0, 1, 2, 3]),
             ] {
-                let (result, seen) =
-                    watched(&archive, |archive| archive.extract_all(&*dir, options));
+                let (result, seen) = watched(&archive, |archive| {
+                    archive.extract_all_with_options(&*dir, options)
+                });
                 result.unwrap();
                 check(seen, case);
             }
@@ -168,14 +169,16 @@ fn a_set_reports_its_volumes_and_totals_at_any_thread_count() {
         for threads in THREADS {
             let case = &format!("{} on {threads}", set.label);
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(set.volumes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(set.volumes.clone(), options).unwrap();
             let (result, tested) = watched(&archive, |archive| archive.test());
             result.unwrap();
             assert_eq!(tested.volumes, every, "{case}");
             whole(&sizes)(tested, case);
             let out = scratch::case("progress-set");
             let options = ExtractOptions::new();
-            let (result, seen) = watched(&archive, |archive| archive.extract_all(&*out, options));
+            let (result, seen) = watched(&archive, |archive| {
+                archive.extract_all_with_options(&*out, options)
+            });
             result.unwrap();
             assert_eq!(seen.volumes, every, "{case}");
             whole(&sizes)(seen, case);
@@ -191,12 +194,10 @@ fn arriving_volumes_have_no_totals() {
         for threads in THREADS {
             let case = &format!("{} on {threads}", set.label);
             let options = ReadOptions::new().threads(threads);
-            let first = Archive::open(set.volumes[0].clone(), options).unwrap();
+            let first = Archive::open_with_options(set.volumes[0].clone(), options).unwrap();
             let out = scratch::case("progress-arriving");
             let (result, seen) = watched(&first, |first| {
-                first
-                    .arriving(later(&set.volumes))
-                    .extract_all(&*out, ExtractOptions::new())
+                first.arriving(later(&set.volumes)).extract_all(&*out)
             });
             result.unwrap();
             assert_eq!(seen.totals, Some((None, None)), "{case}");
@@ -222,7 +223,7 @@ fn arriving_members_count_whole_when_they_fail_or_are_skipped() {
         volume[at] ^= 0x55;
         let handler = |_: &ArchiveMember, _: &Error| Ok(ExtractionErrorAction::Continue);
         let options = ReadOptions::new().on_member_error(&handler);
-        let first = Archive::open(set.volumes[0].clone(), options).unwrap();
+        let first = Archive::open_with_options(set.volumes[0].clone(), options).unwrap();
         let (result, seen) = watched(&first, |first| {
             let arriving = first.arriving(later(&set.volumes));
             arriving.extract_to(|member: &ArchiveMember| {
@@ -246,12 +247,12 @@ fn a_member_of_unknown_size_counts_what_it_unpacks_to() {
     for (version, stored) in cases() {
         let case = &format!("{version:?} stored={stored}");
         let volumes = from_stdin(build_set(version, stored, &data));
-        let archive = Archive::open(volumes.clone(), ReadOptions::new()).unwrap();
+        let archive = Archive::open(volumes.clone()).unwrap();
         let (result, seen) = watched(&archive, |archive| archive.test());
         result.unwrap();
         whole(&[data.len()])(seen, case);
 
-        let first = Archive::open(volumes[0].clone(), ReadOptions::new()).unwrap();
+        let first = Archive::open(volumes[0].clone()).unwrap();
         let (result, seen) = watched(&first, |first| first.arriving(later(&volumes)).test());
         result.unwrap();
         assert_eq!(seen.totals, Some((None, None)), "{case}");
@@ -263,13 +264,11 @@ fn a_member_of_unknown_size_counts_what_it_unpacks_to() {
 #[test]
 fn whole_members_of_a_volume_are_extracted_side_by_side() {
     let set = set(ArchiveVersion::Rar50, true, false);
-    let archive = Archive::open(set.volumes, ReadOptions::new()).unwrap();
+    let archive = Archive::open(set.volumes).unwrap();
     for (threads, together) in [(1, false), (8, rayon::current_num_threads() > 1)] {
         let archive = archive.with(|options| options.threads(threads));
         let out = scratch::case("progress-side-by-side");
-        let (result, seen) = watched(&archive, |archive| {
-            archive.extract_all(&*out, ExtractOptions::new())
-        });
+        let (result, seen) = watched(&archive, |archive| archive.extract_all(&*out));
         result.unwrap();
         assert_eq!(seen.most_running > 1, together, "{threads}");
     }
@@ -283,7 +282,7 @@ fn a_solid_member_decoded_to_be_skipped_is_skipped() {
         builder.add_bytes(name, data, None, None).unwrap();
     }
     let options = ReadOptions::new().solid_skip_budget(200);
-    let archive = Archive::open(builder.to_bytes().unwrap(), options).unwrap();
+    let archive = Archive::open_with_options(builder.to_bytes().unwrap(), options).unwrap();
     let (result, seen) = watched(&archive, |archive| {
         archive.extract_to(|member: &ArchiveMember| match member.index() {
             1 => Ok(ExtractionDecision::Skip),
@@ -298,13 +297,16 @@ fn a_solid_member_decoded_to_be_skipped_is_skipped() {
 #[test]
 fn a_call_with_nothing_to_read_still_starts_and_finishes() {
     let archive = single(&[(b"a", b"data")], ArchiveVersion::Rar50);
-    let archive = Archive::open(archive, ReadOptions::new()).unwrap();
+    let archive = Archive::open(archive).unwrap();
     let out = scratch::case("progress-nothing");
     let none = ExtractOptions::new().members(&[]);
     for (_, seen) in [
         watched(&archive, |archive| archive.read_many([]).map(drop).unwrap()),
         watched(&archive, |archive| {
-            archive.extract_all(&*out, none).map(drop).unwrap()
+            archive
+                .extract_all_with_options(&*out, none)
+                .map(drop)
+                .unwrap()
         }),
     ] {
         assert_eq!(seen.totals, Some((Some(0), Some(0))));
@@ -326,7 +328,7 @@ fn a_link_a_closure_leaves_out_is_skipped_even_when_decoded() {
                 .add_unix_symlink(b"link".to_vec(), b"file".to_vec(), false, None, None)
                 .unwrap();
             let bytes = builder.to_bytes().unwrap();
-            let archive = Archive::open(bytes, ReadOptions::new()).unwrap();
+            let archive = Archive::open(bytes).unwrap();
             let (result, seen) = watched(&archive, |archive| archive.extract_to(keep_all));
             result.unwrap();
             let outcomes = [(0, Verified), (1, Verified), (2, Skipped)];
@@ -340,7 +342,7 @@ fn a_set_with_a_volume_missing_has_no_totals_and_does_not_finish() {
     let set = set(ArchiveVersion::Rar50, true, false);
     let dir = scratch::case("progress-missing");
     let paths = set.write(&dir, 0..set.volumes.len() - 1);
-    let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+    let archive = Archive::open(&paths[0]).unwrap();
     let (result, seen) = watched(&archive, |archive| archive.test());
     assert_eq!(*result.unwrap_err().root_cause(), Error::MissingVolume);
     assert_eq!(seen.totals, Some((None, None)));
@@ -365,7 +367,7 @@ fn a_member_gone_past_has_failed_and_one_turned_down_is_skipped() {
         for threads in THREADS {
             let case = format!("{version:?} on {threads}");
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(bytes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(bytes.clone(), options).unwrap();
             let handler = |_: &ArchiveMember, _: &Error| Ok(ExtractionErrorAction::Continue);
             let forgiving = archive.with(|options| options.on_member_error(&handler));
             let (result, seen) = watched(&forgiving, |archive| {
@@ -382,9 +384,7 @@ fn a_member_gone_past_has_failed_and_one_turned_down_is_skipped() {
             assert_eq!((seen.completed, seen.ended), (28, true), "{case}");
 
             let out = dir.join(format!("{version:?}-{threads}"));
-            let (result, seen) = watched(&forgiving, |archive| {
-                archive.extract_all(&out, ExtractOptions::new())
-            });
+            let (result, seen) = watched(&forgiving, |archive| archive.extract_all(&out));
             result.unwrap();
             let outcomes = [(0, Verified), (1, Failed), (2, Verified), (3, Verified)];
             assert_eq!(seen.finished, outcomes, "{case}");
@@ -410,7 +410,7 @@ fn a_member_not_asked_for_is_reported_only_when_it_is_decoded() {
                 .add_bytes(name.clone(), data.clone(), None, None)
                 .unwrap();
         }
-        let archive = Archive::open(builder.to_bytes().unwrap(), ReadOptions::new()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         let every = archive.members().unwrap();
         let out = scratch::case("progress-chosen");
         let options = ExtractOptions::new().members(&[0, 2]);
@@ -419,7 +419,10 @@ fn a_member_not_asked_for_is_reported_only_when_it_is_decoded() {
                 archive.read_many([&every[2], &every[0]]).map(drop).unwrap()
             }),
             watched(&archive, |archive| {
-                archive.extract_all(&*out, options).map(drop).unwrap()
+                archive
+                    .extract_all_with_options(&*out, options)
+                    .map(drop)
+                    .unwrap()
             }),
         ] {
             let (totals, outcomes) = if solid {
@@ -461,12 +464,15 @@ fn a_large_member_advances_while_it_is_read() {
             let options = ReadOptions::new()
                 .threads(threads)
                 .max_rar50_buffered_member_bytes(1 << 20);
-            let archive = Archive::open(volumes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(volumes.clone(), options).unwrap();
             let options = ExtractOptions::new().overwrite(rars::OverwritePolicy::Always);
             for (_, seen) in [
                 watched(&archive, |archive| archive.test().unwrap()),
                 watched(&archive, |archive| {
-                    archive.extract_all(&*dir, options).map(drop).unwrap()
+                    archive
+                        .extract_all_with_options(&*dir, options)
+                        .map(drop)
+                        .unwrap()
                 }),
             ] {
                 assert!(seen.advances >= 3, "{case}: {}", seen.advances);
@@ -486,6 +492,9 @@ fn a_closure_can_be_told() {
         }
     };
     let options = ReadOptions::new().progress(&progress);
-    Archive::open(archive, options).unwrap().test().unwrap();
+    Archive::open_with_options(archive, options)
+        .unwrap()
+        .test()
+        .unwrap();
     assert_eq!(*names.lock().unwrap(), [b"a"]);
 }
