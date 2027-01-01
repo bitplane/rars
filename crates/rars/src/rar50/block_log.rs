@@ -21,6 +21,12 @@ struct Logged {
     ended: Option<bool>,
 }
 
+impl Logged {
+    fn is_placed(&self, name: &[u8]) -> bool {
+        self.outputs.get(name).is_some_and(|output| output.placed)
+    }
+}
+
 /// A member by its name and where its packed data starts in its first volume.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LoggedMember {
@@ -107,8 +113,7 @@ impl BlockLog {
     /// Whether all that `member` has up to `packed` in its packed data is decoded and written.
     pub(crate) fn is_past(&self, member: &LoggedMember, packed: u64) -> bool {
         let logged = self.lock();
-        let placed = logged.outputs.get(&member.name);
-        placed.is_some_and(|output| output.placed)
+        logged.is_placed(&member.name)
             || logged.members.get(member).is_some_and(|logged| {
                 let to = logged
                     .blocks
@@ -117,6 +122,18 @@ impl BlockLog {
                 logged.taken > packed
                     || after.is_some_and(|after| after.output.start <= logged.written)
             })
+    }
+
+    /// Whether every block of `member` that ends by `packed` was [taken](Self::take_written).
+    pub(crate) fn has_taken(&self, member: &LoggedMember, packed: u64) -> bool {
+        let logged = self.lock();
+        logged.members.get(member).is_some_and(|of_member| {
+            of_member.taken >= packed
+                || match of_member.blocks.front() {
+                    Some(next) => next.packed.end > packed,
+                    None => logged.is_placed(&member.name),
+                }
+        })
     }
 
     pub(crate) fn output(&self, name: &[u8]) -> Option<LoggedOutput> {
@@ -286,6 +303,46 @@ mod tests {
         writer.write_all(&[0; 2000]).unwrap();
         assert_eq!(starts(), [200, 300]);
         assert!(!log.is_past(&member, 400));
+    }
+
+    #[test]
+    fn a_member_in_place_still_has_the_blocks_not_taken() {
+        let (log, member) = (Arc::new(BlockLog::default()), clip());
+        let mut file = Vec::new();
+        let mut writer = log.begin(member.clone(), 0, &mut file);
+        record_blocks(&writer);
+        log.opened(b"clip", Path::new("clip"), Path::new("staged"));
+        assert!(!log.has_taken(&member, 100));
+        writer.write_all(&[0; 1000]).unwrap();
+        assert!(!log.has_taken(&member, 100));
+        log.take_written(&member);
+        assert!(log.has_taken(&member, 100));
+        // The next ends after that.
+        assert!(log.has_taken(&member, 199));
+        assert!(!log.has_taken(&member, 200));
+
+        writer.write_all(&[0; 3000]).unwrap();
+        log.placed(b"clip");
+        assert!(log.is_past(&member, 350));
+        assert!(!log.has_taken(&member, 350));
+        log.take_written(&member);
+        assert!(log.has_taken(&member, 400));
+        // No record reaches that far, but the member is in place.
+        assert!(log.has_taken(&member, 450));
+    }
+
+    #[test]
+    fn what_is_past_the_blocks_taken_waits_for_the_member_to_be_in_place() {
+        let (log, member) = (Arc::new(BlockLog::default()), clip());
+        let mut file = Vec::new();
+        let mut writer = log.begin(member.clone(), 0, &mut file);
+        record_blocks(&writer);
+        log.opened(b"clip", Path::new("clip"), Path::new("staged"));
+        writer.write_all(&[0; 4000]).unwrap();
+        log.take_written(&member);
+        assert!(!log.has_taken(&member, 450));
+        log.placed(b"clip");
+        assert!(log.has_taken(&member, 450));
     }
 
     #[test]

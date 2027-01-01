@@ -410,8 +410,9 @@ impl Shared {
                 .partition_point(|block| block.packed.start < looked);
             let encrypted = origin.key.is_some();
             let mut candidates = candidates(&part.part, &stream.blocks[from..], encrypted);
-            let is_past = to >= end || follower.log.is_past(logged, end);
-            if !is_past
+            // Not whether the decode is past it, as it may have got there since they were taken.
+            let has_all = follower.log.has_taken(logged, end);
+            if !has_all
                 && candidates
                     .last()
                     .is_some_and(|last| last.packed_len() < GROUP)
@@ -419,7 +420,7 @@ impl Shared {
                 candidates.pop();
             }
             stream.looked = match candidates.last() {
-                _ if is_past => end,
+                _ if has_all => end,
                 Some(last) => last.packed_end(),
                 None => return Ok(()),
             };
