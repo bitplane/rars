@@ -916,7 +916,14 @@ fn a_volume_wrongly_marked_as_the_first_is_known_by_its_name() {
         std::fs::remove_file(path(0)).unwrap();
         let cut = Archive::open(path(1)).unwrap();
         assert_eq!(listed(&cut), names(&members[2..]), "solid={solid}");
-        for archive in [here, cut] {
+        // One read into memory has only the name it is said to have.
+        let named = ReadOptions::new()
+            .start(VolumeStart::Here)
+            .file_name(path(1));
+        let bytes = [1, 2].map(|volume| std::fs::read(path(volume)).unwrap());
+        let named = Archive::open_with_options(bytes, named).unwrap();
+        assert_eq!(listed(&named), names(&members[2..]), "solid={solid}");
+        for archive in [here, cut, named] {
             if solid {
                 assert!(is_unread_solid(archive.test()));
             } else {

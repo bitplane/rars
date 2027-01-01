@@ -153,10 +153,11 @@ impl VolumeSet {
         later: Vec<Arc<ParsedFile>>,
         options: &ReadOptions<'_>,
     ) -> Self {
+        let name = first.file_source_path().or(options.file_name.as_deref());
         Self {
             id: ArchiveId::default(),
             solid: first.is_solid(),
-            starts_late: first.starts_late(first.file_source_path()),
+            starts_late: first.starts_late(name),
             start_volume: Arc::new(first),
             rest,
             start: options.start,
