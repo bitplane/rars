@@ -18,7 +18,7 @@
 //! can seek and a member is stored without being read, read once behind a
 //! header patched with the checksums of what was copied. Recovery requires a
 //! further pass
-//! over the preceding archive bytes, read back from the output when it can be
+//! over the preceding archive bytes, read back from the output when it can seek
 //! and otherwise mirrored into a spool.
 
 use super::compress::{self, ClosedMember, Coding, CompressPlan, CompressedMember, Handed};
@@ -324,18 +324,12 @@ fn emit_archive<'a>(
     let hash_on_copy = sink.can_seek();
     // Every member is then stored and read once, so the copy is the work done.
     let all_hashed_on_copy = hash_on_copy && plan.compress.method == 0;
-    // A recovery record reads the archive back from an output that can, and
-    // otherwise from a copy mirrored into a spool as it is written.
-    let read_back = plan.recovery_percent.is_some()
-        && sink
-            .as_seekable()
-            .is_some_and(|output| output.inner.readable().is_some());
     // Members go out as their windows finish unless the main header has to
     // locate blocks after them and cannot be patched, or a recovery record
     // would have to mirror them. An archive of stored members hashed on their
     // copy already goes out in one pass.
     let in_order = !all_hashed_on_copy
-        && (plan.recovery_percent.is_none() || read_back)
+        && (plan.recovery_percent.is_none() || sink.can_seek())
         && (!plan.quick_open || sink.can_seek());
     // The main header goes out first and its locator offsets are patched.
     let main_patched_in = in_order && (plan.quick_open || plan.recovery_percent.is_some());
@@ -418,9 +412,10 @@ fn emit_archive<'a>(
         )
     };
 
-    // Only mirror the archive when a recovery record cannot read it back.
+    // A recovery record reads the archive back from an output that can seek, and
+    // otherwise from a copy mirrored into a spool as it is written.
     let mut mirror = match plan.recovery_percent {
-        Some(_) if !read_back => Some(Spool::create(resources)?),
+        Some(_) if !sink.can_seek() => Some(Spool::create(resources)?),
         _ => None,
     };
     // An archive of members hashed on their copy reports it here, as
@@ -898,10 +893,7 @@ fn emit_archive<'a>(
                     .expect("recovery reads back only a seekable output");
                 let start = archive_at.expect("a seekable archive knows where it starts");
                 let end = output.stream_position()?;
-                let output = output
-                    .inner
-                    .readable()
-                    .expect("recovery reads back only a readable output");
+                let output = &mut *output.inner;
                 let service = recovery_service(
                     recovery_percent,
                     &mut ReadBack {
@@ -1059,7 +1051,7 @@ impl WrittenHeaders {
     }
 }
 
-/// A member hashed on its copy goes out behind a zeroed placeholder, patched everywhere it was copied.
+/// A member hashed on its copy goes out behind a zeroed placeholder, patched once it is copied.
 #[allow(clippy::too_many_arguments)]
 fn emit_block(
     block: PreparedBlock<'_>,
@@ -1089,7 +1081,6 @@ fn emit_block(
             ))
         }
     };
-    let mirror_at = mirror.as_ref().map(Spool::len);
     let checksums = {
         let mut tee = Tee {
             output: sink.writer(),
@@ -1130,10 +1121,7 @@ fn emit_block(
             let output = sink
                 .as_seekable()
                 .expect("a patched header has a seekable archive");
-            patch_header(output, header_at, len, &patched, changed.clone())?;
-            if let (Some(spool), Some(at)) = (mirror.as_mut(), mirror_at) {
-                patch_header(spool, at, len, &patched, changed)?;
-            }
+            patch_header(output, header_at, len, &patched, changed)?;
             Some(patched)
         }
         (None, None) => None,
@@ -6862,7 +6850,7 @@ mod stored_copy_pipeline_tests {
         seekable: bool,
         progress: Option<&dyn crate::WriteProgress>,
         resources: &WriterResources,
-        output: &mut (impl Write + Seek),
+        output: &mut (impl Read + Write + Seek),
     ) -> Result<()> {
         let options = WriterOptions::new(
             crate::ArchiveVersion::Rar50,
@@ -6955,6 +6943,12 @@ mod stored_copy_pipeline_tests {
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    impl Read for Output {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buffer)
         }
     }
 

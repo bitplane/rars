@@ -292,7 +292,7 @@ pub(crate) fn write_streaming_archive_to(
 /// One that would wait behind it is packed into a spool beside it instead.
 #[doc(hidden)]
 #[cfg(test)]
-pub(crate) fn write_seekable_archive_to<W: Write + Seek>(
+pub(crate) fn write_seekable_archive_to<W: Read + Write + Seek>(
     entries: &[StreamingEntry],
     options: WriterOptions,
     coding: MemberCoding,
@@ -2356,6 +2356,11 @@ mod tests {
             out: std::io::Cursor<Vec<u8>>,
             dir: std::path::PathBuf,
             saw_spool: bool,
+        }
+        impl std::io::Read for Watching {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.out.read(buffer)
+            }
         }
         impl std::io::Write for Watching {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

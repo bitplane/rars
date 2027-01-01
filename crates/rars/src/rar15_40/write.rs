@@ -548,7 +548,7 @@ pub(crate) fn write_streaming_archive_to(
 /// Like [`write_streaming_archive_to`], but a large member need not fit in memory.
 #[doc(hidden)]
 #[cfg(test)]
-pub(crate) fn write_seekable_archive_to<W: Write + Seek>(
+pub(crate) fn write_seekable_archive_to<W: Read + Write + Seek>(
     entries: &[StreamingEntry],
     options: WriterOptions,
     coding: MemberCoding,
@@ -674,17 +674,13 @@ fn write_archive_to(
         patches: false,
         archive_start: std::sync::OnceLock::new(),
     };
-    let readable = matches!(
-        output.to,
-        Output::Seekable(crate::write_stream::SeekableOutput::Readable(_))
-    );
-    if options.recovery_percent.is_none() || readable {
+    if options.recovery_percent.is_none() || matches!(output.to, Output::Seekable(_)) {
         return crate::legacy_write::write_archive(writer, members, resources, progress, output);
     }
     // The recovery record reads back what it protects, so an output that
-    // cannot be read gets the archive from a spool that can.
+    // cannot seek gets the archive from a spool that can.
     let mut spool = crate::streaming::Spool::create(resources)?;
-    let mut spooled = CallerOutput::readable(&mut spool);
+    let mut spooled = CallerOutput::seekable(&mut spool);
     spooled.stream_above = output.stream_above;
     crate::legacy_write::write_archive(writer, members, resources, progress, spooled)?;
     spool.seek(SeekFrom::Start(0))?;
@@ -722,13 +718,10 @@ impl ArchiveWriter<'_> {
             .expect("the head records where a protected archive starts");
         let output = sink
             .as_seekable()
-            .expect("a protected archive is written to a readable output");
+            .expect("a protected archive is written to a seekable output");
         let end = output.stream_position()?;
         let progress = output.progress;
-        let readable = output
-            .inner
-            .readable()
-            .expect("a protected archive is written to a readable output");
+        let readable = &mut *output.inner;
         readable.seek(SeekFrom::Start(start))?;
         let record = recovery::record(
             &mut Read::take(&mut *readable, end - start),
@@ -6170,6 +6163,12 @@ mod tests {
         seeks: usize,
     }
 
+    impl std::io::Read for SeekCounting {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buffer)
+        }
+    }
+
     impl std::io::Write for SeekCounting {
         fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
             self.inner.write(buffer)
@@ -9845,6 +9844,12 @@ mod tests {
             out: std::io::Cursor<Vec<u8>>,
             resources: &'a crate::WriterResources,
             payload_writes: usize,
+        }
+
+        impl std::io::Read for ChargedWrites<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.out.read(buffer)
+            }
         }
 
         impl std::io::Write for ChargedWrites<'_> {

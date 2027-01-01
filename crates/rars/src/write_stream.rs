@@ -214,45 +214,8 @@ pub(crate) trait ReadSeekWrite: Read + SeekWrite {}
 
 impl<T: Read + Write + Seek + ?Sized> ReadSeekWrite for T {}
 
-/// A file can be read back, so a writer need not keep its own copy of what it wrote.
-pub(crate) enum SeekableOutput<'a> {
-    #[cfg_attr(not(test), allow(dead_code))]
-    WriteOnly(&'a mut dyn SeekWrite),
-    Readable(&'a mut dyn ReadSeekWrite),
-}
-
-impl SeekableOutput<'_> {
-    pub(crate) fn readable(&mut self) -> Option<&mut dyn ReadSeekWrite> {
-        match self {
-            Self::WriteOnly(_) => None,
-            Self::Readable(output) => Some(&mut **output),
-        }
-    }
-
-    fn output(&mut self) -> &mut dyn SeekWrite {
-        match self {
-            Self::WriteOnly(output) => &mut **output,
-            Self::Readable(output) => &mut **output as &mut dyn SeekWrite,
-        }
-    }
-}
-
-impl Write for SeekableOutput<'_> {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.output().write(buffer)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.output().flush()
-    }
-}
-
-impl Seek for SeekableOutput<'_> {
-    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.output().seek(from)
-    }
-}
-
-/// Seeking lets a writer patch a header once the bytes behind it are known.
+/// Seeking lets a writer patch a header once the bytes behind it are known. What can seek can also
+/// be read back, so a writer need not keep its own copy of what it wrote.
 pub(crate) enum Output<W, S> {
     Stream(W),
     Seekable(S),
@@ -303,27 +266,21 @@ impl Drop for StreamAbove {
     }
 }
 
-pub(crate) type CallerOutput<'a> = ArchiveOutput<&'a mut dyn Write, SeekableOutput<'a>>;
+pub(crate) type CallerOutput<'a> = ArchiveOutput<&'a mut dyn Write, &'a mut dyn ReadSeekWrite>;
 
 /// A legacy writer's output that cannot seek, large members spooled.
 pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
     CallerOutput::stream(output).streaming_above(stream_members_above())
 }
 
-#[cfg(test)]
-pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
+pub(crate) fn seekable_output(output: &mut dyn ReadSeekWrite) -> CallerOutput<'_> {
     CallerOutput::seekable(output).streaming_above(stream_members_above())
-}
-
-/// As [`seekable_output`], for an output a legacy recovery record can read back.
-pub(crate) fn readable_output(output: &mut dyn ReadSeekWrite) -> CallerOutput<'_> {
-    CallerOutput::readable(output).streaming_above(stream_members_above())
 }
 
 /// Every write checks cancellation, so a large copy stops promptly.
 pub(crate) type CancellableOutput<'o, 'p> = ArchiveOutput<
     crate::write_progress::CancellableIo<'p, &'o mut dyn Write>,
-    crate::write_progress::CancellableIo<'p, SeekableOutput<'o>>,
+    crate::write_progress::CancellableIo<'p, &'o mut dyn ReadSeekWrite>,
 >;
 
 impl<'a> CallerOutput<'a> {
@@ -334,17 +291,9 @@ impl<'a> CallerOutput<'a> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn seekable(output: &'a mut dyn SeekWrite) -> Self {
+    pub(crate) fn seekable(output: &'a mut dyn ReadSeekWrite) -> Self {
         Self {
-            to: Output::Seekable(SeekableOutput::WriteOnly(output)),
-            stream_above: None,
-        }
-    }
-
-    pub(crate) fn readable(output: &'a mut dyn ReadSeekWrite) -> Self {
-        Self {
-            to: Output::Seekable(SeekableOutput::Readable(output)),
+            to: Output::Seekable(output),
             stream_above: None,
         }
     }
@@ -375,14 +324,9 @@ impl<'a> CallerOutput<'a> {
                 write(Output::Stream(&mut output))?;
                 output.finish()
             }
-            Output::Seekable(SeekableOutput::WriteOnly(output)) => {
+            Output::Seekable(output) => {
                 let mut output = EmissionWriter::new(output, progress);
-                write(Output::Seekable(SeekableOutput::WriteOnly(&mut output)))?;
-                output.finish()
-            }
-            Output::Seekable(SeekableOutput::Readable(output)) => {
-                let mut output = EmissionWriter::new(output, progress);
-                write(Output::Seekable(SeekableOutput::Readable(&mut output)))?;
+                write(Output::Seekable(&mut output))?;
                 output.finish()
             }
         }

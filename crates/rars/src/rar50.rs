@@ -43,7 +43,7 @@ pub(crate) use extract::{packed_bytes, CommentChecksum};
 pub(crate) use write::write_streaming_volumes_to;
 #[cfg(feature = "write")]
 pub(crate) use write::{
-    write_readable_archive_with_progress, write_streaming_archive_with_progress,
+    write_seekable_archive_with_progress, write_streaming_archive_with_progress,
     write_streaming_volumes_with_progress, ArchiveExtras,
 };
 #[cfg(feature = "write")]
