@@ -16,7 +16,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   native-cli:
@@ -24,7 +23,6 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     env:
-      RUST_TEST_THREADS: 2
       RAYON_NUM_THREADS: 2
     steps:
       - uses: actions/checkout@v7
@@ -35,4 +33,4 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Test the CLI on the native filesystem
-        run: cargo test -p rars-cli --locked
+        run: cargo test -p rars-cli --locked --profile fast-test
