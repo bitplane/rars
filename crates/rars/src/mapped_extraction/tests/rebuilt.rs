@@ -1024,7 +1024,12 @@ fn copy_dir(from: &Path, to: &Path) {
         let (from, to) = (entry.path(), to.join(entry.file_name()));
         if from.is_dir() {
             copy_dir(&from, &to);
-        } else if let Err(error) = fs::copy(&from, &to) {
+            continue;
+        }
+        // On Windows `fs::copy` can keep a journal from being opened to write meanwhile.
+        let copied = fs::File::open(&from)
+            .and_then(|mut from| io::copy(&mut from, &mut fs::File::create(&to)?));
+        if let Err(error) = copied {
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
         }
     }
