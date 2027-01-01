@@ -808,9 +808,7 @@ impl Archive {
                 options.check_cancelled()?;
                 Self::parse_memory(signature, Arc::from(input), options, key_cache)
             }
-            ParseSource::Owned(input) => {
-                Self::parse_memory(signature, Arc::from(input), options, key_cache)
-            }
+            ParseSource::Shared(input) => Self::parse_memory(signature, input, options, key_cache),
             // The legacy parsers bound headers by the source length; RAR 5
             // bounds them by the archive's own length, past any SFX prefix.
             ParseSource::Reader {

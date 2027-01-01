@@ -1010,9 +1010,7 @@ impl Archive {
                 options.check_cancelled()?;
                 Self::parse_memory(signature, Arc::from(input), options, key_cache)
             }
-            ParseSource::Owned(input) => {
-                Self::parse_memory(signature, Arc::from(input), options, key_cache)
-            }
+            ParseSource::Shared(input) => Self::parse_memory(signature, input, options, key_cache),
             ParseSource::Reader {
                 cursor,
                 len,

@@ -5,13 +5,101 @@
 use crate::read_control::ReadControl;
 use crate::source::ReaderSource;
 use crate::{
-    ArchiveReadOptions, ArchiveReader, Error, ErrorKind, ParsedFile, RecoveryRepairReport,
-    RecoveryRepairResult, Result,
+    ArchiveReadOptions, ArchiveReader, Error, ErrorKind, Input, ParsedFile, ReadOptions, ReadSeek,
+    RecoveryRepairReport, RecoveryRepairResult, Result,
 };
-use std::io::{Read, Seek};
-use std::path::Path;
+use std::borrow::Cow;
+use std::io::{Cursor, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
+
+/// Repairs one archive file from the recovery record in it, and returns it whole.
+///
+/// It need not open: a RAR 5 or 7 archive that starts with its signature is
+/// repaired even when its headers are too damaged to read. If that fails too, the
+/// error is [`Error::RepairFallbackFailed`], with why it didn't open and why it
+/// couldn't be repaired. An undamaged archive comes back as it was, but one
+/// without a recovery record is an error.
+///
+/// [`VolumeRepair`](crate::VolumeRepair) rebuilds the volumes of a set from its
+/// recovery volumes.
+///
+/// ```no_run
+/// # fn main() -> rars::Result<()> {
+/// let repaired = rars::repair("damaged.rar")?;
+/// if repaired.report.data_repaired {
+///     println!("repaired {} bytes", repaired.data.len());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn repair(input: impl Into<Input>) -> Result<RecoveryRepairResult> {
+    repair_with_options(input, ReadOptions::new())
+}
+
+/// Repairs as [`repair`] does, with settings such as a password.
+///
+/// An archive with encrypted headers needs its password.
+/// [`cancellation`](ReadOptions::cancellation), [`salvage`](ReadOptions::salvage) and the
+/// limits on headers count too. Those last two apply as the archive is opened, and again
+/// to the result if it didn't open. A compressed RAR 3 or 4 recovery record can need
+/// [`rar3_vm_programs`](ReadOptions::rar3_vm_programs). Limits on what members unpack
+/// to, or take to decode, don't apply.
+pub fn repair_with_options(
+    input: impl Into<Input>,
+    options: ReadOptions<'_>,
+) -> Result<RecoveryRepairResult> {
+    repair_input(input.into(), options.as_read())
+}
+
+/// Repairs as [`repair`] does, into a file at `path`.
+///
+/// It is written beside `path` and renamed over it once the repair succeeds, so
+/// a file already there is replaced, or untouched on failure. `path` may be the
+/// archive's own. Neither archive is held in memory, but for one given as bytes and the
+/// few RAR 5 or 7 repairs that need the whole of it.
+pub fn repair_to_path(
+    input: impl Into<Input>,
+    path: impl AsRef<Path>,
+) -> Result<RecoveryRepairReport> {
+    repair_to_path_with_options(input, path, ReadOptions::new())
+}
+
+/// Repairs as [`repair_to_path`] does, with the settings that
+/// [`repair_with_options`] takes.
+pub fn repair_to_path_with_options(
+    input: impl Into<Input>,
+    path: impl AsRef<Path>,
+    options: ReadOptions<'_>,
+) -> Result<RecoveryRepairReport> {
+    repair_input_to_path(input.into(), path.as_ref(), options.as_read())
+}
+
+fn repair_input(input: Input, options: ArchiveReadOptions<'_>) -> Result<RecoveryRepairResult> {
+    fall_back(
+        input,
+        options,
+        |archive| archive.repair_recovery_with_options(options),
+        |raw| {
+            crate::rar50::repair_inline_recovery_bytes_with_options(&raw.whole(&options)?, options)
+        },
+    )
+}
+
+fn repair_input_to_path(
+    input: Input,
+    path: &Path,
+    options: ArchiveReadOptions<'_>,
+) -> Result<RecoveryRepairReport> {
+    fall_back(
+        input,
+        options,
+        |archive| archive.repair_recovery_to_path_with_options(path, options),
+        |raw| crate::rar50::repair_inline_recovery_to_path_with_options(raw.open()?, path, options),
+    )
+}
 
 impl ArchiveReader {
     /// Repairs `input` from its recovery data. An archive that parses is
@@ -24,12 +112,7 @@ impl ArchiveReader {
         input: &[u8],
         options: ArchiveReadOptions<'_>,
     ) -> Result<RecoveryRepairResult> {
-        fall_back(
-            Self::read_with_options(input, options),
-            |archive| archive.repair_recovery_with_options(options),
-            || Ok(input.starts_with(RAR50_SIGNATURE)),
-            || crate::rar50::repair_inline_recovery_bytes_with_options(input, options),
-        )
+        repair_input(Input::Bytes(input.to_vec()), options)
     }
 
     /// [`ArchiveReader::repair_with_options`], published to `path` as
@@ -40,18 +123,7 @@ impl ArchiveReader {
         path: &Path,
         options: ArchiveReadOptions<'_>,
     ) -> Result<RecoveryRepairReport> {
-        fall_back(
-            Self::read_with_options(input, options),
-            |archive| archive.repair_recovery_to_path_with_options(path, options),
-            || Ok(input.starts_with(RAR50_SIGNATURE)),
-            || {
-                crate::rar50::repair_inline_recovery_to_path_with_options(
-                    std::io::Cursor::new(input.to_vec()),
-                    path,
-                    options,
-                )
-            },
-        )
+        repair_input_to_path(Input::Bytes(input.to_vec()), path, options)
     }
 
     /// [`ArchiveReader::repair_with_options`] for the archive at `source`,
@@ -61,16 +133,7 @@ impl ArchiveReader {
         source: impl AsRef<Path>,
         options: ArchiveReadOptions<'_>,
     ) -> Result<RecoveryRepairResult> {
-        let source = source.as_ref();
-        fall_back(
-            Self::read_path_with_options(source, options),
-            |archive| archive.repair_recovery_with_options(options),
-            || starts_with_signature(std::fs::File::open(source)?),
-            || {
-                let input = read_whole(std::fs::File::open(source)?, &options)?;
-                crate::rar50::repair_inline_recovery_bytes_with_options(&input, options)
-            },
-        )
+        repair_input(source.as_ref().into(), options)
     }
 
     /// [`ArchiveReader::repair_path_with_options`], published to `path` as
@@ -81,19 +144,7 @@ impl ArchiveReader {
         path: &Path,
         options: ArchiveReadOptions<'_>,
     ) -> Result<RecoveryRepairReport> {
-        let source = source.as_ref();
-        fall_back(
-            Self::read_path_with_options(source, options),
-            |archive| archive.repair_recovery_to_path_with_options(path, options),
-            || starts_with_signature(std::fs::File::open(source)?),
-            || {
-                crate::rar50::repair_inline_recovery_to_path_with_options(
-                    std::fs::File::open(source)?,
-                    path,
-                    options,
-                )
-            },
-        )
+        repair_input_to_path(source.as_ref().into(), path, options)
     }
 
     /// [`ArchiveReader::repair_path_with_options`] for an archive read from
@@ -102,16 +153,7 @@ impl ArchiveReader {
         reader: R,
         options: ArchiveReadOptions<'_>,
     ) -> Result<RecoveryRepairResult> {
-        let source = ReaderSource::new(reader)?;
-        fall_back(
-            Self::read_reader_with_options(source.cursor(), options),
-            |archive| archive.repair_recovery_with_options(options),
-            || starts_with_signature(source.cursor()),
-            || {
-                let input = read_whole(source.cursor(), &options)?;
-                crate::rar50::repair_inline_recovery_bytes_with_options(&input, options)
-            },
-        )
+        repair_input(Input::reader(reader), options)
     }
 
     /// [`ArchiveReader::repair_path_to_path_with_options`] for an archive read
@@ -121,37 +163,71 @@ impl ArchiveReader {
         path: &Path,
         options: ArchiveReadOptions<'_>,
     ) -> Result<RecoveryRepairReport> {
-        let source = ReaderSource::new(reader)?;
-        fall_back(
-            Self::read_reader_with_options(source.cursor(), options),
-            |archive| archive.repair_recovery_to_path_with_options(path, options),
-            || starts_with_signature(source.cursor()),
-            || {
-                crate::rar50::repair_inline_recovery_to_path_with_options(
-                    source.cursor(),
-                    path,
-                    options,
-                )
-            },
-        )
+        repair_input_to_path(Input::reader(reader), path, options)
+    }
+}
+
+/// An input kept past a parse that failed.
+enum Raw {
+    Path(PathBuf),
+    Bytes(Arc<[u8]>),
+    Reader(Arc<ReaderSource>),
+}
+
+impl Raw {
+    fn open(&self) -> Result<Box<dyn ReadSeek>> {
+        Ok(match self {
+            Self::Path(path) => Box::new(std::fs::File::open(path)?),
+            Self::Bytes(bytes) => Box::new(Cursor::new(Arc::clone(bytes))),
+            Self::Reader(source) => Box::new(source.cursor()),
+        })
+    }
+
+    fn whole(&self, options: &ArchiveReadOptions<'_>) -> Result<Cow<'_, [u8]>> {
+        Ok(match self {
+            Self::Bytes(bytes) => Cow::Borrowed(bytes),
+            _ => Cow::Owned(read_whole(self.open()?, options)?),
+        })
     }
 }
 
 fn fall_back<T>(
-    parsed: Result<ParsedFile>,
+    input: Input,
+    options: ArchiveReadOptions<'_>,
     repair: impl FnOnce(ParsedFile) -> Result<T>,
-    rar50: impl FnOnce() -> Result<bool>,
-    raw: impl FnOnce() -> Result<T>,
+    repair_raw: impl FnOnce(Raw) -> Result<T>,
 ) -> Result<T> {
+    let (parsed, raw) = match input {
+        Input::Path(path) => (
+            ArchiveReader::read_path_with_options(&path, options),
+            Raw::Path(path),
+        ),
+        Input::Bytes(bytes) => {
+            let bytes: Arc<[u8]> = bytes.into();
+            (
+                ArchiveReader::read_owned_cached(Arc::clone(&bytes), options, Arc::default()),
+                Raw::Bytes(bytes),
+            )
+        }
+        Input::Reader(reader) => {
+            let source = ReaderSource::new(reader)?;
+            (
+                ArchiveReader::read_reader_with_options(source.cursor(), options),
+                Raw::Reader(source),
+            )
+        }
+        Input::Opened(file) => return repair(file.0),
+    };
     let parse = match parsed {
         Ok(archive) => return repair(archive),
         Err(error) => error,
     };
     // An unreadable start is no RAR 5 archive to repair; the parse error says why.
-    if parse.kind() == ErrorKind::Cancelled || !rar50().unwrap_or(false) {
+    let starts_as_rar50 = || starts_with_signature(raw.open()?);
+    if parse.kind() == ErrorKind::Cancelled || !starts_as_rar50().unwrap_or(false) {
         return Err(parse);
     }
-    raw().map_err(|repair| {
+    repair_raw(raw).map_err(|repair| {
         if repair.kind() == ErrorKind::Cancelled {
             return repair;
         }
