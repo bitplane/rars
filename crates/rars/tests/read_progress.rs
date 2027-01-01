@@ -308,6 +308,9 @@ fn a_call_with_nothing_to_read_still_starts_and_finishes() {
                 .map(drop)
                 .unwrap()
         }),
+        watched(&archive, |archive| {
+            archive.extract_members_to(&[], keep_all).map(drop).unwrap()
+        }),
     ] {
         assert_eq!(seen.totals, Some((Some(0), Some(0))));
         assert!(seen.ended && seen.finished.is_empty());
@@ -421,6 +424,12 @@ fn a_member_not_asked_for_is_reported_only_when_it_is_decoded() {
             watched(&archive, |archive| {
                 archive
                     .extract_all_with_options(&*out, options)
+                    .map(drop)
+                    .unwrap()
+            }),
+            watched(&archive, |archive| {
+                archive
+                    .extract_members_to(&[0, 2], keep_all)
                     .map(drop)
                     .unwrap()
             }),

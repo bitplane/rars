@@ -1657,6 +1657,32 @@ fn links_go_to_a_sink_that_takes_them_and_are_left_out_otherwise() {
 }
 
 #[test]
+fn a_sink_is_given_only_the_members_chosen() {
+    for set in plain_sets().iter().chain(&solid_sets()) {
+        // Out of order and repeated; RAR 1.4 sets hold one member.
+        let (chosen, expected): (&[usize], &[usize]) = match set.members.len() {
+            1 => (&[0, 0], &[0]),
+            _ => (&[5, 1, 2, 5], &[1, 2, 5]),
+        };
+        let wanted: Vec<_> = expected.iter().map(|&i| set.members[i].clone()).collect();
+        let last = set.spans[*expected.last().unwrap()].end;
+        let first = Archive::open(set.volumes[0].clone()).unwrap();
+        for (archive, from) in [
+            (Archive::open(set.volumes.clone()).unwrap(), "given"),
+            // No volume past the last one chosen is asked for.
+            (first.arriving(later(&set.volumes[..last])), "arriving"),
+        ] {
+            let case = format!("{} {from}", set.label);
+            let mut sink = Collect::default();
+            let outcome = archive.extract_members_to(chosen, &mut sink).unwrap();
+            assert_eq!(outcome, ExtractionOutcome::Complete, "{case}");
+            assert_eq!(sink.finished, expected, "{case}");
+            assert!(sink.members() == wanted, "{case}");
+        }
+    }
+}
+
+#[test]
 fn a_link_that_can_not_be_made_fails_only_a_sink_that_takes_links() {
     for solid in [false, true] {
         let mut builder = Builder::new(ArchiveVersion::Rar29)
@@ -1699,6 +1725,48 @@ fn a_link_left_out_is_not_read() {
     assert!(archive.extract_to(&mut Collect::default()).is_err());
     let outcome = archive.extract_to(|_: &ArchiveMember| Ok(ExtractionDecision::Skip));
     assert_eq!(outcome.unwrap(), ExtractionOutcome::Complete);
+}
+
+#[test]
+fn a_link_not_chosen_is_neither_read_nor_given_to_the_sink() {
+    for solid in [false, true] {
+        for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+            let mut builder = Builder::new(version).store(!solid).solid(solid);
+            for name in [b"before", b"middle"] {
+                builder
+                    .add_unix_symlink(name.to_vec(), b"the target".to_vec(), false, None, None)
+                    .unwrap();
+            }
+            builder
+                .add_bytes(b"file".to_vec(), b"data".to_vec(), None, None)
+                .unwrap();
+            let mut bytes = builder.to_bytes().unwrap();
+            if version == ArchiveVersion::Rar29 && !solid {
+                // The first link's own data, which would fail if it were read.
+                let at = bytes.windows(10).position(|window| window == b"the target");
+                bytes[at.unwrap()] ^= 1;
+            }
+            let archive = Archive::open(bytes).unwrap();
+            let mut sink = Collect::default();
+            archive.extract_members_to(&[1, 2], &mut sink).unwrap();
+            let case = format!("{version:?} solid={solid}");
+            assert_eq!(sink.links, [(1, b"the target".to_vec())], "{case}");
+            assert_eq!(sink.finished, [2], "{case}");
+        }
+    }
+}
+
+#[test]
+fn choosing_no_member_or_one_there_is_not_asks_the_sink_nothing() {
+    let set = set(ArchiveVersion::Rar50, true, false);
+    let archive = Archive::open(set.volumes.clone()).unwrap();
+    let mut sink = Collect::default();
+    let outcome = archive.extract_members_to(&[], &mut sink).unwrap();
+    assert_eq!(outcome, ExtractionOutcome::Complete);
+    let past = [0, set.members.len()];
+    let refused = archive.extract_members_to(&past, &mut sink).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidArgument);
+    assert!(sink.outputs.is_empty());
 }
 
 #[test]

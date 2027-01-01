@@ -17,7 +17,7 @@ use crate::{
     ExtractedLink, ExtractionDecision, ExtractionOutcome, IncompleteMember, MemberReader, Result,
 };
 use set::{Later, Listing, VolumeSet};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -290,6 +290,38 @@ impl<'a> Archive<'a> {
     /// failed, may have been written. Skipping a file in a solid archive is
     /// refused unless [`ReadOptions::solid_skip_budget`] allows it.
     pub fn extract_to(&self, sink: impl MemberSink) -> Result<ExtractionOutcome> {
+        self.extract_into(None, sink)
+    }
+
+    /// Reads as [`Self::extract_to`] does, but only the members with these
+    /// [indices](ArchiveMember::index), and no volume past the last of them.
+    ///
+    /// `sink` isn't asked about the others. A solid archive has those before
+    /// the last one chosen decoded too, and they count towards the limits.
+    pub fn extract_members_to(
+        &self,
+        members: &[usize],
+        sink: impl MemberSink,
+    ) -> Result<ExtractionOutcome> {
+        self.extract_into(Some(&members.iter().copied().collect()), sink)
+    }
+
+    fn extract_into(
+        &self,
+        chosen: Option<&HashSet<usize>>,
+        sink: impl MemberSink,
+    ) -> Result<ExtractionOutcome> {
+        let span = match chosen {
+            Some(chosen) => {
+                let read = self.options.as_read();
+                let Some(span) = self.set.span_of(read, chosen, self.arriving.is_some())? else {
+                    self.reading_nothing::<()>()?;
+                    return Ok(ExtractionOutcome::Complete);
+                };
+                Some(span)
+            }
+            None => None,
+        };
         let arriving = self.take_arriving()?;
         let takes_links = sink.takes_links();
         let taking = RefCell::new(Taking {
@@ -303,20 +335,23 @@ impl<'a> Archive<'a> {
             let member = taking.link.take().expect("a link is asked about first");
             taking.sink.link(&member, link)
         };
-        self.reading(arriving.is_some(), None, |read| {
+        let emitting = Cell::new(true);
+        self.reading(arriving.is_some(), chosen, |read| {
             let mut selector = SinkSelector {
                 archive: &self.set.id,
                 solid: self.set.solid,
                 taking: &taking,
                 takes_links,
+                chosen,
+                emitting: &emitting,
             };
             let links = if takes_links {
-                Links::Emit(&mut link)
+                Links::EmitChosen(&mut link, &emitting)
             } else {
                 Links::Skip
             };
             self.set
-                .walk_chosen(read, arriving, None, links, &mut selector)
+                .walk_chosen(read, arriving, span, links, &mut selector)
         })?;
         Ok(if taking.into_inner().stopped {
             ExtractionOutcome::Stopped
@@ -431,13 +466,22 @@ struct SinkSelector<'s, S> {
     solid: bool,
     taking: &'s RefCell<Taking<S>>,
     takes_links: bool,
+    chosen: Option<&'s HashSet<usize>>,
+    emitting: &'s Cell<bool>,
 }
 
 impl<S: MemberSink> Select for SinkSelector<'_, S> {
     fn decide(&mut self, member: &ArchiveMember) -> Result<Option<ExtractionDecision>> {
         let taking = &mut *self.taking.borrow_mut();
-        let member = member.clone().of(self.archive);
         (taking.member, taking.link) = (None, None);
+        let chosen = self
+            .chosen
+            .is_none_or(|chosen| chosen.contains(&member.index()));
+        self.emitting.set(chosen);
+        if !chosen {
+            return Ok(Some(crate::member_read::unchosen(member, self.solid)));
+        }
+        let member = member.clone().of(self.archive);
         let meta = &member.meta;
         if meta.is_redirection || crate::output_links::is_legacy_symlink_member(meta) {
             if !self.takes_links && (meta.is_redirection || !self.solid) {
