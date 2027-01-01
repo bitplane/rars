@@ -5,10 +5,13 @@ use crate::sinks;
 use data::half_noise;
 use sinks::Capture;
 
+use crate::family_writers::rar15_40::{
+    write_compressed_archive_with_comment, write_stored_archive_with_comment,
+    write_volumes_with_comment_to, FileEntry, StoredEntry, StreamingEntry, WriterOptions,
+};
 use rars::rar15_40::{
-    extract_volumes_to, write_compressed_archive_with_comment, write_stored_archive_with_comment,
-    write_volumes_with_comment_to, Archive, Block, CollectedVolumes, EntrySource, FileEntry,
-    MemberCoding, NewSubHeader, NewSubKind, StoredEntry, StreamingEntry, WriterOptions,
+    extract_volumes_to, Archive, Block, CollectedVolumes, EntrySource, MemberCoding, NewSubHeader,
+    NewSubKind,
 };
 use rars::{ArchiveReadOptions, ArchiveVersion, FeatureSet, WriterResources};
 use std::cell::RefCell;

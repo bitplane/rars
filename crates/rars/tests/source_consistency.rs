@@ -41,10 +41,10 @@ fn write_rar50(
         rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(level);
     if volumes {
         let mut sink = rar50::CollectedVolumes::new();
-        rar50::write_streaming_volumes_to(
+        crate::family_writers::rar50::write_streaming_volumes_to(
             &[entry],
             options,
-            rar50::ArchiveExtras::default(),
+            crate::family_writers::rar50::ArchiveExtras::default(),
             1024,
             &mut sink,
             &WriterResources::default(),
@@ -223,10 +223,12 @@ fn unchanged_encrypted_sources_pass_extraction_integrity_checks() {
 #[test]
 fn legacy_stored_emission_rejects_same_size_content_changes() {
     let resources = WriterResources::default();
-    let options13 =
-        rars::rar13::WriterOptions::new(ArchiveVersion::Rar14, FeatureSet::store_only());
-    let error = rars::rar13::write_streaming_archive_to(
-        &[rars::rar13::StreamingEntry::new(
+    let options13 = crate::family_writers::rar13::WriterOptions::new(
+        ArchiveVersion::Rar14,
+        FeatureSet::store_only(),
+    );
+    let error = crate::family_writers::rar13::write_streaming_archive_to(
+        &[crate::family_writers::rar13::StreamingEntry::new(
             b"FILE".to_vec(),
             changing_source(4096, 1, 4096),
         )],
@@ -244,9 +246,10 @@ fn legacy_stored_emission_rejects_same_size_content_changes() {
         ArchiveVersion::Rar20,
         ArchiveVersion::Rar29,
     ] {
-        let options = rars::rar15_40::WriterOptions::new(version, FeatureSet::store_only());
-        let error = rars::rar15_40::write_streaming_archive_to(
-            &[rars::rar15_40::StreamingEntry::new(
+        let options =
+            crate::family_writers::rar15_40::WriterOptions::new(version, FeatureSet::store_only());
+        let error = crate::family_writers::rar15_40::write_streaming_archive_to(
+            &[crate::family_writers::rar15_40::StreamingEntry::new(
                 b"file".to_vec(),
                 changing_source(4096, 1, 4096),
             )],
@@ -309,11 +312,12 @@ fn member_io_failures_keep_identity_through_compression_routes() {
             ));
             let mut features = FeatureSet::default();
             features.solid = solid;
-            let result = rar50::write_streaming_archive_to(
+            let result = crate::family_writers::rar50::write_streaming_archive_to(
                 &entries,
                 rar50::WriterOptions::new(ArchiveVersion::Rar50, features)
                     .with_compression_level(level),
-                rar50::ArchiveExtras::default().with_filter_policy(filter.clone()),
+                crate::family_writers::rar50::ArchiveExtras::default()
+                    .with_filter_policy(filter.clone()),
                 &WriterResources::default(),
                 &mut Vec::new(),
             );
@@ -343,11 +347,11 @@ fn volume_compression_source_failure_keeps_member_identity() {
         }),
     );
     let mut sink = rar50::CollectedVolumes::new();
-    let error = rar50::write_streaming_volumes_to(
+    let error = crate::family_writers::rar50::write_streaming_volumes_to(
         &[entry],
         rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::default())
             .with_compression_level(1),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         64,
         &mut sink,
         &WriterResources::default(),
@@ -381,20 +385,20 @@ fn rar50_writer_rejects_aggregate_source_size_overflow_before_reading_or_emittin
             let mut output = Vec::new();
             let mut sink = rar50::CollectedVolumes::new();
             let error = if volumes {
-                rar50::write_streaming_volumes_to(
+                crate::family_writers::rar50::write_streaming_volumes_to(
                     &entries,
                     options,
-                    rar50::ArchiveExtras::default(),
+                    crate::family_writers::rar50::ArchiveExtras::default(),
                     1024,
                     &mut sink,
                     &WriterResources::default(),
                 )
                 .unwrap_err()
             } else {
-                rar50::write_streaming_archive_to(
+                crate::family_writers::rar50::write_streaming_archive_to(
                     &entries,
                     options,
-                    rar50::ArchiveExtras::default(),
+                    crate::family_writers::rar50::ArchiveExtras::default(),
                     &WriterResources::default(),
                     &mut output,
                 )

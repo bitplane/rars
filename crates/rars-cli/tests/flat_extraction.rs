@@ -1,6 +1,5 @@
-// Tests still build archives with the deprecated per-family writers and parsers.
-#![allow(deprecated)]
-
+#[path = "../../rars/tests/support/family_writers.rs"]
+mod family_writers;
 #[path = "support/process.rs"]
 mod process;
 #[path = "support/scratch.rs"]
@@ -296,7 +295,9 @@ fn flat_legacy_symlinks_keep_only_bare_targets() {
 
 #[test]
 fn flatten_cannot_escape_the_output_directory() {
-    use rars::rar13::{write_stored_archive, StoredEntry, WriterOptions};
+    use crate::family_writers::rar13::{
+        rename_member, write_stored_archive, StoredEntry, WriterOptions,
+    };
     let drive = Some(if cfg!(windows) {
         "C_evil.txt"
     } else {
@@ -312,19 +313,18 @@ fn flatten_cannot_escape_the_output_directory() {
         for overwrite in ["never", "always", "rename"] {
             let root = scratch::case("flat-hostile");
             let archive = root.join("hostile.rar");
+            let placeholder = vec![b'x'; name.len()];
             let entry = StoredEntry {
-                name,
+                name: &placeholder,
                 data: b"evil",
                 file_time: 0,
                 file_attr: 0x20,
                 password: None,
                 file_comment: None,
             };
-            fs::write(
-                &archive,
-                write_stored_archive(&[entry], WriterOptions::default()).unwrap(),
-            )
-            .unwrap();
+            let mut bytes = write_stored_archive(&[entry], WriterOptions::default()).unwrap();
+            rename_member(&mut bytes, &placeholder, name);
+            fs::write(&archive, bytes).unwrap();
             let out = root.join("deep/out");
             let overwrite = format!("--overwrite={overwrite}");
             let result = extract(&archive, &out, &["--flatten", &overwrite]);

@@ -759,7 +759,7 @@ fn expected_repeatb() -> Vec<u8> {
 #[test]
 #[cfg(feature = "write")]
 fn streaming_and_buffered_writers_agree_byte_for_byte() {
-    use rars::rar13::{
+    use crate::family_writers::rar13::{
         write_compressed_archive_with_comment, write_stored_archive_with_comment,
         write_streaming_archive_to, FileEntry, StoredEntry, StreamingEntry, WriterOptions,
     };
@@ -865,7 +865,7 @@ fn streaming_and_buffered_writers_agree_byte_for_byte() {
 #[test]
 #[cfg(feature = "write")]
 fn a_filter_policy_is_refused_by_name() {
-    use rars::rar13::{write_streaming_archive_to, StreamingEntry, WriterOptions};
+    use crate::family_writers::rar13::{write_streaming_archive_to, StreamingEntry, WriterOptions};
     use rars::{
         ArchiveVersion, EntrySource, FeatureSet, FilterPolicy, MemberCoding, WriterOption,
         WriterResources,

@@ -6,7 +6,8 @@
 
 use crate::scratch;
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
+use crate::family_writers::rar50::ArchiveExtras;
+use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
     ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, FilterKind, FilterSpec, WriterResources,
 };
@@ -50,7 +51,7 @@ fn write(data: &[u8], policy: FilterPolicy, resources: &WriterResources) -> Vec<
         EntrySource::from_bytes(data.to_vec()),
     )];
     let mut bytes = Vec::new();
-    rar50::write_streaming_archive_with_progress(
+    crate::family_writers::rar50::write_streaming_archive_with_progress(
         &entries,
         WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
             .with_compression_level(2)

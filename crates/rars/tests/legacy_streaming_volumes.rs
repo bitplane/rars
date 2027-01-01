@@ -1,12 +1,11 @@
 #![cfg(feature = "write")]
 
+use crate::family_writers::rar15_40::{write_stored_volumes_to, StreamingEntry, WriterOptions};
 #[cfg(feature = "encryption")]
 use crate::golden;
 #[cfg(feature = "encryption")]
 use crate::sinks;
-use rars::rar15_40::{
-    write_stored_volumes_to, CollectedVolumes, EntrySource, StreamingEntry, WriterOptions,
-};
+use rars::rar15_40::{CollectedVolumes, EntrySource};
 use rars::{ArchiveVersion, FeatureSet, WriterResources};
 #[cfg(feature = "encryption")]
 use sinks::SyncCapture;
@@ -19,7 +18,7 @@ fn entry(source: EntrySource, password: Option<&[u8]>) -> StreamingEntry {
     let entry = StreamingEntry::new(b"data.bin".to_vec(), source)
         .with_file_time(0x5a21_3c4d)
         .with_file_attr(0x20)
-        .with_host_os(2);
+        .with_host_os(0);
     match password {
         Some(password) => entry.with_password(password.to_vec()),
         None => entry,

@@ -7,7 +7,8 @@
 use crate::data;
 use crate::scratch;
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
+use crate::family_writers::rar50::ArchiveExtras;
+use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 
 const KIB: usize = 1024;
@@ -63,7 +64,7 @@ fn write(
         .build()
         .unwrap()
         .install(|| {
-            rar50::write_streaming_archive_with_progress(
+            crate::family_writers::rar50::write_streaming_archive_with_progress(
                 entries,
                 WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(level),
                 ArchiveExtras::default().with_filter_policy(FilterPolicy::Auto),

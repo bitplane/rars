@@ -1735,8 +1735,6 @@ impl Builder {
     /// Members are read from their sources as they are packed, so neither
     /// the input nor the set is held. RAR 1.5-4.x sets hold any number of
     /// members, a RAR 1.3 set one.
-    // The RAR 5 writers are deprecated as public API only.
-    #[allow(deprecated)]
     pub fn write_volumes_to(
         &self,
         sink: &mut dyn rar50::VolumeSink,
@@ -2177,8 +2175,6 @@ impl Builder {
         })
     }
 
-    // The RAR 5 writers are deprecated as public API only.
-    #[allow(deprecated)]
     fn write_rar50(
         &self,
         output: SingleOutput<'_>,

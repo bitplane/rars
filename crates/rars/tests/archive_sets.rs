@@ -4,7 +4,8 @@ use crate::data::half_noise;
 use crate::scratch;
 use crate::sinks::SyncCapture;
 
-use rars::rar15_40::{write_volumes_to, CollectedVolumes, EntrySource, StreamingEntry};
+use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry};
+use rars::rar15_40::{CollectedVolumes, EntrySource};
 use rars::{
     Archive, ArchiveMember, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind,
     ExtractedLink, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, FeatureSet, Input,
@@ -91,7 +92,7 @@ fn set_of(version: ArchiveVersion, stored: bool, solid: bool, sizes: &[usize]) -
         let mut sink = CollectedVolumes::new();
         write_volumes_to(
             &entries,
-            rars::rar15_40::WriterOptions::new(version, features),
+            crate::family_writers::rar15_40::WriterOptions::new(version, features),
             coding,
             4096,
             &mut sink,

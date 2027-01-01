@@ -1,6 +1,3 @@
-// The public writers here are deprecated, and still call each other.
-#![allow(deprecated)]
-
 use super::*;
 use crate::crc32::crc32_combine;
 use crate::legacy_write::Prepared;
@@ -11,11 +8,8 @@ use std::io::{Read, Seek, SeekFrom};
 const STREAM_CHUNK: usize = 64 * 1024;
 
 /// Splits a stored member across volumes as it reads, so neither it nor the set is held.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_stored_volumes_to(
+#[cfg(test)]
+pub(crate) fn write_stored_volumes_to(
     entry: &StreamingEntry,
     options: WriterOptions,
     volume_size: usize,
@@ -39,42 +33,11 @@ pub fn write_stored_volumes_to(
 }
 
 /// Packs members into one set in order, so one can end mid-volume and the next start there.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_volumes_to(
+#[cfg(test)]
+pub(crate) fn write_volumes_to(
     entries: &[StreamingEntry],
     options: WriterOptions,
     coding: MemberCoding,
-    volume_size: usize,
-    sink: &mut dyn VolumeSink,
-    resources: &WriterResources,
-    progress: Option<&dyn WriteProgress>,
-) -> Result<()> {
-    write_volumes_with_comment_to(
-        entries,
-        options,
-        coding,
-        None,
-        volume_size,
-        sink,
-        resources,
-        progress,
-    )
-}
-
-/// The comment goes in the first volume only, as RAR writes it.
-#[allow(clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_volumes_with_comment_to(
-    entries: &[StreamingEntry],
-    options: WriterOptions,
-    coding: MemberCoding,
-    archive_comment: Option<&[u8]>,
     volume_size: usize,
     sink: &mut dyn VolumeSink,
     resources: &WriterResources,
@@ -85,7 +48,7 @@ pub fn write_volumes_with_comment_to(
         &members,
         options,
         &coding,
-        archive_comment,
+        None,
         volume_size,
         sink,
         resources,
@@ -129,6 +92,7 @@ pub(crate) fn write_retained_volumes_to(
 
 /// Encrypted headers take the members' shared password.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn split_members(
     members: &[Member<'_>],
     options: WriterOptions,

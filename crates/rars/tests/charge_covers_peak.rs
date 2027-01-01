@@ -1,5 +1,3 @@
-// Tests still build archives with the deprecated per-family writers and parsers.
-#![allow(deprecated)]
 #![cfg(feature = "write")]
 // A counting global allocator has to implement `GlobalAlloc`, an unsafe
 // trait. Every method it implements forwards to `System` unchanged.
@@ -44,8 +42,11 @@
 //! commit, since the inputs here reach only part of it and a charge has to
 //! hold for one that reaches all of it.
 
+#[path = "support/family_writers.rs"]
+mod family_writers;
+use family_writers::rar50::ArchiveExtras;
 use rars::rar15_40::{MemberCoding, Rar29Method};
-use rars::rar50::{ArchiveEntry, ArchiveExtras};
+use rars::rar50::ArchiveEntry;
 use rars::{ArchiveVersion, EntrySource, FeatureSet, FilterPolicy, WriterResources};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -481,12 +482,12 @@ fn write(
             let entries: Vec<_> = members
                 .iter()
                 .map(|(name, source)| {
-                    rars::rar13::StreamingEntry::new(name.as_str(), source.clone())
+                    family_writers::rar13::StreamingEntry::new(name.as_str(), source.clone())
                 })
                 .collect();
-            rars::rar13::write_streaming_archive_to(
+            family_writers::rar13::write_streaming_archive_to(
                 &entries,
-                rars::rar13::WriterOptions::new(version, features)
+                family_writers::rar13::WriterOptions::new(version, features)
                     .with_compression_level(case.level),
                 MemberCoding::Compressed,
                 None,
@@ -500,10 +501,10 @@ fn write(
             let entries: Vec<_> = members
                 .iter()
                 .map(|(name, source)| {
-                    rars::rar15_40::StreamingEntry::new(name.as_str(), source.clone())
+                    family_writers::rar15_40::StreamingEntry::new(name.as_str(), source.clone())
                 })
                 .collect();
-            let mut options = rars::rar15_40::WriterOptions::new(version, features)
+            let mut options = family_writers::rar15_40::WriterOptions::new(version, features)
                 .with_compression_level(case.level);
             if let Some(dictionary) = dictionary {
                 options = options.with_dictionary_size(dictionary as usize);
@@ -518,7 +519,7 @@ fn write(
                 }
                 _ => MemberCoding::Compressed,
             };
-            rars::rar15_40::write_streaming_archive_to(
+            family_writers::rar15_40::write_streaming_archive_to(
                 &entries, options, coding, None, resources, None, sink,
             )
             .unwrap();
@@ -537,7 +538,7 @@ fn write(
             if let Some(dictionary) = dictionary {
                 options = options.with_dictionary_size(dictionary);
             }
-            rars::rar50::write_streaming_archive_with_progress(
+            family_writers::rar50::write_streaming_archive_with_progress(
                 &entries,
                 options,
                 ArchiveExtras::default().with_filter_policy(policy),

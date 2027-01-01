@@ -5,7 +5,8 @@
 
 use crate::scratch;
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
+use crate::family_writers::rar50::ArchiveExtras;
+use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
     ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, Rar50Scratch,
     WriterResources,
@@ -75,7 +76,7 @@ fn write(policy: FilterPolicy, solid: bool, resources: &WriterResources) -> Vec<
     // filters for each run. Its lazy parse still packs the filtered archive
     // to under half the plain one, at a fraction of level 3's cost, and the
     // filtered archive is written twice: once per thread count.
-    rar50::write_streaming_archive_with_progress(
+    crate::family_writers::rar50::write_streaming_archive_with_progress(
         &entries,
         WriterOptions::new(ArchiveVersion::Rar50, features)
             .with_compression_level(2)

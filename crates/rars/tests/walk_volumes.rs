@@ -392,10 +392,8 @@ fn mixed_set(version: ArchiveVersion, store: bool) -> Vec<Vec<u8>> {
         }
         return builder.build_volumes(None).unwrap();
     }
-    use rars::rar15_40::{
-        write_volumes_to, CollectedVolumes, EntrySource, MemberCoding, StreamingEntry,
-        WriterOptions,
-    };
+    use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry, WriterOptions};
+    use rars::rar15_40::{CollectedVolumes, EntrySource, MemberCoding};
     let entries: Vec<StreamingEntry> = members
         .into_iter()
         .map(|(name, data)| {

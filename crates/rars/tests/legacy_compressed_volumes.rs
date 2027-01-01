@@ -3,15 +3,13 @@
 #[cfg(feature = "encryption")]
 use crate::data;
 #[cfg(feature = "encryption")]
+use crate::family_writers::rar15_40::write_compressed_volumes;
+use crate::family_writers::rar15_40::{write_compressed_volumes_to, FileEntry, WriterOptions};
+#[cfg(feature = "encryption")]
 use crate::golden;
 #[cfg(feature = "encryption")]
 use crate::sinks;
-#[cfg(feature = "encryption")]
-use rars::rar15_40::write_compressed_volumes;
-use rars::rar15_40::{
-    write_compressed_volumes_to, CollectedVolumes, FileEntry, VolumeOutput, VolumeSink,
-    WriterOptions,
-};
+use rars::rar15_40::{CollectedVolumes, VolumeOutput, VolumeSink};
 use rars::{ArchiveVersion, FeatureSet};
 #[cfg(feature = "encryption")]
 use sinks::SyncCapture;
@@ -41,7 +39,7 @@ fn entry<'a>(data: &'a [u8], password: Option<&'a [u8]>) -> FileEntry<'a> {
         data,
         file_time: 0x5a21_3c4d,
         file_attr: 0x20,
-        host_os: 2,
+        host_os: 0,
         password,
         file_comment: None,
     }

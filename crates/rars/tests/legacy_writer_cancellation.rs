@@ -264,7 +264,7 @@ fn cancellation_from_final_zero_byte_progress_is_not_reported_as_success() {
 
 #[test]
 fn compressed_legacy_volume_can_cancel_at_final_progress() {
-    use rars::{rar15_40, FeatureSet};
+    use rars::FeatureSet;
     use std::sync::atomic::AtomicUsize;
 
     struct StopAfterLastVolume {
@@ -293,7 +293,7 @@ fn compressed_legacy_volume_can_cancel_at_final_progress() {
     }
 
     let data = b"legacy volume compression".repeat(100);
-    let entry = rar15_40::FileEntry {
+    let entry = crate::family_writers::rar15_40::FileEntry {
         name: b"file",
         data: &data,
         file_time: 0,
@@ -306,9 +306,12 @@ fn compressed_legacy_volume_can_cancel_at_final_progress() {
         final_volume: AtomicBool::new(false),
         checks_after_final: AtomicUsize::new(0),
     };
-    let result = rar15_40::write_compressed_volumes_with_progress(
+    let result = crate::family_writers::rar15_40::write_compressed_volumes_with_progress(
         entry,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::default()),
+        crate::family_writers::rar15_40::WriterOptions::new(
+            ArchiveVersion::Rar29,
+            FeatureSet::default(),
+        ),
         1024,
         Some(&progress),
     );
@@ -319,10 +322,10 @@ fn compressed_legacy_volume_can_cancel_at_final_progress() {
 
 #[test]
 fn compressed_legacy_volume_preserves_cancellation_from_codec() {
-    use rars::{rar15_40, FeatureSet};
+    use rars::FeatureSet;
 
     let data = b"a repeating legacy volume member ".repeat(4096);
-    let entry = rar15_40::FileEntry {
+    let entry = crate::family_writers::rar15_40::FileEntry {
         name: b"file",
         data: &data,
         file_time: 0,
@@ -332,9 +335,12 @@ fn compressed_legacy_volume_preserves_cancellation_from_codec() {
         file_comment: None,
     };
     let progress = Stop::new(WriteOperation::Compression, false);
-    let error = rar15_40::write_compressed_volumes_with_progress(
+    let error = crate::family_writers::rar15_40::write_compressed_volumes_with_progress(
         entry,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::default()),
+        crate::family_writers::rar15_40::WriterOptions::new(
+            ArchiveVersion::Rar29,
+            FeatureSet::default(),
+        ),
         1024,
         Some(&progress),
     )
@@ -345,10 +351,8 @@ fn compressed_legacy_volume_preserves_cancellation_from_codec() {
 
 #[test]
 fn rar13_compressed_volume_preserves_cancellation_from_codec() {
-    use rars::rar13;
-
     let data = b"a repeating RAR 1.3 volume member ".repeat(4096);
-    let entry = rar13::FileEntry {
+    let entry = crate::family_writers::rar13::FileEntry {
         name: b"file",
         data: &data,
         file_time: 0,
@@ -357,9 +361,9 @@ fn rar13_compressed_volume_preserves_cancellation_from_codec() {
         file_comment: None,
     };
     let progress = Stop::new(WriteOperation::Compression, false);
-    let error = rar13::write_compressed_volumes_with_progress(
+    let error = crate::family_writers::rar13::write_compressed_volumes_with_progress(
         entry,
-        rar13::WriterOptions::default(),
+        crate::family_writers::rar13::WriterOptions::default(),
         1024,
         Some(&progress),
     )
@@ -370,10 +374,10 @@ fn rar13_compressed_volume_preserves_cancellation_from_codec() {
 
 #[test]
 fn rar29_filter_search_preserves_cancellation() {
-    use rars::{rar15_40, FeatureSet, FilterPolicy};
+    use rars::{FeatureSet, FilterPolicy};
 
     let data = xorshift(16_384, 0x1357_9bdf);
-    let entry = rar15_40::FileEntry {
+    let entry = crate::family_writers::rar15_40::FileEntry {
         name: b"binary",
         data: &data,
         file_time: 0,
@@ -383,13 +387,17 @@ fn rar29_filter_search_preserves_cancellation() {
         file_comment: None,
     };
     let progress = Stop::new(WriteOperation::Compression, false);
-    let error = rar15_40::write_rar29_compressed_archive_with_filter_policy_and_progress(
-        &[entry],
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::default()),
-        FilterPolicy::Auto,
-        Some(&progress),
-    )
-    .unwrap_err();
+    let error =
+        crate::family_writers::rar15_40::write_rar29_compressed_archive_with_filter_policy_and_progress(
+            &[entry],
+            crate::family_writers::rar15_40::WriterOptions::new(
+                ArchiveVersion::Rar29,
+                FeatureSet::default(),
+            ),
+            FilterPolicy::Auto,
+            Some(&progress),
+        )
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Cancelled);
     assert!(progress.cancelled.load(Ordering::Relaxed));
 }

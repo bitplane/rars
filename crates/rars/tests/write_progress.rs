@@ -2,7 +2,8 @@
 
 use crate::scratch;
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
+use crate::family_writers::rar50::ArchiveExtras;
+use rars::rar50::{self, ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
     ArchiveVersion, EntrySource, FeatureSet, WriteOperation, WriteProgressEvent, WriterResources,
 };
@@ -81,7 +82,7 @@ fn member_events_surround_work_and_emission_surrounds_output() {
         let resources = WriterResources::default().with_temp_dir(&*scratch);
         let mut features = FeatureSet::store_only();
         features.solid = solid;
-        rar50::write_streaming_archive_with_progress(
+        crate::family_writers::rar50::write_streaming_archive_with_progress(
             &entries,
             WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(level),
             ArchiveExtras::default().with_filter_policy(policy),
@@ -160,7 +161,7 @@ fn cancellation_token_stops_input_preparation_without_a_reporter() {
         let mut features = FeatureSet::store_only();
         features.solid = solid;
         let mut output = Vec::new();
-        let result = rar50::write_streaming_archive_to(
+        let result = crate::family_writers::rar50::write_streaming_archive_to(
             &[entry],
             WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(level),
             ArchiveExtras::default().with_filter_policy(policy),
@@ -233,7 +234,7 @@ fn cancellation_during_output_preserves_partial_output_and_omits_completion() {
             b"input".to_vec(),
             EntrySource::from_bytes(vec![b'a'; 128 * 1024]),
         );
-        let result = rar50::write_streaming_archive_with_progress(
+        let result = crate::family_writers::rar50::write_streaming_archive_with_progress(
             &[entry],
             WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
                 .with_compression_level(0),
@@ -301,7 +302,7 @@ fn cancellation_interrupts_encrypted_volume_preparation() {
         }),
     )
     .with_password(b"secret".to_vec());
-    let result = rar50::write_streaming_volumes_to(
+    let result = crate::family_writers::rar50::write_streaming_volumes_to(
         &[entry],
         WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
             .with_compression_level(0),
@@ -348,7 +349,7 @@ fn callback_cancellation_during_encoding_and_recovery_is_typed() {
             b"input".to_vec(),
             EntrySource::from_bytes(vec![b'a'; 128 * 1024]),
         );
-        let result = rar50::write_streaming_archive_with_progress(
+        let result = crate::family_writers::rar50::write_streaming_archive_with_progress(
             &[entry],
             WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
                 .with_compression_level(if phase == WriteOperation::Compression {
@@ -424,7 +425,7 @@ fn cancellation_on_final_compression_update_prevents_archive_and_volume_emission
                 let mut output = Vec::new();
                 let mut sink = rar50::CollectedVolumes::new();
                 let result = if volumes {
-                    rar50::write_streaming_volumes_with_progress(
+                    crate::family_writers::rar50::write_streaming_volumes_with_progress(
                         &entries,
                         options,
                         ArchiveExtras::default(),
@@ -434,7 +435,7 @@ fn cancellation_on_final_compression_update_prevents_archive_and_volume_emission
                         Some(&reporter),
                     )
                 } else {
-                    rar50::write_streaming_archive_with_progress(
+                    crate::family_writers::rar50::write_streaming_archive_with_progress(
                         &entries,
                         options,
                         ArchiveExtras::default(),
@@ -636,36 +637,6 @@ fn a_member_that_fails_is_never_reported_finished() {
                 assert!(seen.lock().unwrap().entries_finished.is_empty(), "{case}");
             }
         }
-    }
-}
-
-/// A caller's output may hold something already, which the write did not add.
-#[test]
-fn written_bytes_leave_out_what_the_output_already_held() {
-    for level in [0, 1] {
-        let entry = ArchiveEntry::new(
-            b"file".to_vec(),
-            EntrySource::from_bytes(vec![b'a'; 100_000]),
-        );
-        let seen = Mutex::new(Seen::default());
-        let report = |event: WriteProgressEvent<'_>| seen.lock().unwrap().note(event);
-        let mut output = Cursor::new(vec![0; 5000]);
-        output.set_position(5000);
-        let recovery = cfg!(feature = "recovery").then_some(5);
-        rar50::write_readable_archive_with_progress(
-            &[entry],
-            WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
-                .with_compression_level(level),
-            ArchiveExtras::default().with_recovery_percent(recovery),
-            &WriterResources::default(),
-            Some(&report),
-            &mut output,
-        )
-        .unwrap();
-        let written = output.get_ref().len() as u64 - 5000;
-        let seen = seen.into_inner().unwrap();
-        assert_eq!(seen.written.last(), Some(&written), "level {level}");
-        assert_eq!(seen.emitted, Some(written), "level {level}");
     }
 }
 

@@ -1,7 +1,7 @@
-// Tests still build archives with the deprecated per-family writers and parsers.
-#![allow(deprecated)]
 #![cfg(unix)]
 
+#[path = "../../rars/tests/support/family_writers.rs"]
+mod family_writers;
 #[path = "support/process.rs"]
 mod process;
 #[path = "support/scratch.rs"]
@@ -102,9 +102,10 @@ fn link(name: &str, kind: u64, target: &str) -> rars::rar50::ArchiveEntry {
 }
 
 fn write_entries(path: &Path, entries: &[rars::rar50::ArchiveEntry]) {
-    use rars::rar50::{self, ArchiveExtras, WriterOptions};
+    use crate::family_writers::rar50::ArchiveExtras;
+    use rars::rar50::WriterOptions;
     let mut out = Vec::new();
-    rar50::write_streaming_archive_to(
+    family_writers::rar50::write_streaming_archive_to(
         entries,
         WriterOptions::default(),
         ArchiveExtras::default(),

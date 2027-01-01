@@ -11,16 +11,14 @@ pub use crate::volume_sink::{CollectedVolumes, ReadableVolumeOutput, VolumeOutpu
 pub(crate) use write::{
     write_archive_with_sources, write_volumes_with_source_to, BorrowedFileEntry, CopiedMember,
 };
-#[cfg(feature = "write")]
-#[allow(deprecated)]
-pub use write::{
-    write_compressed_archive, write_compressed_archive_with_comment,
-    write_compressed_archive_with_comment_and_progress, write_compressed_volumes,
-    write_compressed_volumes_with_progress, write_seekable_archive_to, write_stored_archive,
-    write_stored_archive_with_comment, write_stored_volumes, write_streaming_archive_to,
-    write_volumes_to, EntrySource, FileEntry, MemberCoding, StoredEntry, StreamingEntry,
-    WriterOptions, WriterResources,
+#[cfg(all(test, feature = "write"))]
+pub(crate) use write::{
+    write_stored_archive, write_streaming_archive_to, StoredEntry, StreamingEntry,
 };
+#[cfg(feature = "write")]
+pub use write::{EntrySource, MemberCoding, WriterResources};
+#[cfg(feature = "write")]
+pub(crate) use write::{FileEntry, WriterOptions};
 
 use crate::codec::rar13::Reader15State;
 use crate::codec::workspace::Allowance;

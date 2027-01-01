@@ -515,10 +515,11 @@ fn write_volumes(
 ) -> Result<Vec<Vec<u8>>, Error> {
     volume_size::sized_for_payload(payload as usize, |volume_size| {
         let mut sink = rar50::CollectedVolumes::new();
-        rar50::write_streaming_volumes_to(
+        crate::family_writers::rar50::write_streaming_volumes_to(
             entries,
             options,
-            rar50::ArchiveExtras::default().with_recovery_percent(recovery_percent),
+            crate::family_writers::rar50::ArchiveExtras::default()
+                .with_recovery_percent(recovery_percent),
             volume_size as u64,
             &mut sink,
             &rars::WriterResources::default(),
@@ -1437,10 +1438,10 @@ fn every_rar50_writer_agrees_with_the_table_about_quick_open() {
     assert!(wrote_the_index(&bytes), "the buffered writer dropped it");
 
     let mut streamed = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         &entries,
         stored(options),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         &rars::WriterResources::default(),
         &mut streamed,
     )
@@ -1457,10 +1458,10 @@ fn every_rar50_writer_agrees_with_the_table_about_quick_open() {
         volumes,
     ));
     let mut sink = rar50::CollectedVolumes::new();
-    let refused = rar50::write_streaming_volumes_to(
+    let refused = crate::family_writers::rar50::write_streaming_volumes_to(
         &entries,
         stored(options),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         4096,
         &mut sink,
         &rars::WriterResources::default(),
@@ -5868,10 +5869,10 @@ fn write_streaming(entries: &[rar50::ArchiveEntry], solid: bool) -> Vec<u8> {
     let mut features = FeatureSet::store_only();
     features.solid = solid;
     let mut out = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         entries,
         rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(3),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         &rars::WriterResources::default(),
         &mut out,
     )
@@ -6027,20 +6028,20 @@ fn streaming_solid_output_does_not_depend_on_the_memory_budget() {
     // The default budget compresses a couple of blocks at a time; the larger
     // one lets every core work at once.
     let mut tight = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         &entries,
         options,
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         &rars::WriterResources::default(),
         &mut tight,
     )
     .unwrap();
 
     let mut roomy = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         &entries,
         options,
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         &rars::WriterResources::new(4 * 1024 * 1024 * 1024),
         &mut roomy,
     )
@@ -6092,10 +6093,10 @@ fn streaming_writer_handles_solid_encrypted_headers_and_recovery_together() {
     // the archive, this could not succeed.
     let resources = rars::WriterResources::new(192 * 1024 * 1024);
     let mut archive_bytes = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         &entries,
         options,
-        rar50::ArchiveExtras::default().with_recovery_percent(Some(10)),
+        crate::family_writers::rar50::ArchiveExtras::default().with_recovery_percent(Some(10)),
         &resources,
         &mut archive_bytes,
     )
@@ -6314,10 +6315,10 @@ fn streaming_writer_stays_within_its_memory_budget_on_a_large_archive() {
     let mut output = fs::File::create(&temp).unwrap();
     // 50% recovery over a ~300 MiB archive needs more parity than the budget
     // allows to hold at once, which forces the striped recovery pass.
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         std::slice::from_ref(&entry),
         options,
-        rar50::ArchiveExtras::default().with_recovery_percent(Some(50)),
+        crate::family_writers::rar50::ArchiveExtras::default().with_recovery_percent(Some(50)),
         &rars::WriterResources::new(BUDGET).with_temp_dir(&*dir),
         &mut output,
     )
@@ -6344,10 +6345,10 @@ fn streaming_entry(name: &str, data: &[u8]) -> rar50::ArchiveEntry {
 fn write_with_extras(
     entries: &[rar50::ArchiveEntry],
     features: FeatureSet,
-    extras: rar50::ArchiveExtras<'_>,
+    extras: crate::family_writers::rar50::ArchiveExtras<'_>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         entries,
         // Level 2, the quickest level that searches filters.
         rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(2),
@@ -6368,7 +6369,8 @@ fn streaming_writer_stores_an_archive_comment() {
     let bytes = write_with_extras(
         &entries,
         features,
-        rar50::ArchiveExtras::default().with_comment(b"streamed archive comment"),
+        crate::family_writers::rar50::ArchiveExtras::default()
+            .with_comment(b"streamed archive comment"),
     );
 
     let archive = Archive::parse(&bytes).unwrap();
@@ -6391,10 +6393,12 @@ fn streaming_writer_records_archive_metadata() {
     let bytes = write_with_extras(
         &entries,
         FeatureSet::store_only(),
-        rar50::ArchiveExtras::default().with_metadata(rar50::ArchiveMetadataEntry {
-            name: Some(b"original.rar"),
-            creation_time: Some(0x01D9_0000_0000_0000),
-        }),
+        crate::family_writers::rar50::ArchiveExtras::default().with_metadata(
+            rar50::ArchiveMetadataEntry {
+                name: Some(b"original.rar"),
+                creation_time: Some(0x01D9_0000_0000_0000),
+            },
+        ),
     );
 
     let archive = Archive::parse(&bytes).unwrap();
@@ -6417,7 +6421,11 @@ fn streaming_writer_attaches_file_services() {
         .with_service(rar50::ServiceEntry::new("CMT", "a file comment"))];
     let features = FeatureSet::store_only();
 
-    let bytes = write_with_extras(&entries, features, rar50::ArchiveExtras::default());
+    let bytes = write_with_extras(
+        &entries,
+        features,
+        crate::family_writers::rar50::ArchiveExtras::default(),
+    );
     let archive = Archive::parse(&bytes).unwrap();
 
     let services: Vec<_> = archive
@@ -6447,7 +6455,11 @@ fn streaming_writer_writes_a_usable_quick_open_index() {
     features.quick_open = true;
 
     // Asked for through the feature set alone, which is the only way to ask.
-    let bytes = write_with_extras(&entries, features, rar50::ArchiveExtras::default());
+    let bytes = write_with_extras(
+        &entries,
+        features,
+        crate::family_writers::rar50::ArchiveExtras::default(),
+    );
 
     let archive = Archive::parse(&bytes).unwrap();
     assert!(
@@ -6484,12 +6496,13 @@ fn streaming_writer_applies_filters_when_asked() {
     let plain = write_with_extras(
         &entries,
         FeatureSet::store_only(),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
     );
     let filtered = write_with_extras(
         &entries,
         FeatureSet::store_only(),
-        rar50::ArchiveExtras::default().with_filter_policy(rar50::FilterPolicy::Auto),
+        crate::family_writers::rar50::ArchiveExtras::default()
+            .with_filter_policy(rar50::FilterPolicy::Auto),
     );
 
     assert!(
@@ -6512,11 +6525,12 @@ fn streaming_writer_drops_an_automatic_filter_it_cannot_afford() {
     let entries = [streaming_entry("large.bin", &data)];
 
     let mut out = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         &entries,
         rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
             .with_compression_level(1),
-        rar50::ArchiveExtras::default().with_filter_policy(rar50::FilterPolicy::Auto),
+        crate::family_writers::rar50::ArchiveExtras::default()
+            .with_filter_policy(rar50::FilterPolicy::Auto),
         &rars::WriterResources::new(160 * 1024 * 1024),
         &mut out,
     )
@@ -6563,16 +6577,12 @@ fn the_volume_writer_refuses_exactly_what_the_table_refuses() {
         WriterOption::RecoveryRecord,
     ] {
         let mut features = FeatureSet::store_only();
-        let mut extras = rar50::ArchiveExtras::default();
+        let mut extras = crate::family_writers::rar50::ArchiveExtras::default();
         let mut entries = entries.clone();
+        let mut archive_name = None;
         match option {
             WriterOption::ArchiveComment => extras = extras.with_comment(b"comment"),
-            WriterOption::ArchiveMetadata => {
-                extras = extras.with_metadata(rar50::ArchiveMetadataEntry {
-                    name: Some(b"set.rar"),
-                    creation_time: Some(0x01dc_d60e_662d_7a32),
-                })
-            }
+            WriterOption::ArchiveMetadata => archive_name = Some(b"set.rar".to_vec()),
             WriterOption::FileComment => {
                 entries[0] = entries[0]
                     .clone()
@@ -6584,14 +6594,15 @@ fn the_volume_writer_refuses_exactly_what_the_table_refuses() {
         }
 
         let mut sink = rar50::CollectedVolumes::new();
-        let result = rar50::write_streaming_volumes_to(
-            &entries,
-            rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(1),
-            extras,
-            20_000,
-            &mut sink,
-            &rars::WriterResources::default(),
-        );
+        let options =
+            rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(1);
+        let result =
+            crate::family_writers::rar50::builder(&entries, options, extras).and_then(|builder| {
+                builder
+                    .archive_name(archive_name)
+                    .volume_size(Some(20_000))
+                    .write_volumes_to(&mut sink, &rars::WriterResources::default(), None)
+            });
 
         assert_eq!(
             result.is_ok(),
@@ -6615,11 +6626,11 @@ fn a_file_comment_on_a_volume_set_is_refused() {
     ];
 
     let mut sink = rar50::CollectedVolumes::new();
-    let refused = rar50::write_streaming_volumes_to(
+    let refused = crate::family_writers::rar50::write_streaming_volumes_to(
         &entries,
         rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
             .with_compression_level(1),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         20_000,
         &mut sink,
         &rars::WriterResources::default(),
@@ -6644,10 +6655,10 @@ fn a_file_comment_on_a_volume_set_is_refused() {
 #[cfg(feature = "write")]
 fn a_volume_set_with_no_members_is_refused() {
     let mut sink = rar50::CollectedVolumes::new();
-    let result = rar50::write_streaming_volumes_to(
+    let result = crate::family_writers::rar50::write_streaming_volumes_to(
         &[],
         rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         20_000,
         &mut sink,
         &rars::WriterResources::default(),
@@ -6669,13 +6680,13 @@ fn both_rar50_entry_points_refuse_a_filter_with_solid() {
     let options =
         rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(1);
     let extras = || {
-        rar50::ArchiveExtras::default().with_filter_policy(rar50::FilterPolicy::Explicit(
-            rars::FilterSpec::whole(rars::FilterKind::E8),
-        ))
+        crate::family_writers::rar50::ArchiveExtras::default().with_filter_policy(
+            rar50::FilterPolicy::Explicit(rars::FilterSpec::whole(rars::FilterKind::E8)),
+        )
     };
 
     let mut sink = rar50::CollectedVolumes::new();
-    let volumes = rar50::write_streaming_volumes_to(
+    let volumes = crate::family_writers::rar50::write_streaming_volumes_to(
         &entries,
         options,
         extras(),
@@ -6684,7 +6695,7 @@ fn both_rar50_entry_points_refuse_a_filter_with_solid() {
         &rars::WriterResources::default(),
     );
     let mut out = Vec::new();
-    let archive = rar50::write_streaming_archive_to(
+    let archive = crate::family_writers::rar50::write_streaming_archive_to(
         &entries,
         options,
         extras(),
@@ -6703,11 +6714,11 @@ fn both_rar50_entry_points_refuse_a_filter_with_solid() {
 fn write_volume_set(
     entries: &[rar50::ArchiveEntry],
     features: FeatureSet,
-    extras: rar50::ArchiveExtras<'_>,
+    extras: crate::family_writers::rar50::ArchiveExtras<'_>,
     max_payload: u64,
 ) -> Vec<Vec<u8>> {
     let mut sink = rar50::CollectedVolumes::new();
-    rar50::write_streaming_volumes_to(
+    crate::family_writers::rar50::write_streaming_volumes_to(
         entries,
         rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(1),
         extras,
@@ -6765,11 +6776,11 @@ fn a_volume_set_reports_compression_progress() {
     };
 
     let mut sink = rar50::CollectedVolumes::new();
-    rar50::write_streaming_volumes_with_progress(
+    crate::family_writers::rar50::write_streaming_volumes_with_progress(
         &entries,
         rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
             .with_compression_level(1),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         // The text packs small, so the volumes are too.
         4096,
         &mut sink,
@@ -6798,7 +6809,7 @@ fn streaming_volume_set_round_trips() {
     let volumes = write_volume_set(
         &entries,
         FeatureSet::store_only(),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         20_000,
     );
     assert!(volumes.len() > 2, "expected several volumes");
@@ -6821,7 +6832,12 @@ fn streaming_volume_set_carries_encryption_across_splits() {
 
     // A payload size that is not a multiple of the cipher block, so splits
     // land mid-block.
-    let volumes = write_volume_set(&entries, features, rar50::ArchiveExtras::default(), 12_345);
+    let volumes = write_volume_set(
+        &entries,
+        features,
+        crate::family_writers::rar50::ArchiveExtras::default(),
+        12_345,
+    );
     assert!(volumes.len() > 2);
 
     let archives: Vec<_> = volumes
@@ -6845,7 +6861,7 @@ fn streaming_volume_set_recovers_each_volume() {
     let volumes = write_volume_set(
         &entries,
         features,
-        rar50::ArchiveExtras::default().with_recovery_percent(Some(20)),
+        crate::family_writers::rar50::ArchiveExtras::default().with_recovery_percent(Some(20)),
         30_000,
     );
     assert!(volumes.len() > 1);

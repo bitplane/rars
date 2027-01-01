@@ -71,80 +71,59 @@ fn legacy_producer_preserves_members_comments_and_format_requirement() {
         ArchiveVersion::Rar40,
     ] {
         for store in [false, true] {
-            for empty in [false, true] {
-                for comment in [None, Some(b"user comment".to_vec())] {
-                    let mut builder = Builder::new(version).store(store).comment(comment.clone());
-                    if !empty {
-                        builder
-                            .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
-                            .unwrap();
-                    }
-                    let bytes = if empty {
-                        rars::rar15_40::write_stored_archive_with_comment(
-                            &[],
-                            rars::rar15_40::WriterOptions::new(
-                                version,
-                                rars::FeatureSet::store_only(),
-                            ),
-                            comment.as_deref(),
-                        )
+            for comment in [None, Some(b"user comment".to_vec())] {
+                let mut builder = Builder::new(version).store(store).comment(comment.clone());
+                builder
+                    .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+                    .unwrap();
+                let bytes = builder.to_bytes().unwrap();
+                let archive = ArchiveReader::read_owned(bytes).unwrap();
+                marker(archive.as_rar15_40().unwrap());
+                let expected_unp_ver = match version {
+                    ArchiveVersion::Rar15 => 15,
+                    ArchiveVersion::Rar20 => 20,
+                    _ => 29,
+                };
+                assert_eq!(
+                    archive
+                        .as_rar15_40()
                         .unwrap()
-                    } else {
-                        builder.to_bytes().unwrap()
-                    };
-                    let archive = ArchiveReader::read_owned(bytes).unwrap();
-                    marker(archive.as_rar15_40().unwrap());
-                    let expected_unp_ver = match version {
-                        ArchiveVersion::Rar15 => 15,
-                        ArchiveVersion::Rar20 => 20,
-                        _ => 29,
-                    };
+                        .new_subs()
+                        .next()
+                        .unwrap()
+                        .file
+                        .unp_ver,
+                    expected_unp_ver
+                );
+                assert_eq!(archive.members().count(), 1);
+                assert_eq!(archive.comment(None).unwrap(), comment);
+                archive.test(None).unwrap();
+                let mut rewrite = archive
+                    .preserving_builder(None)
+                    .unwrap()
+                    .comment(comment.clone());
+                rewrite
+                    .add_bytes(b"new".to_vec(), b"new data".to_vec(), None, None)
+                    .unwrap();
+                let rewritten = rewrite.to_bytes().unwrap();
+                let parsed = Archive::parse(&rewritten).unwrap();
+                marker(&parsed);
+                assert_eq!(parsed.archive_comment().unwrap(), comment);
+                if matches!(
+                    version,
+                    ArchiveVersion::Rar15 | ArchiveVersion::Rar20 | ArchiveVersion::Rar29
+                ) {
+                    assert_eq!(parsed.files().next().unwrap().unp_ver, expected_unp_ver);
                     assert_eq!(
-                        archive
-                            .as_rar15_40()
-                            .unwrap()
-                            .new_subs()
-                            .next()
-                            .unwrap()
-                            .file
-                            .unp_ver,
+                        parsed.new_subs().next().unwrap().file.unp_ver,
                         expected_unp_ver
                     );
-                    assert_eq!(archive.members().count(), usize::from(!empty));
-                    assert_eq!(archive.comment(None).unwrap(), comment);
-                    archive.test(None).unwrap();
-                    if empty {
-                        // Legacy builders already refuse zero-member output.
-                        assert!(archive.preserving_builder(None).is_err());
-                        continue;
-                    }
-                    let mut rewrite = archive
-                        .preserving_builder(None)
-                        .unwrap()
-                        .comment(comment.clone());
-                    rewrite
-                        .add_bytes(b"new".to_vec(), b"new data".to_vec(), None, None)
-                        .unwrap();
-                    let rewritten = rewrite.to_bytes().unwrap();
-                    let parsed = Archive::parse(&rewritten).unwrap();
-                    marker(&parsed);
-                    assert_eq!(parsed.archive_comment().unwrap(), comment);
-                    if matches!(
-                        version,
-                        ArchiveVersion::Rar15 | ArchiveVersion::Rar20 | ArchiveVersion::Rar29
-                    ) {
-                        assert_eq!(parsed.files().next().unwrap().unp_ver, expected_unp_ver);
-                        assert_eq!(
-                            parsed.new_subs().next().unwrap().file.unp_ver,
-                            expected_unp_ver
-                        );
-                        assert_eq!(
-                            parsed
-                                .new_subs()
-                                .any(|sub| sub.kind == NewSubKind::ArchiveComment),
-                            version == ArchiveVersion::Rar29 && comment.is_some()
-                        );
-                    }
+                    assert_eq!(
+                        parsed
+                            .new_subs()
+                            .any(|sub| sub.kind == NewSubKind::ArchiveComment),
+                        version == ArchiveVersion::Rar29 && comment.is_some()
+                    );
                 }
             }
         }

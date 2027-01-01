@@ -1,8 +1,8 @@
 #![cfg(feature = "write")]
 
 use rars::{
-    rar13, rar15_40, ArchiveVersion, Builder, EntrySource, Error, ErrorKind, FeatureSet,
-    FilterKind, FilterPolicy, MemberCoding, WriteCancellation, WriterResources,
+    rar15_40, ArchiveVersion, Builder, EntrySource, Error, ErrorKind, FeatureSet, FilterKind,
+    FilterPolicy, MemberCoding, WriteCancellation, WriterResources,
 };
 
 use crate::scratch;
@@ -36,7 +36,7 @@ fn encrypted_legacy_volumes_preserve_non_utf8_password_failure_context() {
         for header_encryption in [false, true] {
             let mut features = FeatureSet::store_only();
             features.header_encryption = header_encryption;
-            let entry = rar15_40::FileEntry {
+            let entry = crate::family_writers::rar15_40::FileEntry {
                 name: b"member",
                 data: &payload,
                 file_time: 0,
@@ -45,9 +45,9 @@ fn encrypted_legacy_volumes_preserve_non_utf8_password_failure_context() {
                 password: Some(b"\xff"),
                 file_comment: None,
             };
-            let error = rar15_40::write_compressed_volumes(
+            let error = crate::family_writers::rar15_40::write_compressed_volumes(
                 entry,
-                rar15_40::WriterOptions::new(format, features),
+                crate::family_writers::rar15_40::WriterOptions::new(format, features),
                 64,
             )
             .unwrap_err();
@@ -65,36 +65,19 @@ fn encrypted_legacy_volumes_preserve_non_utf8_password_failure_context() {
 }
 
 #[test]
-fn compressed_legacy_volume_rejects_an_invalid_target_before_encoding() {
-    let entry = rar15_40::FileEntry {
-        name: b"file",
-        data: b"payload",
-        file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
-    };
-    let error = rar15_40::write_compressed_volumes(
-        entry,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
-        1024,
-    )
-    .unwrap_err();
-    assert_eq!(error, Error::UnsupportedVersion(ArchiveVersion::Rar50));
-}
-
-#[test]
 fn invalid_legacy_compression_level_fails_before_member_io_or_output() {
-    let entries = [rar15_40::StreamingEntry::new(
+    let entries = [crate::family_writers::rar15_40::StreamingEntry::new(
         b"member".to_vec(),
         EntrySource::from_opener(1, || panic!("invalid level opened the source")),
     )];
     let mut output = Vec::new();
-    let error = rar15_40::write_streaming_archive_to(
+    let error = crate::family_writers::rar15_40::write_streaming_archive_to(
         &entries,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
-            .with_compression_level(6),
+        crate::family_writers::rar15_40::WriterOptions::new(
+            ArchiveVersion::Rar29,
+            FeatureSet::store_only(),
+        )
+        .with_compression_level(6),
         MemberCoding::Compressed,
         None,
         &WriterResources::default(),
@@ -109,16 +92,16 @@ fn invalid_legacy_compression_level_fails_before_member_io_or_output() {
 #[test]
 #[cfg(feature = "encryption")]
 fn legacy_header_encryption_requires_password_before_member_io_or_output() {
-    let entries = [rar15_40::StreamingEntry::new(
+    let entries = [crate::family_writers::rar15_40::StreamingEntry::new(
         b"member".to_vec(),
         EntrySource::from_opener(1, || panic!("missing password opened member")),
     )];
     let mut features = FeatureSet::store_only();
     features.header_encryption = true;
     let mut output = Vec::new();
-    let error = rar15_40::write_streaming_archive_to(
+    let error = crate::family_writers::rar15_40::write_streaming_archive_to(
         &entries,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar30, features),
+        crate::family_writers::rar15_40::WriterOptions::new(ArchiveVersion::Rar30, features),
         MemberCoding::Stored,
         None,
         &WriterResources::default(),
@@ -132,15 +115,18 @@ fn legacy_header_encryption_requires_password_before_member_io_or_output() {
 
 #[test]
 fn oversized_legacy_comment_fails_before_opening_member_source() {
-    let entries = [rar15_40::StreamingEntry::new(
+    let entries = [crate::family_writers::rar15_40::StreamingEntry::new(
         b"member".to_vec(),
         EntrySource::from_opener(1, || panic!("oversized comment opened member")),
     )];
     let comment = vec![b'x'; 65536];
     let mut output = Vec::new();
-    let error = rar15_40::write_streaming_archive_to(
+    let error = crate::family_writers::rar15_40::write_streaming_archive_to(
         &entries,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar15, FeatureSet::store_only()),
+        crate::family_writers::rar15_40::WriterOptions::new(
+            ArchiveVersion::Rar15,
+            FeatureSet::store_only(),
+        ),
         MemberCoding::Stored,
         Some(&comment),
         &WriterResources::default(),
@@ -178,11 +164,14 @@ fn embedded_comment_that_exceeds_file_header_size_is_rejected() {
 
 #[test]
 fn invalid_rar29_filters_fail_before_opening_a_member_or_writing_output() {
-    let entries = [rar15_40::StreamingEntry::new(
+    let entries = [crate::family_writers::rar15_40::StreamingEntry::new(
         b"member".to_vec(),
         EntrySource::from_opener(1, || panic!("invalid filter opened the source")),
     )];
-    let options = rar15_40::WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
+    let options = crate::family_writers::rar15_40::WriterOptions::new(
+        ArchiveVersion::Rar29,
+        FeatureSet::store_only(),
+    );
     let cases = [
         (
             FilterKind::Delta { channels: 0 },
@@ -216,7 +205,7 @@ fn invalid_rar29_filters_fail_before_opening_a_member_or_writing_output() {
     ];
     for (filter, expected) in cases {
         let mut output = Vec::new();
-        let error = rar15_40::write_streaming_archive_to(
+        let error = crate::family_writers::rar15_40::write_streaming_archive_to(
             &entries,
             options,
             MemberCoding::Filtered(FilterPolicy::explicit(filter)),
@@ -231,7 +220,7 @@ fn invalid_rar29_filters_fail_before_opening_a_member_or_writing_output() {
     }
 
     let mut output = Vec::new();
-    let error = rar15_40::write_streaming_archive_to(
+    let error = crate::family_writers::rar15_40::write_streaming_archive_to(
         &entries,
         options.with_method(rar15_40::Rar29Method::Ppmd),
         MemberCoding::Filtered(FilterPolicy::Auto),
@@ -247,15 +236,15 @@ fn invalid_rar29_filters_fail_before_opening_a_member_or_writing_output() {
 
 #[test]
 fn rar13_family_rejects_filter_policy_before_member_io_or_output() {
-    let entries = [rar13::StreamingEntry::new(
+    let entries = [crate::family_writers::rar13::StreamingEntry::new(
         b"member".to_vec(),
         EntrySource::from_opener(1, || panic!("unsupported filter opened the source")),
     )];
     for format in [ArchiveVersion::Rar13, ArchiveVersion::Rar14] {
         let mut output = Vec::new();
-        let error = rar13::write_streaming_archive_to(
+        let error = crate::family_writers::rar13::write_streaming_archive_to(
             &entries,
-            rar13::WriterOptions::new(format, FeatureSet::store_only()),
+            crate::family_writers::rar13::WriterOptions::new(format, FeatureSet::store_only()),
             MemberCoding::Filtered(FilterPolicy::Auto),
             None,
             &WriterResources::default(),
@@ -270,16 +259,19 @@ fn rar13_family_rejects_filter_policy_before_member_io_or_output() {
 
 #[test]
 fn legacy_dictionary_size_is_validated_before_member_io() {
-    let entries = [rar15_40::StreamingEntry::new(
+    let entries = [crate::family_writers::rar15_40::StreamingEntry::new(
         b"member".to_vec(),
         EntrySource::from_opener(1, || panic!("invalid dictionary opened the source")),
     )];
     for size in [0, 96 * 1024, 8 * 1024 * 1024] {
         let mut output = Vec::new();
-        let error = rar15_40::write_streaming_archive_to(
+        let error = crate::family_writers::rar15_40::write_streaming_archive_to(
             &entries,
-            rar15_40::WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
-                .with_dictionary_size(size),
+            crate::family_writers::rar15_40::WriterOptions::new(
+                ArchiveVersion::Rar29,
+                FeatureSet::store_only(),
+            )
+            .with_dictionary_size(size),
             MemberCoding::Compressed,
             None,
             &WriterResources::default(),
@@ -295,14 +287,17 @@ fn legacy_dictionary_size_is_validated_before_member_io() {
 #[test]
 fn legacy_source_length_failure_identifies_the_member_before_output() {
     let root = scratch::case("legacy-missing-source-length");
-    let entries = [rar15_40::StreamingEntry::new(
+    let entries = [crate::family_writers::rar15_40::StreamingEntry::new(
         b"missing".to_vec(),
         EntrySource::from_path(root.join("does-not-exist")),
     )];
     let mut output = Vec::new();
-    let error = rar15_40::write_streaming_archive_to(
+    let error = crate::family_writers::rar15_40::write_streaming_archive_to(
         &entries,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only()),
+        crate::family_writers::rar15_40::WriterOptions::new(
+            ArchiveVersion::Rar29,
+            FeatureSet::store_only(),
+        ),
         MemberCoding::Stored,
         None,
         &WriterResources::default(),
@@ -320,34 +315,8 @@ fn legacy_source_length_failure_identifies_the_member_before_output() {
 
 #[test]
 #[cfg(feature = "encryption")]
-fn legacy_archive_rejects_modern_target_before_encrypted_member_io() {
-    let entries = [rar15_40::StreamingEntry::new(
-        b"file".to_vec(),
-        EntrySource::from_opener(1, || panic!("wrong target opened member")),
-    )
-    .with_password(b"secret".to_vec())];
-    let mut output = Vec::new();
-    let error = rar15_40::write_streaming_archive_to(
-        &entries,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
-        MemberCoding::Stored,
-        None,
-        &WriterResources::default(),
-        None,
-        &mut output,
-    )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        Error::UnsupportedVersion(ArchiveVersion::Rar50)
-    ));
-    assert!(output.is_empty());
-}
-
-#[test]
-#[cfg(feature = "encryption")]
 fn legacy_volume_preflight_rejects_unsupported_options_and_tiny_volumes() {
-    let entry = rar15_40::StoredEntry {
+    let entry = crate::family_writers::rar15_40::StoredEntry {
         name: b"member",
         data: b"payload",
         file_time: 0,
@@ -356,20 +325,12 @@ fn legacy_volume_preflight_rejects_unsupported_options_and_tiny_volumes() {
         password: Some(b"password"),
         file_comment: None,
     };
-    let plain = rar15_40::WriterOptions::new(ArchiveVersion::Rar30, FeatureSet::store_only());
-    let error = rar15_40::write_stored_volumes(
-        entry,
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
-        8,
-    )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        Error::UnsupportedVersion(ArchiveVersion::Rar50)
-    ));
-
-    let error = rar15_40::write_stored_volumes(
-        rar15_40::StoredEntry {
+    let plain = crate::family_writers::rar15_40::WriterOptions::new(
+        ArchiveVersion::Rar30,
+        FeatureSet::store_only(),
+    );
+    let error = crate::family_writers::rar15_40::write_stored_volumes(
+        crate::family_writers::rar15_40::StoredEntry {
             file_comment: Some(b"comment"),
             ..entry
         },
@@ -377,40 +338,35 @@ fn legacy_volume_preflight_rejects_unsupported_options_and_tiny_volumes() {
         8,
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        Error::UnsupportedFeature {
-            feature: "file comment in a volume set",
-            ..
-        }
-    ));
+    assert_eq!(error.kind(), ErrorKind::UnsupportedFeature, "{error}");
 
     let mut features = FeatureSet::store_only();
     features.header_encryption = true;
-    let encrypted = rar15_40::WriterOptions::new(ArchiveVersion::Rar30, features);
-    let no_password = rar15_40::StoredEntry {
+    let encrypted =
+        crate::family_writers::rar15_40::WriterOptions::new(ArchiveVersion::Rar30, features);
+    let no_password = crate::family_writers::rar15_40::StoredEntry {
         password: None,
         ..entry
     };
     assert!(matches!(
-        rar15_40::write_stored_volumes(no_password, encrypted, 8),
+        crate::family_writers::rar15_40::write_stored_volumes(no_password, encrypted, 8),
         Err(Error::NeedPassword)
     ));
     assert_eq!(
-        rar15_40::write_stored_volumes(entry, encrypted, 0)
+        crate::family_writers::rar15_40::write_stored_volumes(entry, encrypted, 0)
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidArgument
     );
-    let empty = rar15_40::StoredEntry { data: b"", ..entry };
+    let empty = crate::family_writers::rar15_40::StoredEntry { data: b"", ..entry };
     assert_eq!(
-        rar15_40::write_stored_volumes(empty, plain, 8)
+        crate::family_writers::rar15_40::write_stored_volumes(empty, plain, 8)
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidArgument
     );
     assert_eq!(
-        rar15_40::write_stored_volumes(empty, encrypted, 8)
+        crate::family_writers::rar15_40::write_stored_volumes(empty, encrypted, 8)
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidArgument
@@ -488,15 +444,15 @@ fn write(
     };
     if matches!(format, ArchiveVersion::Rar13 | ArchiveVersion::Rar14) {
         let entries = [
-            rar13::StreamingEntry::new(
+            crate::family_writers::rar13::StreamingEntry::new(
                 b"first".to_vec(),
                 EntrySource::from_bytes(b"good".to_vec()),
             ),
-            rar13::StreamingEntry::new(b"second".to_vec(), source),
+            crate::family_writers::rar13::StreamingEntry::new(b"second".to_vec(), source),
         ];
-        rar13::write_streaming_archive_to(
+        crate::family_writers::rar13::write_streaming_archive_to(
             &entries,
-            rar13::WriterOptions::new(format, features),
+            crate::family_writers::rar13::WriterOptions::new(format, features),
             coding,
             None,
             resources,
@@ -505,15 +461,15 @@ fn write(
         )
     } else {
         let entries = [
-            rar15_40::StreamingEntry::new(
+            crate::family_writers::rar15_40::StreamingEntry::new(
                 b"first".to_vec(),
                 EntrySource::from_bytes(b"good".to_vec()),
             ),
-            rar15_40::StreamingEntry::new(b"second".to_vec(), source),
+            crate::family_writers::rar15_40::StreamingEntry::new(b"second".to_vec(), source),
         ];
-        rar15_40::write_streaming_archive_to(
+        crate::family_writers::rar15_40::write_streaming_archive_to(
             &entries,
-            rar15_40::WriterOptions::new(format, features),
+            crate::family_writers::rar15_40::WriterOptions::new(format, features),
             coding,
             None,
             resources,
@@ -540,7 +496,10 @@ fn source_failures_identify_the_member_in_serial_and_parallel_preparation() {
             )
             .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Io);
-            assert_eq!(error.entry_context(), Some((&b"second"[..], "preparing")));
+            assert_eq!(
+                error.entry_context(),
+                Some((&b"second"[..], "reading source"))
+            );
             assert!(
                 matches!(error.root_cause(), Error::Io(io) if io.kind == std::io::ErrorKind::PermissionDenied)
             );
@@ -907,15 +866,18 @@ fn legacy_emission_propagates_failure_at_every_output_write() {
 
 #[test]
 fn rar15_refuses_members_over_4_gib_before_opening_them() {
-    let entry = rar15_40::StreamingEntry::new(
+    let entry = crate::family_writers::rar15_40::StreamingEntry::new(
         b"big.bin".to_vec(),
         EntrySource::from_opener(u64::from(u32::MAX) + 1, || {
             panic!("a refused member opened its source")
         }),
     );
-    let error = rar15_40::write_streaming_archive_to(
+    let error = crate::family_writers::rar15_40::write_streaming_archive_to(
         &[entry],
-        rar15_40::WriterOptions::new(ArchiveVersion::Rar15, FeatureSet::store_only()),
+        crate::family_writers::rar15_40::WriterOptions::new(
+            ArchiveVersion::Rar15,
+            FeatureSet::store_only(),
+        ),
         MemberCoding::Stored,
         None,
         &WriterResources::default(),

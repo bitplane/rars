@@ -10,18 +10,19 @@ use crate::volume_size;
 use fixtures::fixture;
 use sinks::Capture;
 
+#[cfg(feature = "write")]
+use crate::family_writers::rar15_40::{
+    write_compressed_archive, write_compressed_archive_with_comment, write_compressed_volumes,
+    write_rar29_compressed_archive_with_filter_policy, write_stored_archive,
+    write_stored_archive_with_comment, write_stored_volumes, FileEntry, StoredEntry, WriterOptions,
+};
 use rars::crc32::crc32;
 use rars::rar15_40::{extract_volumes_to, Archive, Block, ExtractedEntryMeta, NewSubKind};
 #[cfg(feature = "recovery")]
 use rars::rar15_40::{repair_rev3_volumes_to, ProtectHeader};
 #[cfg(feature = "write")]
-use rars::rar15_40::{
-    write_compressed_archive, write_compressed_archive_with_comment, write_compressed_volumes,
-    write_rar29_compressed_archive_with_filter_policy, write_stored_archive,
-    write_stored_archive_with_comment, write_stored_volumes, FileEntry, FilterKind, FilterPolicy,
-    FilterSpec, Rar29Method, StoredEntry, WriterOptions,
-};
-#[cfg(any(feature = "write", feature = "recovery"))]
+use rars::rar15_40::{FilterKind, FilterPolicy, FilterSpec, Rar29Method};
+#[cfg(feature = "write")]
 use rars::ArchiveVersion;
 #[cfg(feature = "write")]
 use rars::FeatureSet;
@@ -4241,8 +4242,7 @@ fn rars_generated_comments_archive() -> Vec<u8> {
         file_comment: Some(b"file-note"),
         ..ENTRY
     }];
-    let mut options = WriterOptions::default();
-    options.target = ArchiveVersion::Rar15;
+    let options = WriterOptions::new(ArchiveVersion::Rar15, FeatureSet::store_only());
     write_compressed_archive_with_comment(&entries, options, Some(b"oracle-note")).unwrap()
 }
 
@@ -4493,8 +4493,7 @@ fn a_written_file_comment_matches_the_block_winrar_writes() {
         file_comment: Some(b"file1comment"),
         ..STORED_ENTRY
     }];
-    let mut options = WriterOptions::default();
-    options.target = ArchiveVersion::Rar20;
+    let options = WriterOptions::new(ArchiveVersion::Rar20, FeatureSet::store_only());
     let bytes = write_stored_archive(&entries, options).unwrap();
 
     // WinRAR 2.02 puts the block last in the header, after a 9 byte name.
@@ -4526,8 +4525,7 @@ fn an_encrypted_member_with_a_comment_keeps_its_header_checksum() {
             file_comment: Some(b"note"),
             ..ENTRY
         }];
-        let mut options = WriterOptions::default();
-        options.target = target;
+        let options = WriterOptions::new(target, FeatureSet::store_only());
         let bytes = write_compressed_archive(&entries, options).unwrap();
 
         let archive = Archive::parse(&bytes).unwrap_or_else(|err| panic!("{target:?}: {err}"));
@@ -7205,7 +7203,7 @@ fn rar29_applies_a_filter_that_starts_beyond_the_dictionary() {
 #[test]
 #[cfg(feature = "write")]
 fn streaming_and_buffered_writers_agree_byte_for_byte() {
-    use rars::rar15_40::{write_streaming_archive_to, StreamingEntry};
+    use crate::family_writers::rar15_40::{write_streaming_archive_to, StreamingEntry};
     use rars::{EntrySource, MemberCoding, WriterResources};
 
     let text = b"the quick brown fox jumps over the lazy dog\n".repeat(400);
@@ -7330,7 +7328,7 @@ fn streaming_and_buffered_writers_agree_byte_for_byte() {
 #[test]
 #[cfg(feature = "write")]
 fn a_stored_member_round_trips_from_a_file_on_disk() {
-    use rars::rar15_40::{write_streaming_archive_to, StreamingEntry};
+    use crate::family_writers::rar15_40::{write_streaming_archive_to, StreamingEntry};
     use rars::{EntrySource, MemberCoding, WriterResources};
 
     let directory = scratch::case("rars-stream");
@@ -7368,7 +7366,7 @@ fn a_stored_member_round_trips_from_a_file_on_disk() {
 #[test]
 #[cfg(feature = "write")]
 fn a_member_larger_than_the_budget_is_written_anyway() {
-    use rars::rar15_40::{write_streaming_archive_to, StreamingEntry};
+    use crate::family_writers::rar15_40::{write_streaming_archive_to, StreamingEntry};
     use rars::{EntrySource, MemberCoding, WriterResources};
 
     let payload = b"a budget this small cannot hold one member\n".repeat(500);
@@ -7542,13 +7540,13 @@ fn reference_tool_accepts_header_encrypted_comments_of(target: ArchiveVersion) {
         ("stored", rars::MemberCoding::Stored),
         ("compressed", rars::MemberCoding::Compressed),
     ] {
-        let source = rars::rar15_40::StreamingEntry::new(
+        let source = crate::family_writers::rar15_40::StreamingEntry::new(
             b"member.bin".to_vec(),
             rars::EntrySource::from_bytes(data.clone()),
         )
         .with_password(b"secret".to_vec());
         let mut sink = rars::rar15_40::CollectedVolumes::new();
-        rars::rar15_40::write_volumes_with_comment_to(
+        crate::family_writers::rar15_40::write_volumes_with_comment_to(
             &[source],
             options,
             coding,
@@ -7719,10 +7717,10 @@ fn a_solid_chain_can_start_with_an_empty_member() {
         .flat_map(|members| targets.map(|target| (members, target)))
     {
         let entries = file_entries(members);
-        let mut methods = vec![Rar29Method::Lz];
+        // Auto, the CLI's default, picks PPMd for text in RAR 2.9 and later. RAR 2.0 has only LZ.
+        let mut methods = vec![Rar29Method::Auto];
         if target != ArchiveVersion::Rar20 {
-            // Auto, the CLI's default, picks PPMd for text.
-            methods.extend([Rar29Method::Ppmd, Rar29Method::Auto]);
+            methods.extend([Rar29Method::Lz, Rar29Method::Ppmd]);
         }
         for method in methods {
             let options = solid_options(target).with_method(method);

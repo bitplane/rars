@@ -436,10 +436,10 @@ fn has_link(version: ArchiveVersion) -> bool {
 }
 
 fn volume_set(version: ArchiveVersion) -> Vec<rars::ParsedFile> {
-    use rars::rar15_40::{
-        write_volumes_to, CollectedVolumes, EntrySource, MemberCoding, StreamingEntry,
-        WriterOptions,
+    use crate::family_writers::rar15_40::{
+        set_host, write_volumes_to, StreamingEntry, WriterOptions,
     };
+    use rars::rar15_40::{CollectedVolumes, EntrySource, MemberCoding};
     let members: [(&str, Vec<u8>); 3] = [
         ("a", b"first".to_vec()),
         ("bad", BROKEN.to_vec()),
@@ -469,7 +469,7 @@ fn volume_set(version: ArchiveVersion) -> Vec<rars::ParsedFile> {
         .map(|(member, data)| entry(member, data, 0o100644, 3))
         .collect();
     if has_link(version) {
-        entries.insert(2, entry("link", b"a".to_vec(), 0o120777, 3));
+        entries.insert(2, entry("link", b"a".to_vec(), 0o100777, 3));
     }
     let mut sink = CollectedVolumes::new();
     write_volumes_to(
@@ -482,7 +482,20 @@ fn volume_set(version: ArchiveVersion) -> Vec<rars::ParsedFile> {
         None,
     )
     .unwrap();
-    read_volumes(sink.take())
+    let mut volumes = sink.take();
+    if has_link(version) {
+        // The link is whole in the one volume that holds it.
+        let holder = volumes
+            .iter_mut()
+            .find(|volume| {
+                let archive = rars::rar15_40::Archive::parse(volume).unwrap();
+                let found = archive.files().any(|file| file.name == b"link");
+                found
+            })
+            .unwrap();
+        set_host(holder, b"link", 3, 0o120777);
+    }
+    read_volumes(volumes)
 }
 
 #[test]

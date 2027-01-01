@@ -1,6 +1,3 @@
-// The public writers here are deprecated, and still call each other.
-#![allow(deprecated)]
-
 use super::*;
 use crate::codec::workspace::Allowance;
 use crate::crc32::Crc32;
@@ -292,11 +289,8 @@ impl ArchiveEntry {
 /// No volume is longer than `volume_size` bytes. That counts every header and
 /// the recovery record, as RAR's own `-v` switch does, so the parts fit the
 /// medium they were sized for.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_streaming_volumes_to(
+#[cfg(test)]
+pub(crate) fn write_streaming_volumes_to(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -317,11 +311,7 @@ pub fn write_streaming_volumes_to(
 
 /// As [`write_streaming_volumes_to`], reporting compression progress as it
 /// goes.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_streaming_volumes_with_progress(
+pub(crate) fn write_streaming_volumes_with_progress(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -388,7 +378,7 @@ pub fn write_streaming_volumes_with_progress(
 /// Archive-level options that sit alongside the members.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
-pub struct ArchiveExtras<'a> {
+pub(crate) struct ArchiveExtras<'a> {
     /// Archive comment, stored as a `CMT` service record.
     pub comment: Option<&'a [u8]>,
     /// Encrypts the comment with a password of its own. Without it the comment
@@ -446,11 +436,8 @@ impl<'a> ArchiveExtras<'a> {
 ///
 /// Supports solid compression, per-member and header encryption, and recovery
 /// records, in any combination.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_streaming_archive_to(
+#[cfg(test)]
+pub(crate) fn write_streaming_archive_to(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -462,11 +449,7 @@ pub fn write_streaming_archive_to(
 
 /// As [`write_streaming_archive_to`], reporting compression progress as it
 /// goes.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_streaming_archive_with_progress(
+pub(crate) fn write_streaming_archive_with_progress(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -486,11 +469,8 @@ pub fn write_streaming_archive_with_progress(
 
 /// As [`write_streaming_archive_to`], seeking back to fill in stored members' headers so each is read once,
 /// and writing a member over 64 MiB as it is packed rather than spooling it.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_seekable_archive_to<W: Write + Seek>(
+#[cfg(test)]
+pub(crate) fn write_seekable_archive_to<W: Write + Seek>(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -501,11 +481,8 @@ pub fn write_seekable_archive_to<W: Write + Seek>(
 }
 
 /// As [`write_seekable_archive_to`], reporting progress as it goes.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_seekable_archive_with_progress<W: Write + Seek>(
+#[cfg(test)]
+pub(crate) fn write_seekable_archive_with_progress<W: Write + Seek>(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -524,27 +501,10 @@ pub fn write_seekable_archive_with_progress<W: Write + Seek>(
     )
 }
 
-/// As [`write_seekable_archive_to`], reading `output` back for a recovery record instead of spooling a copy.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_readable_archive_to<W: Read + Write + Seek>(
-    entries: &[ArchiveEntry],
-    options: WriterOptions,
-    extras: ArchiveExtras<'_>,
-    resources: &WriterResources,
-    output: &mut W,
-) -> Result<()> {
-    write_readable_archive_with_progress(entries, options, extras, resources, None, output)
-}
-
-/// As [`write_readable_archive_to`], reporting progress as it goes.
-#[deprecated(
-    since = "0.13.3",
-    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
-)]
-pub fn write_readable_archive_with_progress<W: Read + Write + Seek>(
+/// As [`write_streaming_archive_with_progress`], seeking back to fill in stored members' headers so each
+/// is read once, writing a member over 64 MiB as it is packed rather than spooling it, and reading
+/// `output` back for a recovery record instead of spooling a copy.
+pub(crate) fn write_readable_archive_with_progress<W: Read + Write + Seek>(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -1009,10 +969,8 @@ pub struct ArchiveMetadataEntry<'a> {
     pub creation_time: Option<u64>,
 }
 
-/// Builds a RAR 5 or RAR 7 archive from members held in memory.
-///
-/// [`write_streaming_archive_to`] is the same writer without the buffer; this
-/// exists for callers that want the bytes back.
+/// Builds a RAR 5 or RAR 7 archive from [`ArchiveEntry`]s, in memory with
+/// [`finish`](Self::finish) or streamed with [`write_to`](Self::write_to).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Rar50Writer<'a> {

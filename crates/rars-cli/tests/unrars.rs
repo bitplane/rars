@@ -1,11 +1,13 @@
 //! `unrars` as callers run it: the commands, output lines and exit codes they rely on.
 
-// Tests still build archives with the deprecated per-family writers and parsers.
+// Tests still use the deprecated per-family parsers.
 #![allow(deprecated)]
 
 #[cfg(unix)]
 #[path = "support/closed_pipe.rs"]
 mod closed_pipe;
+#[path = "../../rars/tests/support/family_writers.rs"]
+mod family_writers;
 #[path = "support/scratch.rs"]
 mod scratch;
 #[cfg(unix)]
@@ -3703,21 +3705,26 @@ fn a_corrupt_comment_fails_the_run() {
 
 /// A RAR 2.9 archive whose comment is encrypted, before a member that isn't.
 fn write_encrypted_comment(path: &Path, comment: &[u8], password: &[u8]) {
-    let bytes = rars::rar15_40::write_stored_archive(
+    let bytes = family_writers::rar15_40::write_stored_archive(
         &[
             (b"CMT".as_slice(), comment, Some(password)),
             (b"a.txt", b"hello\n", None),
         ]
-        .map(|(name, data, password)| rars::rar15_40::StoredEntry {
-            name,
-            data,
-            file_time: 0,
-            file_attr: 0,
-            host_os: 3,
-            password,
-            file_comment: None,
-        }),
-        rars::rar15_40::WriterOptions::new(ArchiveVersion::Rar29, rars::FeatureSet::store_only()),
+        .map(
+            |(name, data, password)| family_writers::rar15_40::StoredEntry {
+                name,
+                data,
+                file_time: 0,
+                file_attr: 0,
+                host_os: 3,
+                password,
+                file_comment: None,
+            },
+        ),
+        family_writers::rar15_40::WriterOptions::new(
+            ArchiveVersion::Rar29,
+            rars::FeatureSet::store_only(),
+        ),
     );
     let mut bytes = bytes.unwrap();
     // A comment's service block has the layout of a file block.
@@ -3844,10 +3851,13 @@ fn legacy_overwrite_switches_match_one_thread() {
 }
 
 fn one_member(dir: &Path, name: &[u8]) -> PathBuf {
-    use rars::rar13::{write_stored_archive, StoredEntry, WriterOptions};
-    let bytes = write_stored_archive(
+    use crate::family_writers::rar13::{
+        rename_member, write_stored_archive, StoredEntry, WriterOptions,
+    };
+    let placeholder = vec![b'x'; name.len()];
+    let mut bytes = write_stored_archive(
         &[StoredEntry {
-            name,
+            name: &placeholder,
             data: b"payload\n",
             file_time: 0,
             file_attr: 0x20,
@@ -3857,6 +3867,7 @@ fn one_member(dir: &Path, name: &[u8]) -> PathBuf {
         WriterOptions::default(),
     )
     .unwrap();
+    rename_member(&mut bytes, &placeholder, name);
     let archive = dir.join("one.rar");
     fs::write(&archive, bytes).unwrap();
     archive
@@ -3904,7 +3915,9 @@ fn unsafe_names_are_rewritten_passed_over_or_refused_as_unrar_does() {
 
 #[test]
 fn lists_attributes_by_the_host_that_wrote_them() {
-    use rars::rar15_40::{write_stored_archive, StoredEntry, WriterOptions};
+    use crate::family_writers::rar15_40::{
+        set_host, write_stored_archive, StoredEntry, WriterOptions,
+    };
     let dir = scratch::case("unrars-attribute-hosts");
     // unrar reads BeOS (5) attributes as a Unix mode, OS/2 (2) ones as DOS
     // letters, and prints `?` for a host it doesn't know.
@@ -3919,17 +3932,15 @@ fn lists_attributes_by_the_host_that_wrote_them() {
             name: b"a.txt",
             data: b"data",
             file_time: 0,
-            file_attr,
-            host_os: host,
+            file_attr: 0,
+            host_os: 0,
             password: None,
             file_comment: None,
         };
         let name = format!("host{host}.rar");
-        fs::write(
-            dir.join(&name),
-            write_stored_archive(&[entry], WriterOptions::default()).unwrap(),
-        )
-        .unwrap();
+        let mut bytes = write_stored_archive(&[entry], WriterOptions::default()).unwrap();
+        set_host(&mut bytes, b"a.txt", host, file_attr);
+        fs::write(dir.join(&name), bytes).unwrap();
         let output = unrars(&dir, &["l", "-idc", &name]);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         let text = stdout(&output);

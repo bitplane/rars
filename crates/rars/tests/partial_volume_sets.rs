@@ -8,7 +8,8 @@ use crate::sinks;
 use data::half_noise;
 use sinks::CollectByName;
 
-use rars::rar15_40::{write_volumes_to, CollectedVolumes, EntrySource, StreamingEntry};
+use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry};
+use rars::rar15_40::{CollectedVolumes, EntrySource};
 use rars::{
     drop_incomplete_members, drop_leading_fragment, extract_volumes_to_with_options,
     ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, FeatureSet, MemberCoding,
@@ -50,7 +51,8 @@ fn legacy_set(version: ArchiveVersion, coding: MemberCoding) -> Vec<Vec<u8>> {
                 .with_host_os(2)
         })
         .collect();
-    let options = rars::rar15_40::WriterOptions::new(version, FeatureSet::store_only());
+    let options =
+        crate::family_writers::rar15_40::WriterOptions::new(version, FeatureSet::store_only());
     let mut sink = CollectedVolumes::new();
     write_volumes_to(
         &entries,

@@ -542,10 +542,10 @@ fn fragmented_filtered_verification_charges_once_and_preserves_scratch_limits() 
     let policy = FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, 300 * 1024..data.len()));
     let mut sink = rars::rar50::CollectedVolumes::new();
     let root = scratch::case("verification-filtered-splits");
-    rars::rar50::write_streaming_volumes_to(
+    crate::family_writers::rar50::write_streaming_volumes_to(
         &[entry(b"payload", data.clone())],
         options(),
-        rars::rar50::ArchiveExtras::default().with_filter_policy(policy),
+        crate::family_writers::rar50::ArchiveExtras::default().with_filter_policy(policy),
         256,
         &mut sink,
         &rars::WriterResources::new(64 * 1024 * 1024).with_temp_dir(root.to_path_buf()),

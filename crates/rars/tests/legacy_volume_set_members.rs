@@ -3,10 +3,8 @@
 use crate::sinks;
 use sinks::Capture;
 
-use rars::rar15_40::{
-    extract_volumes_to, write_volumes_to, Archive, CollectedVolumes, EntrySource, MemberCoding,
-    StreamingEntry, WriterOptions,
-};
+use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry, WriterOptions};
+use rars::rar15_40::{extract_volumes_to, Archive, CollectedVolumes, EntrySource, MemberCoding};
 use rars::{ArchiveReadOptions, ArchiveVersion, FeatureSet, WriterResources};
 use std::cell::RefCell;
 use std::rc::Rc;

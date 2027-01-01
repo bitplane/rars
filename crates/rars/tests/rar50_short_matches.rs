@@ -3,7 +3,8 @@
 //! Blocks look matches up in windows whose start and length turn on the threads
 //! and the memory there are, and the archive must not.
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, WriterOptions};
+use crate::family_writers::rar50::ArchiveExtras;
+use rars::rar50::{ArchiveEntry, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 
 /// Records of four-byte integers and short words: little in them repeats for
@@ -64,7 +65,7 @@ fn write_within(
     features.solid = solid;
     let mut bytes = Vec::new();
     pool.install(|| {
-        rar50::write_streaming_archive_with_progress(
+        crate::family_writers::rar50::write_streaming_archive_with_progress(
             &entries,
             WriterOptions::new(ArchiveVersion::Rar50, features)
                 .with_compression_level(level)

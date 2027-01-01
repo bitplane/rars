@@ -1,5 +1,3 @@
-// Tests still build archives with the deprecated per-family writers and parsers.
-#![allow(deprecated)]
 #![cfg(feature = "write")]
 
 //! Managed-allocation correctness checks, deliberately independent of RSS and timing.
@@ -8,8 +6,11 @@
 #[path = "support/scratch.rs"]
 mod scratch;
 
+#[path = "support/family_writers.rs"]
+mod family_writers;
+use family_writers::rar50::ArchiveExtras;
 use rars::atomic64::AtomicU64;
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
+use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
     ArchiveReader, ArchiveVersion, Builder, EntrySource, ErrorKind, FeatureSet, WriteOperation,
     WriteProgress, WriteProgressEvent, WriterResources,
@@ -173,7 +174,7 @@ fn default_builder_and_explicit_dictionaries_fit_fixed_managed_ceilings() {
                                 let entries = ["first", "second"].map(|name| {
                                     ArchiveEntry::new(name, EntrySource::from_bytes(data.clone()))
                                 });
-                                rar50::write_streaming_archive_with_progress(
+                                family_writers::rar50::write_streaming_archive_with_progress(
                                     &entries,
                                     WriterOptions::new(version, FeatureSet::store_only())
                                         .with_compression_level(level)
@@ -243,7 +244,7 @@ fn solid_multirun_history_fits_fixed_ceiling_and_extracts() {
             features.solid = true;
             let mut bytes = Vec::new();
             with_threads(threads, || {
-                rar50::write_streaming_archive_with_progress(
+                family_writers::rar50::write_streaming_archive_with_progress(
                     &entries,
                     WriterOptions::new(ArchiveVersion::Rar50, features)
                         .with_compression_level(3)
