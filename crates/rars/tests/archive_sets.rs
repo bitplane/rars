@@ -925,6 +925,29 @@ fn a_volume_wrongly_marked_as_the_first_is_known_by_its_name() {
 }
 
 #[test]
+fn a_part_number_in_an_old_style_name_is_not_the_volumes() {
+    for set in plain_sets().iter().chain(&solid_sets()) {
+        let first = ArchiveReader::read(&set.volumes[0]).unwrap();
+        if first.volume_naming() == rars::volume_name::VolumeNaming::Part {
+            continue;
+        }
+        let dir = scratch::case("archive-old-style-part");
+        let name = dir.join("movie.part2.rar");
+        let path = |index| first.volume_path(&name, index).unwrap();
+        assert_eq!(path(1), dir.join("movie.part2.r00"));
+        for (index, bytes) in set.volumes.iter().enumerate() {
+            std::fs::write(path(index), bytes).unwrap();
+        }
+        for from in 0..set.volumes.len() {
+            let case = format!("{} from {from}", set.label);
+            let archive = Archive::open(path(from), ReadOptions::new()).unwrap();
+            assert_eq!(listed(&archive), names(&set.members), "{case}");
+            archive.test().unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_member_left_out_still_needs_the_volumes_it_goes_on_into() {
     for version in [
         ArchiveVersion::Rar13,

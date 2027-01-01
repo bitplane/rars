@@ -1296,9 +1296,12 @@ impl ParsedFile {
             && match self.is_first_volume() {
                 Some(false) => true,
                 Some(true) if numbered => false,
-                _ => path
-                    .and_then(|path| volume_name::parse(path)?.index)
-                    .is_some_and(|index| index > 0),
+                _ => path.and_then(volume_name::parse).is_some_and(|name| {
+                    // An old-style set's first volume can be called `movie.part2.rar`.
+                    let numbers_it = name.naming == volume_name::VolumeNaming::Old
+                        || self.volume_naming() == volume_name::VolumeNaming::Part;
+                    numbers_it && name.index.is_some_and(|index| index > 0)
+                }),
             }
     }
 

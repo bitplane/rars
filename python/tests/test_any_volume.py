@@ -28,6 +28,7 @@ def write_set(tmp_path, format="rar50", first="set.part01.rar", **options):
         ("rar29", "set.rar"),
         # Followed by set.part01.r00.
         ("rar29", "set.part01.rar"),
+        ("rar15", "set.part02.rar"),
         ("rar50", "set.part01.rar"),
     ],
 )
