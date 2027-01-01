@@ -177,7 +177,7 @@ console.log("npm reader workspace forwarding checks passed");
   const target = { ...call, output: "out", overwrite: true };
   const times = { mtime: 1, atime: 1, birthtime: 1, mode: 0o644, comment: "note" };
   const calls = [
-    ["RarArchive.open", (options) => RarArchive.open(data, options), { ...read, firstVolumeOnly: true }],
+    ["RarArchive.open", (options) => RarArchive.open(data, options), { ...read, start: "only_this" }],
     ["entry.bytes", (options) => entry.bytes(options), { ...read, onMemberError }],
     ["entry.readLink", (options) => entry.readLink(options), read],
     ["entry.readComment", (options) => entry.readComment(options), read],

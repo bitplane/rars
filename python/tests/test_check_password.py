@@ -117,7 +117,7 @@ def test_a_later_volume_checks_the_same_as_the_first(tmp_path, encrypt_headers):
         check = rars.check_password(path, ["wrong", "right"])
         assert check.correct == "right"
         assert check.archive.namelist() == ["large.bin"]
-        assert not check.archive.first_volume_only
+        assert check.archive.start is rars.VolumeStart.SET
 
 
 def test_the_checked_archive_lists_the_whole_set(tmp_path):
@@ -128,7 +128,6 @@ def test_the_checked_archive_lists_the_whole_set(tmp_path):
     check = rars.check_password(paths[0], ["right"])
     assert check.archive.namelist() == rars.RarFile(paths[0]).namelist() == ["first.bin", "tail.txt"]
     assert check.archive.read("tail.txt", password="right") == b"tail"
-    assert rars.RarFile(paths[0], first_volume_only=True).first_volume_only
 
 
 @pytest.mark.parametrize(

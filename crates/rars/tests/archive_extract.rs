@@ -392,6 +392,84 @@ fn only_the_members_chosen_are_extracted() {
 }
 
 #[test]
+fn chosen_members_extract_without_the_volumes_after_them() {
+    let dir = scratch::case("extract-chosen-early");
+    for (number, set) in all_sets().iter().enumerate() {
+        let chosen: &[usize] = if set.members.len() == 1 {
+            &[0]
+        } else {
+            &[0, 1]
+        };
+        let there = set.spans[*chosen.last().unwrap()].end;
+        let made = dir.join(format!("{number}-made"));
+        std::fs::create_dir(&made).unwrap();
+        let paths = set.write(&made, 0..there);
+        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+
+        let out = dir.join(format!("{number}"));
+        let options = ExtractOptions::new().members(chosen);
+        let extracted = archive.extract_all(&out, options).unwrap();
+        let expected = picked(&set.members, chosen);
+        assert_eq!(
+            extracted.paths,
+            destinations(&out, &expected),
+            "{}",
+            set.label
+        );
+        assert!(files(&out) == sorted(&expected), "{}", set.label);
+
+        if there < set.volumes.len() {
+            // One that needs a volume that isn't there fails once the ones before it are written.
+            let out = dir.join(format!("{number}-past"));
+            let options = ExtractOptions::new().members(&[0, usize::MAX]);
+            let failed = archive.extract_all(&out, options).unwrap_err();
+            assert_eq!(
+                *failed.error.root_cause(),
+                Error::MissingVolume,
+                "{}",
+                set.label
+            );
+            assert_eq!(
+                failed.written,
+                destinations(&out, &set.members[..1]),
+                "{}",
+                set.label
+            );
+        }
+    }
+}
+
+#[test]
+fn damage_past_the_members_chosen_is_not_met() {
+    let dir = scratch::case("extract-chosen-damaged-later");
+    for version in STORED {
+        let mut set = set(version, true, false);
+        // Its headers can't be read, so neither can the whole set be listed.
+        let damaged = set.volumes.len() - 1;
+        set.volumes[damaged] = b"not a volume".to_vec();
+        let count = set.volumes.len();
+        let made = dir.join(format!("{version:?}-made"));
+        std::fs::create_dir(&made).unwrap();
+        let paths = set.write(&made, 0..count);
+        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+        archive.members().unwrap_err();
+
+        let out = dir.join(format!("{version:?}"));
+        let options = ExtractOptions::new().members(&[0, 1]);
+        archive.extract_all(&out, options).unwrap();
+        assert!(files(&out) == sorted(&set.members[..2]), "{version:?}");
+
+        let out = dir.join(format!("{version:?}-met"));
+        let last = [0, set.members.len() - 1];
+        let failed = archive
+            .extract_all(&out, ExtractOptions::new().members(&last))
+            .unwrap_err();
+        assert_eq!(failed.error.volume_index(), Some(damaged), "{version:?}");
+        assert_eq!(failed.written, destinations(&out, &set.members[..1]));
+    }
+}
+
+#[test]
 fn choosing_no_member_or_one_there_is_not_writes_nothing() {
     let dir = scratch::case("extract-none");
     let set = set(ArchiveVersion::Rar50, true, false);

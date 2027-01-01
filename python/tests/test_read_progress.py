@@ -255,3 +255,16 @@ def test_a_set_with_a_volume_still_missing_falls_back_to_an_unknown_total(tmp_pa
 
     assert events
     assert all(event.total is None and event.percentage is None for event in events)
+
+
+def test_reading_from_a_solid_archive_counts_the_members_decoded_for_it():
+    builder = rars.RarBuilder(version="rar50", level=3, solid=True)
+    builder.add_bytes(PAYLOAD, "large.bin")
+    builder.add_bytes(b"small", "small.txt")
+    builder.add_bytes(b"after", "after.txt")
+    archive = rars.RarFile(builder.to_bytes())
+    events = []
+    assert archive.read("small.txt", progress=events.append) == b"small"
+    assert {event.total for event in events} == {len(PAYLOAD) + 5}
+    assert {event.total_entries for event in events} == {2}
+    assert events[-1].completed == len(PAYLOAD) + 5

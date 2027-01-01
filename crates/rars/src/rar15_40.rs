@@ -810,7 +810,8 @@ impl CommentHeader {
 }
 
 impl Archive {
-    /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
+    /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode,
+    /// and the end block, which places the volume in its set.
     pub(crate) fn with_only_member(&self, index: usize) -> Self {
         let mut files = 0;
         let blocks = self
@@ -818,7 +819,7 @@ impl Archive {
             .iter()
             .filter(|block| {
                 let Block::File(_) = block else {
-                    return false;
+                    return matches!(block, Block::End(_));
                 };
                 files += 1;
                 files - 1 == index

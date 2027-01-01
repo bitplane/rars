@@ -591,11 +591,6 @@ impl<'a> ArchiveReadOptions<'a> {
         self
     }
 
-    #[doc(hidden)]
-    pub fn has_member_error_handler(&self) -> bool {
-        self.member_errors.is_some()
-    }
-
     /// Calls `verified` as each member verifies, on the calling thread and in
     /// archive order, once its output is closed and before anything is asked or
     /// reported about the member after it. An error it returns is the member's
@@ -817,8 +812,9 @@ impl ArchiveMember {
         self
     }
 
-    /// A listed member's header no longer says so once its fragments are put together.
-    pub(crate) fn runs_on(&self) -> bool {
+    /// Whether it goes on into the volume after the one it starts in. A listed
+    /// member's header no longer says so once its fragments are put together.
+    pub fn runs_on(&self) -> bool {
         self.meta.is_split_after || self.place.last_volume != self.place.volume
     }
 
@@ -1287,6 +1283,41 @@ impl ParsedFile {
         }
         let width = volume_name::part_width(first_path).unwrap_or(2);
         volume_name::part_style(first_path, index, width)
+    }
+
+    /// Whether this is a later volume, by its headers or, where they don't say, its name in `path`.
+    #[doc(hidden)]
+    pub fn starts_late(&self, path: Option<&Path>) -> bool {
+        // RAR 3.00 marks every volume as the first, so the mark means nothing without a number.
+        let numbered = self
+            .as_rar15_40()
+            .is_none_or(|volume| volume.end_volume_number().is_some());
+        self.is_volume()
+            && match self.is_first_volume() {
+                Some(false) => true,
+                Some(true) if numbered => false,
+                _ => path.and_then(volume_name::parse).is_some_and(|name| {
+                    // An old-style set's first volume can be called `movie.part2.rar`.
+                    let numbers_it = name.naming == volume_name::VolumeNaming::Old
+                        || self.volume_naming() == volume_name::VolumeNaming::Part;
+                    numbers_it && name.index.is_some_and(|index| index > 0)
+                }),
+            }
+    }
+
+    /// The volume `index` after this one at `path`, whichever of its set this is.
+    #[doc(hidden)]
+    pub fn volume_path_from(&self, path: &Path, index: usize) -> Option<std::path::PathBuf> {
+        if !self.starts_late(Some(path)) {
+            return self.volume_path(path, index);
+        }
+        // The headers name a set only from its first volume.
+        let name = volume_name::parse(path)?;
+        let index = name.index.filter(|&own| own > 0)? + index;
+        match name.naming {
+            volume_name::VolumeNaming::Part => volume_name::part_style(path, index, name.width),
+            volume_name::VolumeNaming::Old => volume_name::old_style(path, index),
+        }
     }
 
     /// Returns the byte offset where the RAR archive begins after any SFX stub.

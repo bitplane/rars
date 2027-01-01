@@ -11,7 +11,8 @@ updates:
         patterns:
           - "*"
 
-  # Cargo dependency updates, monthly, for every workspace here.
+  # Cargo dependency updates, monthly, in one PR for every workspace here.
+  # Major bumps get their own PRs.
   - package-ecosystem: "cargo"
     directories:
       - "/"
@@ -21,3 +22,10 @@ updates:
     schedule:
       interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

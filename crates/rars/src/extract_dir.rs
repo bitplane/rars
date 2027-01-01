@@ -152,6 +152,7 @@ pub struct ExtractOptions<'a> {
     pub(crate) restore_modes: bool,
     pub(crate) symlinks: SymlinkPolicy,
     pub(crate) mark_of_the_web: crate::MarkOfTheWeb,
+    exists_hint: &'static str,
 }
 
 impl Default for ExtractOptions<'_> {
@@ -166,6 +167,7 @@ impl Default for ExtractOptions<'_> {
             restore_modes: true,
             symlinks: SymlinkPolicy::Inside,
             mark_of_the_web: crate::MarkOfTheWeb::default(),
+            exists_hint: "; set ExtractOptions::overwrite to replace it or keep both",
         }
     }
 }
@@ -190,9 +192,12 @@ impl<'a> ExtractOptions<'a> {
     /// The set is listed first, as by [`Archive::members`](crate::Archive::members),
     /// and then read only as far as the last of them. In a solid archive the
     /// members before it are decoded too. An index past the last member is
-    /// refused with [`Error::InvalidArgument`] before anything is written. When
-    /// volumes are [arriving](crate::Archive::arriving) it can't be told until
-    /// they end, and then fails with [`Error::MissingVolume`].
+    /// refused with [`Error::InvalidArgument`] before anything is written.
+    ///
+    /// A set that can't be listed, as a volume is missing or damaged, is read up
+    /// to there. When volumes are [arriving](crate::Archive::arriving), an index
+    /// past the last member can't be told until they end, and then fails with
+    /// [`Error::MissingVolume`].
     #[must_use]
     pub fn members(mut self, indices: &'a [usize]) -> Self {
         self.members = Some(indices);
@@ -273,6 +278,14 @@ impl<'a> ExtractOptions<'a> {
     #[must_use]
     pub fn mark_of_the_web(mut self, mark: crate::MarkOfTheWeb) -> Self {
         self.mark_of_the_web = mark;
+        self
+    }
+
+    /// Follows "`<path>` already exists", to name what allows it: a binding's option isn't ours.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn exists_hint(mut self, hint: &'static str) -> Self {
+        self.exists_hint = hint;
         self
     }
 }
@@ -525,19 +538,17 @@ fn extract_into(
         restore_modes: options.restore_modes,
         symlinks: options.symlinks,
         mark_of_the_web: options.motw,
+        exists_hint: "; set ExtractDirOptions::overwrite to replace it or keep both",
         ..ExtractOptions::default()
     };
-    let hint = "; set ExtractDirOptions::overwrite to replace it or keep both";
-    write_into(dir, source, options.read, &write, hint, extract).map_err(Error::from)
+    write_into(dir, source, options.read, &write, extract).map_err(Error::from)
 }
 
-/// `exists_hint` follows "`<path>` already exists", to name the option that allows it.
 pub(crate) fn write_into(
     dir: &Path,
     source: &ParsedFile,
     read: ArchiveReadOptions<'_>,
     options: &ExtractOptions<'_>,
-    exists_hint: &'static str,
     extract: impl FnOnce(ArchiveReadOptions<'_>, &Mutex<DirExtraction<'_>>) -> Result<()>,
 ) -> Result<ExtractedDir, ExtractError> {
     read.check_cancelled()?;
@@ -559,7 +570,7 @@ pub(crate) fn write_into(
         restore_modes: options.restore_modes,
         symlinks: options.symlinks,
         flatten: options.flatten,
-        exists_hint,
+        exists_hint: options.exists_hint,
     };
     let mut extraction = DirExtraction::new(dir, source.family(), read.legacy_name_encoding, mode);
     extraction.mark_of_the_web(source, options.mark_of_the_web);
