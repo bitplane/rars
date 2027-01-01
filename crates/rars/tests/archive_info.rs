@@ -4,9 +4,10 @@ use crate::archive_sets::{plain_sets, set};
 use crate::scratch;
 
 use rars::password_check::PasswordVerdict;
+use rars::volume_name::VolumeNaming;
 use rars::{
-    Archive, ArchiveVersion, Builder, ErrorKind, HeaderDamageKind, ReadOptions, TruncatedBlock,
-    VolumeStart,
+    Archive, ArchiveFamily, ArchiveVersion, Builder, ErrorKind, HeaderDamageKind, ReadOptions,
+    TruncatedBlock, VolumeStart,
 };
 
 const LINKED: [ArchiveVersion; 3] = [
@@ -292,4 +293,149 @@ fn an_encoding_is_guessed_from_the_names_there_are() {
         String::from_utf8_lossy(&decoded).starts_with(name),
         "{cut:?}"
     );
+}
+
+#[test]
+fn a_volume_says_where_it_is_in_its_set() {
+    for set in plain_sets() {
+        let dir = scratch::case("archive-volume-facts");
+        let count = set.volumes.len();
+        let paths = set.write(&dir, 0..count);
+        for (at, path) in paths.iter().enumerate() {
+            let case = format!("{} volume {at}", set.label);
+            let only = ReadOptions::new().start(VolumeStart::OnlyThis);
+            let volume = Archive::open_with_options(path, only).unwrap();
+            assert!(volume.is_volume(), "{case}");
+            assert_eq!(volume.sfx_offset(), 0, "{case}");
+            let part = path.to_string_lossy().contains(".part");
+            let naming = if part {
+                VolumeNaming::Part
+            } else {
+                VolumeNaming::Old
+            };
+            assert_eq!(volume.volume_naming(), naming, "{case}");
+            // The formats before RAR 2.9 number none.
+            match volume.volume_index() {
+                Some(index) => assert_eq!(index, at as u64, "{case}"),
+                None => assert!(matches!(volume.is_first_volume(), None | Some(false))),
+            }
+            if volume.family() == ArchiveFamily::Rar50Plus {
+                assert_eq!(volume.is_first_volume(), Some(at == 0), "{case}");
+            }
+            // The set is asked about the volume it is read from.
+            let whole = Archive::open(path).unwrap();
+            assert_ne!(whole.is_first_volume(), Some(false), "{case}");
+        }
+    }
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"a".to_vec(), b"alone".to_vec(), None, None)
+            .unwrap();
+        let bytes = [&[b'x'; 40][..], &builder.to_bytes().unwrap()].concat();
+        let archive = Archive::open(bytes).unwrap();
+        assert!(!archive.is_volume());
+        assert_eq!(archive.volume_index(), Some(0));
+        assert_eq!(archive.is_first_volume(), Some(true));
+        assert_eq!(archive.sfx_offset(), 40);
+    }
+}
+
+#[test]
+fn a_volume_read_alone_names_the_ones_after_it() {
+    for set in plain_sets() {
+        let dir = scratch::case("archive-alone-paths");
+        let count = set.volumes.len();
+        let paths = set.write(&dir, 0..count);
+        for at in 0..count {
+            let case = format!("{} volume {at}", set.label);
+            let only = ReadOptions::new().start(VolumeStart::OnlyThis);
+            let volume = Archive::open_with_options(&paths[at], only.clone()).unwrap();
+            for (after, path) in paths[at..].iter().enumerate() {
+                assert_eq!(volume.volume_path(after).as_ref(), Some(path), "{case}");
+            }
+            assert_eq!(volume.volume_paths(), paths[at..=at], "{case}");
+            let bytes = Archive::open_with_options(set.volumes[at].clone(), only).unwrap();
+            assert_eq!(bytes.volume_path(1), None, "{case}");
+        }
+    }
+}
+
+// As RAR numbers them on from whatever name the first has.
+#[test]
+fn a_set_goes_on_from_the_number_its_first_volume_has() {
+    for set in plain_sets() {
+        let dir = scratch::case("archive-numbered-on");
+        let name = |index: usize| {
+            let part = set.volumes[0].starts_with(b"Rar!\x1a\x07\x01");
+            dir.join(match part {
+                true => format!("movie.part{}.rar", index + 4),
+                false => format!("movie.r{:02}", index + 4),
+            })
+        };
+        for (index, bytes) in set.volumes.iter().enumerate() {
+            std::fs::write(name(index), bytes).unwrap();
+        }
+        let case = &set.label;
+        let archive = Archive::open(name(0)).unwrap();
+        assert_eq!(archive.volume_path(1), Some(name(1)), "{case}");
+        let members = archive.members().unwrap();
+        assert_eq!(members.len(), set.members.len(), "{case}");
+        archive.test().unwrap();
+    }
+}
+
+#[test]
+fn a_later_volume_goes_on_though_its_name_has_no_number() {
+    for set in plain_sets() {
+        let dir = scratch::case("archive-unnumbered");
+        let count = set.volumes.len();
+        let naming = Archive::open(set.volumes[1].clone())
+            .unwrap()
+            .volume_naming();
+        let name = |index: usize| match (naming, index) {
+            (_, 0) => dir.join("movie.rar"),
+            (VolumeNaming::Part, _) => dir.join(format!("movie.part{:02}.rar", index + 1)),
+            (VolumeNaming::Old, _) => dir.join(format!("movie.r{:02}", index - 1)),
+        };
+        for (index, bytes) in set.volumes[1..].iter().enumerate() {
+            std::fs::write(name(index), bytes).unwrap();
+        }
+        let case = &set.label;
+        let paths: Vec<_> = (0..count - 1).map(name).collect();
+        for start in [VolumeStart::Here, VolumeStart::OnlyThis] {
+            let options = ReadOptions::new().start(start);
+            let archive = Archive::open_with_options(&paths[0], options).unwrap();
+            for (index, path) in paths.iter().enumerate() {
+                assert_eq!(archive.volume_path(index).as_ref(), Some(path), "{case}");
+            }
+            if start == VolumeStart::Here {
+                assert_eq!(archive.volume_paths(), paths, "{case}");
+            }
+        }
+    }
+}
+
+// Only a set that is named by parts has its place in one.
+#[test]
+fn a_later_volume_of_an_old_style_set_is_not_numbered_by_a_part_in_its_name() {
+    let set = set(ArchiveVersion::Rar29, true, false);
+    let dir = scratch::case("archive-part-in-old-name");
+    let path = dir.join("movie.part2.rar");
+    std::fs::write(&path, &set.volumes[1]).unwrap();
+    let here = ReadOptions::new().start(VolumeStart::Here);
+    let archive = Archive::open_with_options(&path, here).unwrap();
+    assert_eq!(archive.is_first_volume(), Some(false));
+    assert_eq!(archive.volume_path(1), Some(dir.join("movie.part2.r00")));
+}
+
+#[test]
+fn a_set_goes_on_from_a_number_in_upper_case() {
+    let set = set(ArchiveVersion::Rar50, true, false);
+    let dir = scratch::case("archive-numbered-in-capitals");
+    let path = dir.join("MOVIE.PART4.RAR");
+    std::fs::write(&path, &set.volumes[0]).unwrap();
+    let next = Archive::open(&path).unwrap().volume_path(1).unwrap();
+    let name = next.file_name().unwrap();
+    assert!(name.eq_ignore_ascii_case("movie.part5.rar"), "{name:?}");
 }

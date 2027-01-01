@@ -1,11 +1,15 @@
+use super::input::OpenedFile;
 use super::set::{Rest, VolumeSet};
 use super::{Archive, Input, ReadOptions, VolumeStart};
+use crate::extraction_links::Links;
+use crate::output_links::{settle_in_order, Settled};
 use crate::read_session::close_file;
 use crate::volume_extract::CutStart;
-use crate::{drop_leading_fragment, Error, ParsedFile, Result};
+use crate::{drop_leading_fragment, Error, ExtractedEntryMeta, ExtractedLink, ParsedFile, Result};
+use std::io::Write;
 use std::sync::Arc;
 
-// Shared with the bindings; not part of the supported archive API.
+// Shared with the bindings and the CLI; not part of the supported archive API.
 impl<'a> Archive<'a> {
     /// Takes over a file that was parsed to check its password, with the keys it derived.
     #[doc(hidden)]
@@ -40,6 +44,37 @@ impl<'a> Archive<'a> {
             arriving: None,
             options: self.options.clone(),
         }
+    }
+
+    /// Gives a volume that a caller has looked at to another archive, without reading it again.
+    #[doc(hidden)]
+    pub fn into_input(self) -> Input {
+        let file = Arc::clone(&self.set.start_volume);
+        drop(self);
+        Input::Opened(Box::new(OpenedFile(Arc::unwrap_or_clone(file))))
+    }
+
+    /// [`Self::extract_to`], but opening nothing that the password doesn't, and telling `settled`
+    /// of broken members too. `later` is as for [`Self::arriving`], but can borrow.
+    #[doc(hidden)]
+    pub fn extract_settled<F, L, S>(
+        &self,
+        later: impl Iterator<Item = Result<Input>> + Send,
+        open: F,
+        link: L,
+        settled: S,
+    ) -> Result<()>
+    where
+        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write + Send>>,
+        L: FnMut(&ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
+        S: FnMut(&ExtractedEntryMeta, Settled) -> Result<()> + Send,
+    {
+        self.reading(true, None, |read| {
+            settle_in_order(read, open, link, settled, |read, open, link| {
+                let (later, links) = (Box::new(later), Links::Emit(link));
+                self.set.walk(read, Some(later), None, open, links, None)
+            })
+        })
     }
 
     #[doc(hidden)]

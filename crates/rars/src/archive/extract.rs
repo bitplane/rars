@@ -180,7 +180,7 @@ impl Archive<'_> {
     fn write_chosen(
         &self,
         read: ArchiveReadOptions<'_>,
-        arriving: Option<Later>,
+        arriving: Option<Later<'_>>,
         chosen: &HashSet<usize>,
         span: Span,
         outputs: &Mutex<DirExtraction<'_>>,
@@ -201,7 +201,7 @@ impl Archive<'_> {
     fn write_every(
         &self,
         read: ArchiveReadOptions<'_>,
-        arriving: Option<Later>,
+        arriving: Option<Later<'_>>,
         outputs: &Mutex<DirExtraction<'_>>,
     ) -> Result<()> {
         if arriving.is_none() {
@@ -228,7 +228,7 @@ impl Archive<'_> {
 }
 
 /// What gives the volumes can look at the output directory, and finds every earlier member there.
-fn settled_first(mut volumes: Later, outputs: &Mutex<DirExtraction<'_>>) -> Later {
+fn settled_first<'l>(mut volumes: Later<'l>, outputs: &Mutex<DirExtraction<'_>>) -> Later<'l> {
     let outputs = outputs.lock().expect("outputs lock poisoned");
     let published = outputs.publish_waiter();
     Box::new(std::iter::from_fn(move || {

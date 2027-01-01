@@ -1,8 +1,8 @@
 //! The `Extracting` and `Testing` lines of `unrars`, with unrar's running
 //! percentage.
 
-use super::{display_name, later_volume, lock, Backslash, Out};
-use rars::ParsedFile;
+use super::{display_name, later_volume, lock, member_refs, Backslash, Out};
+use rars::Archive;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -111,7 +111,7 @@ impl Line {
 }
 
 impl Progress {
-    pub(super) fn new(out: Out, percentages: bool, path: &Path, archive: &ParsedFile) -> Self {
+    pub(super) fn new(out: Out, percentages: bool, path: &Path, archive: &Archive<'_>) -> Self {
         let size = file_size(path);
         let mut total = size;
         if archive.is_volume() {
@@ -373,7 +373,7 @@ impl Progress {
 
     /// The next volume has been read, after its `Extracting from` line. A
     /// member going on into it gets its `...` line.
-    pub(super) fn volume_starts(&self, path: &Path, volume: Option<&ParsedFile>) {
+    pub(super) fn volume_starts(&self, path: &Path, volume: Option<&Archive<'_>>) {
         let mut state = lock(&self.state);
         let base = state.base + state.size;
         let size = file_size(path);
@@ -453,15 +453,30 @@ pub(super) enum Opened {
 
 /// What a volume holds between its last member's data and its end block,
 /// such as a recovery record or quick open information.
-fn trailing(archive: &ParsedFile) -> u64 {
-    let data_end = archive
-        .member_refs()
+fn trailing(archive: &Archive<'_>) -> u64 {
+    let data_end = member_refs(archive)
         .last()
         .map(|member| member.packed_range().end);
-    match (data_end, archive.end_block_offset()) {
+    match (data_end, end_block_offset(archive)) {
         (Some(data_end), Some(end)) => end.saturating_sub(data_end),
         _ => 0,
     }
+}
+
+fn end_block_offset(archive: &Archive<'_>) -> Option<u64> {
+    let rar15_40 = archive.as_rar15_40().and_then(|archive| {
+        archive.blocks.iter().find_map(|block| match block {
+            rars::rar15_40::Block::End(end) => Some(end.block.offset),
+            _ => None,
+        })
+    });
+    let rar50 = archive.as_rar50().and_then(|archive| {
+        archive.blocks.iter().find_map(|block| match block {
+            rars::rar50::Block::End(end) => Some(end.block.offset),
+            _ => None,
+        })
+    });
+    rar15_40.or(rar50).map(|offset| offset as u64)
 }
 
 /// What unrar leaves out of the size its percentages are out of, whatever
@@ -473,11 +488,10 @@ fn file_size(path: &Path) -> u64 {
 }
 
 /// Where each member of a volume lies in the set, the volume starting at `base`.
-fn spans(archive: &ParsedFile, base: u64, size: u64) -> Vec<Span> {
-    let count = archive.member_refs().count();
+fn spans(archive: &Archive<'_>, base: u64, size: u64) -> Vec<Span> {
+    let count = member_refs(archive).count();
     let mut previous = 0;
-    archive
-        .member_refs()
+    member_refs(archive)
         .enumerate()
         .map(|(index, member)| {
             let meta = member.to_owned().meta;

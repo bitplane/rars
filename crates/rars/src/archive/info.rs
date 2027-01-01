@@ -1,6 +1,7 @@
 use super::Archive;
 use crate::filename::LegacyNameEncoding;
 use crate::password_check::{fits_any_member, PasswordVerdict};
+use crate::volume_name::VolumeNaming;
 #[cfg(feature = "write")]
 use crate::ArchiveMember;
 use crate::{ArchiveFamily, HeaderDamage, Result, SkippedBlock, Truncation};
@@ -11,6 +12,32 @@ impl Archive<'_> {
     /// The format, which every volume of a set shares.
     pub fn family(&self) -> ArchiveFamily {
         self.set.start_volume.family()
+    }
+
+    /// Where the archive begins in its first file, past any self-extracting stub.
+    pub fn sfx_offset(&self) -> usize {
+        self.set.start_volume.sfx_offset()
+    }
+
+    /// Whether it is read from a volume of a set, even when that is the only one there.
+    pub fn is_volume(&self) -> bool {
+        self.set.start_volume.is_volume()
+    }
+
+    /// The place in its set of the volume it is read from, counting the first as 0. `None` when
+    /// the headers don't say, and 0 for an archive that isn't a volume.
+    pub fn volume_index(&self) -> Option<u64> {
+        self.set.start_volume.volume_index()
+    }
+
+    /// Whether the volume it is read from starts its set. `None` when the headers can't tell.
+    pub fn is_first_volume(&self) -> Option<bool> {
+        self.set.start_volume.is_first_volume()
+    }
+
+    /// How the files of its set are named, going by the headers.
+    pub fn volume_naming(&self) -> VolumeNaming {
+        self.set.start_volume.volume_naming()
     }
 
     /// The archive's comment, of the volume its set is read from. Only a RAR

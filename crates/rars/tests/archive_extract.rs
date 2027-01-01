@@ -1109,3 +1109,100 @@ fn members_are_in_place_before_the_next_volume_is_asked_for() {
         assert!(files(&out) == sorted(&set.members), "{}", set.label);
     }
 }
+
+// What a caller with outputs of its own hears, in order.
+fn settled(archive: &Archive<'_>, volumes: &[Vec<u8>]) -> (Vec<String>, rars::Result<()>) {
+    let heard = Mutex::new(Vec::new());
+    let hear = |what: &str, name: &[u8]| {
+        let name = String::from_utf8_lossy(name);
+        heard.lock().unwrap().push(format!("{what} {name}"));
+    };
+    let handler = |member: &ArchiveMember, _: &Error| {
+        hear("failed", &member.meta.name);
+        Ok(ExtractionErrorAction::Continue)
+    };
+    let result = archive
+        .with(|options| options.on_member_error(&handler))
+        .extract_settled(
+            volumes.iter().map(|volume| Ok(volume.clone().into())),
+            |meta| {
+                hear("open", &meta.name);
+                Ok(Box::new(std::io::sink()))
+            },
+            |meta, link| {
+                hear("link", &meta.name);
+                assert_eq!(link.target(), b"one");
+                Ok(())
+            },
+            |meta, outcome| {
+                hear(&format!("{outcome:?}"), &meta.name);
+                Ok(())
+            },
+        );
+    (heard.into_inner().unwrap(), result)
+}
+
+#[test]
+fn a_caller_that_settles_outputs_hears_what_became_of_each() {
+    let dir = scratch::case("extract-settled");
+    for version in FORMATS {
+        let bytes = broken_second(version);
+        let path = dir.join(format!("{version:?}.rar"));
+        std::fs::write(&path, &bytes).unwrap();
+        for (threads, salvage) in THREADS.into_iter().flat_map(|n| [(n, false), (n, true)]) {
+            let case = format!("{version:?} on {threads}, salvage={salvage}");
+            let options = ReadOptions::new().threads(threads).salvage(salvage);
+            let archive = Archive::open_with_options(&path, options).unwrap();
+            let broken = match salvage {
+                true => ["failed two", "KeptBroken two"],
+                false => ["Failed two", "failed two"],
+            };
+            let (heard, result) = settled(&archive, &[]);
+            result.unwrap();
+            let (before, after) = (["open one", "Verified one", "open two"], "open three");
+            let expected = [&before[..], &broken, &[after, "Verified three"]].concat();
+            assert_eq!(heard, expected, "{case}");
+        }
+    }
+    for set in plain_sets() {
+        for threads in THREADS {
+            let options = ReadOptions::new().threads(threads);
+            let first = Archive::open_with_options(set.volumes[0].clone(), options).unwrap();
+            let (heard, result) = settled(&first, &set.volumes[1..]);
+            result.unwrap();
+            let names = set.members.iter().map(|(name, _)| name);
+            let expected = names.flat_map(|name| {
+                let name = String::from_utf8_lossy(name);
+                [format!("open {name}"), format!("Verified {name}")]
+            });
+            assert!(heard.into_iter().eq(expected), "{} on {threads}", set.label);
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn a_member_its_password_does_not_open_is_never_opened_by_a_caller_that_settles() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .password(Some(b"mine".to_vec()));
+    for name in [b"one", b"two"] {
+        builder
+            .add_bytes(name.to_vec(), b"some data".to_vec(), None, None)
+            .unwrap();
+    }
+    builder
+        .set_entry_encryption(b"two", Some(b"other".to_vec()), None)
+        .unwrap();
+    builder
+        .add_unix_symlink(b"link".to_vec(), b"one".to_vec(), false, None, None)
+        .unwrap();
+    let options = ReadOptions::new().password(&b"mine"[..]);
+    let archive = Archive::open_with_options(builder.to_bytes().unwrap(), options).unwrap();
+    let (heard, result) = settled(&archive, &[]);
+    result.unwrap();
+    assert_eq!(
+        heard,
+        ["open one", "Verified one", "failed two", "link link"]
+    );
+}

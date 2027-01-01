@@ -1308,16 +1308,24 @@ impl ParsedFile {
     /// The volume `index` after this one at `path`, whichever of its set this is.
     #[doc(hidden)]
     pub fn volume_path_from(&self, path: &Path, index: usize) -> Option<std::path::PathBuf> {
-        if !self.starts_late(Some(path)) {
-            return self.volume_path(path, index);
+        use volume_name::VolumeNaming;
+        let name = volume_name::parse(path);
+        let own = name.and_then(|name| name.index);
+        if let (Some(name), Some(own @ 1..), true) = (name, own, self.starts_late(Some(path))) {
+            // The headers name a set only from its first volume.
+            match (name.naming, self.volume_naming()) {
+                (VolumeNaming::Old, _) => return volume_name::old_style(path, own + index),
+                (VolumeNaming::Part, VolumeNaming::Part) => {
+                    return volume_name::part_style(path, own + index, name.width)
+                }
+                // That part isn't a volume's.
+                (VolumeNaming::Part, VolumeNaming::Old) => {}
+            }
         }
-        // The headers name a set only from its first volume.
-        let name = volume_name::parse(path)?;
-        let index = name.index.filter(|&own| own > 0)? + index;
-        match name.naming {
-            volume_name::VolumeNaming::Part => volume_name::part_style(path, index, name.width),
-            volume_name::VolumeNaming::Old => volume_name::old_style(path, index),
-        }
+        // RAR numbers a set on from whatever number its first volume's name has.
+        let is_own = |named: &Path| named.as_os_str().eq_ignore_ascii_case(path);
+        let own = own.filter(|&own| self.volume_path(path, own).as_deref().is_some_and(is_own));
+        self.volume_path(path, own.unwrap_or(0) + index)
     }
 
     /// Returns the byte offset where the RAR archive begins after any SFX stub.

@@ -20,7 +20,13 @@ pub enum Input {
     /// An open source, read from its start wherever it is positioned. It is
     /// kept until the archive is dropped, and must not change before then.
     Reader(Box<dyn ReadSeek>),
+    /// From [`Archive::into_input`](crate::Archive::into_input).
+    #[doc(hidden)]
+    Opened(Box<OpenedFile>),
 }
+
+#[doc(hidden)]
+pub struct OpenedFile(pub(super) ParsedFile);
 
 impl Input {
     pub fn reader(reader: impl Read + Seek + Send + 'static) -> Self {
@@ -33,6 +39,7 @@ impl Input {
             Self::Path(path) => session.read_path(std::path::absolute(path)?),
             Self::Bytes(bytes) => session.read_owned(bytes),
             Self::Reader(reader) => session.read_reader(reader),
+            Self::Opened(file) => Ok(file.0),
         }
     }
 }
@@ -43,6 +50,7 @@ impl std::fmt::Debug for Input {
             Self::Path(path) => f.debug_tuple("Path").field(path).finish(),
             Self::Bytes(bytes) => write!(f, "Bytes({} bytes)", bytes.len()),
             Self::Reader(_) => f.write_str("Reader(..)"),
+            Self::Opened(_) => f.write_str("Opened(..)"),
         }
     }
 }
