@@ -2967,7 +2967,7 @@ fn read_encrypted_header_at(
         header.truncate(head_size);
 
         let mut block =
-            parse_decrypted_header(&header, first).map_err(|e| first_header_error(first, e))?;
+            parse_decrypted_header(&header).map_err(|e| first_header_error(first, e))?;
         block.offset = offset;
         // Parsed add_size is a widened wire u32 and fits both supported widths.
         let payload_size = block.add_size.unwrap_or(0) as usize;
@@ -3029,13 +3029,16 @@ fn first_header_error(first: bool, error: Error) -> Error {
     }
 }
 
-/// A wrong key can decrypt to a block type whose CRC is otherwise skipped.
+/// A wrong key or damage can decrypt to a block type whose CRC is otherwise skipped.
 #[cfg(feature = "encryption")]
-fn parse_decrypted_header(header: &[u8], first: bool) -> Result<BlockHeader> {
+fn parse_decrypted_header(header: &[u8]) -> Result<BlockHeader> {
     let block = parse_block_header(header, 0)?;
-    if first && !should_validate_header_crc(block.head_type) {
-        let actual = (crc32(&header[2..]) & 0xffff) as u16;
-        if actual != block.head_crc {
+    if !should_validate_header_crc(block.head_type) {
+        let crc = |covered: &[u8]| (crc32(covered) & 0xffff) as u16;
+        let actual = crc(&header[2..]);
+        // WinRAR 2.90 checksums only the first 15 bytes of a signature block.
+        let start = header.get(2..15).filter(|_| block.head_type == 0x79);
+        if actual != block.head_crc && start.map(crc) != Some(block.head_crc) {
             return Err(Error::ChecksumMismatch(crate::ChecksumDetail::Sum16 {
                 expected: block.head_crc,
                 actual,
@@ -3965,6 +3968,7 @@ pub(crate) fn parse_mapped_encrypted_block(
         return Err(Error::TooShort);
     }
     header.truncate(head_size);
+    parse_decrypted_header(&header)?;
     let (mut mapped, next) = parse_mapped_block(&header, offset, false)?;
     // The salt and the cipher padding come before the block's data.
     let shift = disk.len() - head_size;
@@ -6252,40 +6256,100 @@ mod tests {
 
     #[test]
     #[cfg(feature = "encryption")]
-    fn first_encrypted_header_checks_crc_even_where_plain_headers_skip_it() {
-        for head_type in [MARK_HEAD, 0x76] {
-            first_encrypted_header_checks_crc(head_type);
+    fn encrypted_headers_check_crc_even_where_plain_headers_skip_it() {
+        let crc = |bytes: &[u8]| (crc32(bytes) & 0xffff) as u16;
+        for head_type in [MARK_HEAD, 0x76, 0x79] {
+            let plain = legacy_auth_block(head_type, 32);
+            let whole = crc(&plain[2..]);
+            // All that WinRAR 2.90 checksums of a signature block.
+            let start = crc(&plain[2..15]);
+            for (head_crc, good) in [(whole, true), (start, head_type == 0x79), (!whole, false)] {
+                let mut block = plain.clone();
+                block[..2].copy_from_slice(&head_crc.to_le_bytes());
+                for first in [true, false] {
+                    let result = read_encrypted_block(&block, first).map(|read| read.head_type);
+                    let case = format!("{head_type:#x} {head_crc:#x} first={first}: {result:?}");
+                    match result {
+                        Ok(read) => assert!(good && read == head_type, "{case}"),
+                        Err(Error::WrongPasswordOrCorruptData) => assert!(!good && first, "{case}"),
+                        Err(Error::ChecksumMismatch(_)) => assert!(!good && !first, "{case}"),
+                        Err(_) => panic!("{case}"),
+                    }
+                }
+            }
         }
     }
 
     #[cfg(feature = "encryption")]
-    fn first_encrypted_header_checks_crc(head_type: u8) {
-        let mut plain = legacy_auth_block(head_type, 32);
-        plain[0..2].copy_from_slice(&0xbeefu16.to_le_bytes());
+    fn read_encrypted_block(plain: &[u8], first: bool) -> Result<BlockHeader> {
         let cache = KeyCache::default();
+        let mut bytes = vec![0; 8];
+        bytes.extend_from_slice(plain);
         cache
             .rar30(b"pw", Some([0; 8]))
             .unwrap()
-            .encrypt_in_place(&mut plain)
+            .encrypt_in_place(&mut bytes[8..])
             .unwrap();
-        let mut bytes = vec![0; 8];
-        bytes.extend_from_slice(&plain);
-        let options = crate::ArchiveReadOptions::new();
-        for first in [true, false] {
-            let result = read_encrypted_header_at(
-                &mut std::io::Cursor::new(&bytes),
-                bytes.len() as u64,
-                0,
-                0,
-                b"pw",
-                first,
-                &cache,
-                &mut crate::parse_budget::ParseBudget::new(options),
-            );
-            if first {
-                assert!(matches!(result, Err(Error::WrongPasswordOrCorruptData)));
-            } else {
-                assert_eq!(result.unwrap().block.head_type, head_type);
+        read_encrypted_header_at(
+            &mut std::io::Cursor::new(&bytes),
+            bytes.len() as u64,
+            0,
+            0,
+            b"pw",
+            first,
+            &cache,
+            &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
+        )
+        .map(|read| read.block)
+    }
+
+    /// Issue #1435: damage can turn an encrypted header's type into one whose
+    /// checksum plaintext headers skip.
+    #[test]
+    #[cfg(feature = "encryption")]
+    fn a_damaged_encrypted_header_is_damage_whatever_type_it_decrypts_to() {
+        let mut builder = crate::Builder::new(crate::ArchiveVersion::Rar29)
+            .store(true)
+            .password(Some(b"pw".to_vec()))
+            .header_encryption(true);
+        for name in ["one", "two", "three"] {
+            builder
+                .add_bytes(name.into(), name.repeat(9).into_bytes(), None, None)
+                .unwrap();
+        }
+        let whole = builder.to_bytes().unwrap();
+        let options = crate::ArchiveReadOptions::with_password(b"pw");
+        let archive = Archive::parse_with_options(&whole, options).unwrap();
+        let header = archive.files().nth(1).unwrap().block.offset;
+        // The second member's data, or more than the file has.
+        for (add_size, leads_on) in [(None, true), (Some(u32::MAX), false)] {
+            for head_type in [MARK_HEAD, 0x76, 0x79] {
+                let case = format!("{head_type:#x}, leads on {leads_on}");
+                let mut bytes = whole.clone();
+                crate::test_features::edit_encrypted_header(&mut bytes, header, b"pw", |block| {
+                    block[2] = head_type;
+                    if let Some(add_size) = add_size {
+                        block[7..11].copy_from_slice(&add_size.to_le_bytes());
+                    }
+                });
+
+                let strict = Archive::parse_with_options(&bytes, options).map(|_| ());
+                let strict = strict.expect_err(&case);
+                assert_eq!(strict.kind(), crate::ErrorKind::ChecksumMismatch, "{case}");
+
+                let salvage = options.with_salvage(true);
+                let salvaged = Archive::parse_with_options(&bytes, salvage)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                let names: Vec<_> = salvaged.files().map(|file| file.name.clone()).collect();
+                assert_eq!(names, [b"one"], "{case}");
+                let [damage] = salvaged.header_damage() else {
+                    panic!("{case}: {:?}", salvaged.header_damage());
+                };
+                assert_eq!(damage.offset, header as u64, "{case}");
+                assert!(
+                    matches!(damage.kind, crate::HeaderDamageKind::Unreadable { .. }),
+                    "{case}: {damage:?}"
+                );
             }
         }
     }
