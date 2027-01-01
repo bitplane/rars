@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 #[derive(Clone)]
 pub struct Archive<'a> {
     set: Arc<VolumeSet>,
-    arriving: Option<Arc<Mutex<Option<Later>>>>,
+    arriving: Option<Arc<Mutex<Option<Later<'static>>>>>,
     options: ReadOptions<'a>,
 }
 
@@ -443,7 +443,7 @@ impl<'a> Archive<'a> {
         Ok(result)
     }
 
-    fn take_arriving(&self) -> Result<Option<Later>> {
+    fn take_arriving(&self) -> Result<Option<Later<'static>>> {
         let Some(arriving) = &self.arriving else {
             return Ok(None);
         };

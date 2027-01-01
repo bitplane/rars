@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-pub(super) type Later = Box<dyn Iterator<Item = Result<Input>> + Send>;
+pub(super) type Later<'l> = Box<dyn Iterator<Item = Result<Input>> + Send + 'l>;
 
 type FindVolume = dyn Fn(usize) -> Option<Result<Input>> + Send + Sync;
 
@@ -596,7 +596,7 @@ impl VolumeSet {
     pub(super) fn walk(
         &self,
         read: ArchiveReadOptions<'_>,
-        arriving: Option<Later>,
+        arriving: Option<Later<'_>>,
         span: Option<Span>,
         open: &mut OpenOn<'_, ExtractedEntryMeta>,
         links: Links<'_>,
@@ -679,7 +679,7 @@ impl VolumeSet {
     pub(super) fn walk_chosen(
         &self,
         read: ArchiveReadOptions<'_>,
-        arriving: Option<Later>,
+        arriving: Option<Later<'_>>,
         span: Option<Span>,
         links: Links<'_>,
         selector: &mut Selector<'_>,

@@ -672,6 +672,30 @@ impl Drop for Held {
 }
 
 #[test]
+fn a_volume_looked_at_first_arrives_as_it_was_read() {
+    for set in plain_sets() {
+        let looked_at = Arc::new(AtomicUsize::new(0));
+        let volumes = set.volumes[1..].to_vec();
+        let seen = Arc::clone(&looked_at);
+        let later = volumes.into_iter().map(move |bytes| {
+            let options = ReadOptions::new().start(VolumeStart::OnlyThis);
+            let volume = Archive::open_with_options(bytes, options)?;
+            assert!(volume.is_volume());
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(volume.into_input())
+        });
+        let first = Archive::open(set.volumes[0].clone()).unwrap();
+        let archive = first.arriving(later);
+        assert_eq!(extracted(&archive).unwrap(), set.members, "{}", set.label);
+        assert_eq!(looked_at.load(Ordering::Relaxed), set.volumes.len() - 1);
+    }
+    let set = &plain_sets()[0];
+    let input = Archive::open(set.volumes[0].clone()).unwrap().into_input();
+    assert!(format!("{input:?}").starts_with("Opened"), "{input:?}");
+    assert!(Archive::open(input).unwrap().is_volume());
+}
+
+#[test]
 fn an_arriving_volume_is_dropped_once_it_is_finished_with() {
     // Members of one volume each, so that nothing keeps an earlier one.
     let mut builder = Builder::new(ArchiveVersion::Rar50)
