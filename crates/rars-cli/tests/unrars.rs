@@ -1485,6 +1485,213 @@ fn a_member_that_starts_in_a_missing_volume_is_passed_over() {
     }
 }
 
+/// A set missing a volume that holds nothing the run wants has no files to
+/// extract, as unrar says for every format, and the volume is still named.
+#[test]
+fn a_missing_volume_is_named_where_there_is_nothing_to_extract() {
+    const WARNING: &str =
+        "\nWARNING: You need to start extraction from a previous volume to unpack big.bin\n";
+    for version in [
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let dir = scratch::case("unrars-nothing-missing");
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"big.bin".to_vec(), noise(20_000), None, None)
+            .unwrap();
+        let volumes = builder.volume_size(Some(4096)).build_volumes(None).unwrap();
+        let naming = rars::volume_name::VolumeNaming::of(version);
+        let name = |index: usize| {
+            let first = match naming {
+                rars::volume_name::VolumeNaming::Part => "set.part1.rar",
+                _ => "set.rar",
+            };
+            let count = volumes.len();
+            let path = rars::volume_name::for_writing(Path::new(first), naming, index, count);
+            path.unwrap().display().to_string()
+        };
+        for (index, bytes) in volumes.iter().enumerate() {
+            if index != 0 && index != 3 {
+                fs::write(dir.join(name(index)), bytes).unwrap();
+            }
+        }
+        let missing = format!("Cannot find volume {}\n", name(3));
+        for (args, warning) in [
+            (&["t"][..], WARNING),
+            (&["x"], WARNING),
+            (&["t", "other.txt"], ""),
+        ] {
+            let case = format!("{version} {args:?}");
+            let output = unrars(&dir, &[&args[..1], &[&name(1)], &args[1..]].concat());
+            assert_eq!(output.status.code(), Some(6), "{case}");
+            assert_eq!(stderr(&output), format!("{warning}{missing}"), "{case}");
+            let text = stdout(&output);
+            assert!(
+                text.ends_with("\n\nNo files to extract\n"),
+                "{case}: {text}"
+            );
+            assert!(!text.contains("Total errors"), "{case}: {text}");
+            assert!(text.contains(&format!("archive {}", name(2))) || args[0] == "x");
+        }
+        // From the first volume too.
+        fs::write(dir.join(name(0)), &volumes[0]).unwrap();
+        let output = unrars(&dir, &["t", &name(0), "other.txt"]);
+        assert_eq!(output.status.code(), Some(6), "{version}");
+        assert_eq!(stderr(&output), missing, "{version}");
+        assert!(stdout(&output).ends_with("\n\nNo files to extract\n"));
+    }
+}
+
+/// A first volume cut short inside its only member still started it, so that
+/// fails as damaged, and the volumes it runs through are read.
+#[test]
+fn a_member_cut_short_in_the_first_volume_is_named() {
+    for (version, password) in [
+        (ArchiveVersion::Rar14, None),
+        (ArchiveVersion::Rar15, None),
+        (ArchiveVersion::Rar20, Some(&b"secret"[..])),
+        (ArchiveVersion::Rar29, None),
+        (ArchiveVersion::Rar29, Some(b"secret")),
+        (ArchiveVersion::Rar50, None),
+        (ArchiveVersion::Rar50, Some(b"secret")),
+    ] {
+        let case = format!("{version} password={}", password.is_some());
+        let dir = scratch::case("unrars-cut-first");
+        let mut builder = Builder::new(version)
+            .store(true)
+            .password(password.map(<[u8]>::to_vec));
+        builder
+            .add_bytes(b"big.bin".to_vec(), noise(20_000), None, None)
+            .unwrap();
+        let mut volumes = builder.volume_size(Some(4096)).build_volumes(None).unwrap();
+        volumes[0].truncate(2048);
+        let first = Path::new("set.part1.rar");
+        let naming = rars::volume_name::VolumeNaming::of(version);
+        for (index, bytes) in volumes.iter().enumerate() {
+            let name = rars::volume_name::for_writing(first, naming, index, volumes.len());
+            fs::write(dir.join(name.unwrap()), bytes).unwrap();
+        }
+        let line = if password.is_some() && version != ArchiveVersion::Rar50 {
+            "Checksum error in the encrypted file big.bin. Corrupt file or wrong password.\n"
+        } else {
+            "big.bin              - checksum error\n"
+        };
+        // RAR 1.4 says nothing of the cut itself.
+        let (end, total) = match version {
+            ArchiveVersion::Rar14 => ("", 1),
+            _ => ("Unexpected end of archive\n", 2),
+        };
+        for args in [&["t", "-psecret"][..], &["x", "-psecret"]] {
+            let output = unrars(&dir, &[args, &["set.part1.rar"]].concat());
+            assert_eq!(output.status.code(), Some(3), "{case} {args:?}");
+            assert_eq!(stderr(&output), format!("{line}{end}"), "{case} {args:?}");
+            let text = stdout(&output);
+            let total = format!("Total errors: {total}\n");
+            assert!(text.ends_with(&total), "{case} {args:?}: {text}");
+        }
+        // Nothing to say of a member the run doesn't want.
+        let output = unrars(&dir, &["t", "-psecret", "set.part1.rar", "other.txt"]);
+        assert!(!stderr(&output).contains("big.bin"), "{case}: {output:?}");
+    }
+}
+
+/// A member is passed over with a warning wherever it turns out that nothing
+/// read holds its start: in the volume after one with no members, or in an
+/// archive that is no volume.
+#[test]
+fn a_member_with_no_start_anywhere_is_passed_over_with_a_warning() {
+    const WARNING: &str =
+        "\nWARNING: You need to start extraction from a previous volume to unpack big.bin\n";
+    let dir = scratch::case("unrars-no-start");
+    let names = write_legacy_set(&dir, true, false, None);
+    let path = dir.join(&names[0]);
+    let first = rars::rar15_40::Archive::parse_path(&path).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    for file in first.files() {
+        // A kind of block no version knows, to be skipped with its data.
+        let header = &mut bytes[file.block.offset..];
+        change_rar4_header(header, 0x7c, file.block.flags | 0x4000);
+    }
+    fs::write(&path, bytes).unwrap();
+    let mut last = fs::read(dir.join(names.last().unwrap())).unwrap();
+    let flags = u16::from_le_bytes([last[10], last[11]]);
+    change_rar4_header(&mut last[7..], 0x73, flags & !1);
+    fs::write(dir.join("plain.rar"), last).unwrap();
+
+    for archive in ["set.rar", "plain.rar"] {
+        let output = unrars(&dir, &["x", "-y", archive, "out/"]);
+        assert_eq!(output.status.code(), Some(6), "{archive}: {output:?}");
+        assert_eq!(stderr(&output), WARNING, "{archive}");
+        assert!(stdout(&output).ends_with("Total errors: 1\n"), "{archive}");
+        assert_eq!(files_under(&dir.join("out")), ["z.txt"], "{archive}");
+        fs::remove_dir_all(dir.join("out")).unwrap();
+        let output = unrars(&dir, &["t", archive, "z.txt"]);
+        assert_eq!(output.status.code(), Some(0), "{archive}: {output:?}");
+        let output = unrars(&dir, &["t", archive, "big.bin"]);
+        assert_eq!(output.status.code(), Some(6), "{archive}: {output:?}");
+        assert_eq!(stderr(&output), WARNING, "{archive}");
+        assert!(stdout(&output).ends_with("No files to extract\n"));
+    }
+}
+
+/// unrar counts the errors of an archive that gave it nothing to do only
+/// once another archive in the run did.
+#[test]
+fn errors_where_there_is_nothing_to_extract_count_once_something_is() {
+    let dir = scratch::case("unrars-idle-errors");
+    write_set(&dir);
+    let second = fs::read(dir.join("set.part2.rar")).unwrap();
+    for entry in fs::read_dir(&*dir).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    write(&dir, "whole.rar", None);
+    fs::write(dir.join("set.part2.rar"), second).unwrap();
+    let total = |args: &[&str]| {
+        let output = unrars(&dir, args);
+        assert_eq!(output.status.code(), Some(6), "{args:?}");
+        stdout(&output).lines().last().unwrap().to_string()
+    };
+    assert_eq!(total(&["t", "*.rar", "a.txt"]), "Total errors: 2");
+    assert_eq!(total(&["t", "*.rar"]), "Total errors: 3");
+    assert_eq!(total(&["t", "*.rar", "none"]), "No files to extract");
+}
+
+/// A RAR 3 or 4 set named by parts goes on by parts from any volume, though
+/// only its first is marked as one.
+#[test]
+fn a_part_named_rar4_set_goes_on_from_a_later_volume() {
+    let dir = scratch::case("unrars-rar4-parts");
+    let names = write_legacy_set(&dir, true, false, None);
+    let part = |index: usize| format!("new.part{:02}.rar", index + 1);
+    for (index, name) in names.iter().enumerate() {
+        let mut bytes = fs::read(dir.join(name)).unwrap();
+        // New numbering, and the first volume.
+        add_rar4_main_flags(&mut bytes, if index == 0 { 0x110 } else { 0x10 });
+        fs::write(dir.join(part(index)), bytes).unwrap();
+    }
+    let last = names.len() - 1;
+    let output = unrars(&dir, &["t", &part(2)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).contains(&format!("Testing archive {}\n\n...", part(last))));
+
+    fs::remove_file(dir.join(part(0))).unwrap();
+    let output = unrars(&dir, &["x", &part(1), "out/"]);
+    assert_eq!(output.status.code(), Some(6), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("Cannot find volume"));
+    assert_eq!(files_under(&dir.join("out")), ["z.txt"]);
+    let listed = stdout(&unrars(&dir, &["l", "-v", &part(1)]));
+    assert_eq!(listed.matches("Archive: ").count(), last, "{listed}");
+
+    fs::remove_file(dir.join(part(last))).unwrap();
+    let errors = stderr(&unrars(&dir, &["t", &part(1)]));
+    let missing = format!("Cannot find volume {}\n", part(last));
+    assert!(errors.ends_with(&missing), "{errors}");
+}
+
 /// Issue #566: `l -v` lists each volume in turn, then a grand total, and
 /// the Details line gives the volume's number.
 #[test]
@@ -2786,12 +2993,16 @@ fn details_note_an_sfx() {
 /// Sets `flags` in the main header of a RAR 1.5-4 archive that starts at
 /// offset 0, and the header's CRC to match.
 fn add_rar4_main_flags(archive: &mut [u8], flags: u16) {
-    let main = &mut archive[7..];
-    let old = u16::from_le_bytes([main[3], main[4]]);
-    main[3..5].copy_from_slice(&(old | flags).to_le_bytes());
-    let size = usize::from(u16::from_le_bytes([main[5], main[6]]));
-    let crc = rars::crc32::crc32(&main[2..size]) as u16;
-    main[..2].copy_from_slice(&crc.to_le_bytes());
+    let old = u16::from_le_bytes([archive[10], archive[11]]);
+    change_rar4_header(&mut archive[7..], 0x73, old | flags);
+}
+
+fn change_rar4_header(header: &mut [u8], kind: u8, flags: u16) {
+    header[2] = kind;
+    header[3..5].copy_from_slice(&flags.to_le_bytes());
+    let size = usize::from(u16::from_le_bytes([header[5], header[6]]));
+    let crc = rars::crc32::crc32(&header[2..size]) as u16;
+    header[..2].copy_from_slice(&crc.to_le_bytes());
 }
 
 /// Issue #983: RAR 1.5-4 keeps the main header in the clear, so a listing

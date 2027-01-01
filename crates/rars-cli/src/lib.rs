@@ -162,7 +162,7 @@ fn cmd_info(args: InfoArgs) -> CliResult<()> {
             say!(
                 "{name}: {:?} at offset {}",
                 archive.family(),
-                archive.start_volume().sfx_offset()
+                archive.sfx_offset()
             );
         } else {
             print_terse_header(name, &archive);
@@ -194,7 +194,7 @@ fn print_terse_header(path: &str, archive: &Archive<'_>) {
         rars::ArchiveFamily::Rar50Plus => "RAR 5.0+",
         _ => "unknown",
     };
-    match archive.start_volume().sfx_offset() {
+    match archive.sfx_offset() {
         0 => say!("{path}: {label}"),
         offset => say!("{path}: {label} (SFX, payload at offset {offset})"),
     }

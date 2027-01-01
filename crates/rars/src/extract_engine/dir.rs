@@ -126,7 +126,9 @@ impl<'a> DirExtraction<'a> {
 
     /// See [`ExtractEngine::mark_of_the_web`].
     pub fn mark_of_the_web(&mut self, archive: &crate::ParsedFile, policy: crate::MarkOfTheWeb) {
-        self.engine.mark_of_the_web(archive, policy);
+        if let Some(path) = archive.file_source_path() {
+            self.engine.mark_of_the_web(path, policy);
+        }
     }
 
     /// See [`ExtractEngine::fail_refused_names_alone`]. For a run with a member error handler.

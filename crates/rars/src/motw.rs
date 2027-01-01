@@ -55,14 +55,13 @@ pub(crate) struct Zone {
     content: Vec<u8>,
 }
 
-/// The stream an extraction should stamp, read from the file `archive` reads
-/// for `policy`; `None` when the platform has no stream or the archive was
-/// read from memory or a reader, and when the policy wants none.
-pub(crate) fn source_zone(archive: &crate::ParsedFile, policy: MarkOfTheWeb) -> Option<Zone> {
+/// The stream an extraction should stamp, read from the archive at `path` for
+/// `policy`; `None` when the platform or the file has no stream, and when the
+/// policy wants none.
+pub(crate) fn source_zone(path: &Path, policy: MarkOfTheWeb) -> Option<Zone> {
     if policy == MarkOfTheWeb::Off {
         return None;
     }
-    let path = archive.file_source_path()?;
     read_zone(path, policy)
 }
 
