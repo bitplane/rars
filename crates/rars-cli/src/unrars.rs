@@ -858,7 +858,7 @@ fn run_archive(
     // first volume; one that starts with a whole member is read from there,
     // both as unrar does.
     if !listing && archive.is_volume() && cut_start(&archive).is_some() {
-        if let Some(first) = rars::volume_name::find_first(&path) {
+        if let Some(first) = archive.first_volume_from(&path) {
             match open_archive(out, &first, opener, may_ask) {
                 Err(StdinClosed) => return tally.abort(out, "\n\n"),
                 Ok(Ok(first_archive)) if first_archive.is_first_volume() != Some(false) => {

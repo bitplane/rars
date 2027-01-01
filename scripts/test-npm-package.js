@@ -806,6 +806,14 @@ await check("Node path input and atomic file output work", async () => {
     await assert.rejects(RarArchive.open(paths[1]),
       (error) => error instanceof RarError && error.details.path === start && error.message.includes(start));
     await writeFile(start, startBytes);
+    // Renamed to plain numbers, the volumes follow each other by those.
+    const numbered = paths.map((_, index) => path.join(directory, `x_${index + 1}.rar`));
+    for (const [index, part] of paths.entries()) await writeFile(numbered[index], await readFile(part));
+    for (const part of numbered) {
+      const whole = await RarArchive.open(part);
+      assert.deepEqual(whole.volumePaths, numbered);
+      whole.close();
+    }
     const legacy = await new RarWriter({ version: "rar29", level: 0, volumeSize: 64 * 1024 })
       .add("large.bin", new Uint8Array(180000).fill(9)).writeTo(path.join(directory, "old.rar"));
     assert.deepEqual(legacy.map((file) => path.basename(file)), ["old.rar", "old.r00", "old.r01"]);

@@ -739,7 +739,8 @@ fn go_back(session: &mut ReadSession<'_>, given: &ParsedFile) -> Result<Option<P
     if !given.starts_late(given.file_source_path()) {
         return Ok(None);
     }
-    let Some(path) = given.file_source_path().and_then(volume_name::find_first) else {
+    let path = given.file_source_path();
+    let Some(path) = path.and_then(|path| given.first_volume_from(path)) else {
         return Ok(None);
     };
     let first = session

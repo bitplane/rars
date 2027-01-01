@@ -334,6 +334,81 @@ pub fn part_style(first: &Path, index: usize, width: usize) -> Option<PathBuf> {
     Some(first.with_file_name(name))
 }
 
+/// Counts up the number in `path`, for a set that its headers say is named by parts.
+pub(crate) fn count_on(path: &Path, index: usize) -> Option<PathBuf> {
+    renumbered(path, number_in(path)?.checked_add(index)?)
+}
+
+/// [`find_first`] for a set that [`count_on`] names, which only its headers can tell.
+#[doc(hidden)]
+pub fn find_first_counted(volume: &Path) -> Option<PathBuf> {
+    first_counted(volume, |path| {
+        let other_program = parse(path).is_some_and(|name| name.self_extracting)
+            && !crate::detect::find_archive_start_in_file(path).is_ok_and(|start| start.is_some());
+        path.is_file() && !other_program
+    })
+}
+
+/// [`find_first_among`] for a set that [`count_on`] names.
+pub(crate) fn find_first_counted_among(volume: &Path, files: &[OsString]) -> Option<PathBuf> {
+    first_counted(volume, |path| {
+        files
+            .iter()
+            .any(|file| Some(file.as_os_str()) == path.file_name())
+    })
+}
+
+fn first_counted(volume: &Path, there: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let own = number_in(volume).filter(|&own| own > 1)?;
+    let plain = renumbered(volume, 1)?;
+    let self_extracting = ["exe", "sfx"].map(|extension| plain.with_extension(extension));
+    let first = std::iter::once(plain)
+        .chain(self_extracting)
+        .find(|first| there(first) && count_on(first, own - 1).as_deref() == Some(volume))?;
+    (1..own - 1)
+        .all(|index| count_on(&first, index).is_some_and(|between| there(&between)))
+        .then_some(first)
+}
+
+fn number_in(path: &Path) -> Option<usize> {
+    let name = crate::filename::native_bytes(path.file_name()?).ok()?;
+    std::str::from_utf8(&name[counted_digits(name)?])
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn renumbered(path: &Path, number: usize) -> Option<PathBuf> {
+    let name = crate::filename::native_bytes(path.file_name()?).ok()?;
+    let digits = counted_digits(name)?;
+    let (before, after) = (&name[..digits.start], &name[digits.end..]);
+    // Only a first volume is self-extracting, or goes without an extension.
+    let (after, extension) = match after.len().checked_sub(4) {
+        Some(at) if is_sfx_extension(&after[at..]) => (&after[..at], ".rar"),
+        _ if !name.contains(&b'.') => (after, ".rar"),
+        _ => (after, ""),
+    };
+    let number = format!("{number:0width$}", width = digits.len());
+    let renamed = [before, number.as_bytes(), after, extension.as_bytes()].concat();
+    Some(path.with_file_name(crate::filename::native_string(&renamed).ok()?))
+}
+
+/// The last number, or the one before it where both follow the same dot.
+fn counted_digits(name: &[u8]) -> Option<std::ops::Range<usize>> {
+    let number_before = |end: usize| {
+        let last = name[..end].iter().rposition(u8::is_ascii_digit)?;
+        let digits = name[..=last]
+            .iter()
+            .rev()
+            .take_while(|byte| byte.is_ascii_digit());
+        Some(last + 1 - digits.count()..last + 1)
+    };
+    let last = number_before(name.len())?;
+    let dot = name[..last.start].iter().rposition(|&byte| byte == b'.');
+    let before = dot.and_then(|dot| number_before(last.start).filter(|digits| digits.start > dot));
+    Some(before.unwrap_or(last))
+}
+
 /// The first and last volumes missing between two of a set, which a self-extracting first volume
 /// is part of. `None` when `after` follows on, or their names are not of one set.
 #[doc(hidden)]
@@ -454,6 +529,69 @@ mod tests {
                 old_style(Path::new(input), 1).as_deref(),
                 Some(Path::new(expected))
             );
+        }
+    }
+
+    #[test]
+    fn a_number_in_a_name_counts_up_as_rar_counts_it() {
+        for (name, index, expected) in [
+            ("x_1.rar", 1, "x_2.rar"),
+            ("x_9.rar", 2, "x_11.rar"),
+            ("x_09.rar", 1, "x_10.rar"),
+            ("x_1.RAR", 1, "x_2.RAR"),
+            ("x_1.cbr", 1, "x_2.cbr"),
+            ("x_1.exe", 1, "x_2.rar"),
+            ("x_1", 1, "x_2.rar"),
+            ("x.001", 1, "x.002"),
+            ("x_1.001", 1, "x_1.002"),
+            ("x.part0.rar", 1, "x.part1.rar"),
+            ("X.PART4.RAR", 1, "X.PART5.RAR"),
+            ("x.part1.exe", 1, "x.part2.rar"),
+            ("2020.movie.rar", 1, "2021.movie.rar"),
+            ("s01e02_x264.rar", 1, "s01e02_x265.rar"),
+            ("x3of4.rar", 1, "x3of5.rar"),
+            ("9.rar", 1, "10.rar"),
+            ("x1a2b3.rar", 1, "x1a2b4.rar"),
+            // After a dot, the last number but one.
+            ("x.1a2b3.rar", 1, "x.1a3b3.rar"),
+            ("x.1a2b3c4.rar", 1, "x.1a2b4c4.rar"),
+            ("x.1.2.rar", 1, "x.1.3.rar"),
+            ("m.part1of6.x.rar", 1, "m.part2of6.x.rar"),
+            ("show.s01e02.web.rar", 1, "show.s02e02.web.rar"),
+            ("x_1.a1b2", 1, "x_1.a2b2"),
+            ("x.3of4.rar", 1, "x.4of4.rar"),
+            ("a7.part1_3.rar", 1, "a7.part2_3.rar"),
+            ("x.part1.3.rar", 1, "x.part1.4.rar"),
+            ("a7.part_3.rar", 1, "a7.part_4.rar"),
+        ] {
+            let next = count_on(&Path::new("d1").join(name), index);
+            assert_eq!(next, Some(Path::new("d1").join(expected)), "{name}");
+        }
+        assert_eq!(count_on(Path::new("d1/x.rar"), 1), None);
+        let past = Path::new("99999999999999999999999.rar");
+        assert_eq!(count_on(past, 1), None);
+    }
+
+    #[test]
+    fn a_numbered_set_goes_back_to_number_one_through_every_volume() {
+        for (volume, there, expected) in [
+            ("x_3.rar", &["x_1.rar", "x_2.rar"][..], Some("x_1.rar")),
+            ("x_03.rar", &["x_01.rar", "x_02.rar"], Some("x_01.rar")),
+            ("x.003", &["x.001", "x.002"], Some("x.001")),
+            ("x_3.rar", &["x_1.exe", "x_2.rar"], Some("x_1.exe")),
+            ("x_2.rar", &["x_0.rar", "x_1.rar"], Some("x_1.rar")),
+            ("x.003", &["x.exe", "x.002"], None),
+            ("x_3.rar", &["x_1.rar"], None),
+            ("x_03.rar", &["x_1.rar", "x_02.rar"], None),
+            ("x_11.rar", &["x_09.rar", "x_10.rar"], None),
+            ("x_1.rar", &["x_0.rar"], None),
+            ("x_0.rar", &["x_1.rar"], None),
+            ("x.rar", &["x_1.rar"], None),
+        ] {
+            let found = first_counted(Path::new(volume), |path| {
+                there.iter().any(|name| path == Path::new(name))
+            });
+            assert_eq!(found.as_deref(), expected.map(Path::new), "{volume}");
         }
     }
 

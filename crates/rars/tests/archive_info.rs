@@ -439,3 +439,47 @@ fn a_set_goes_on_from_a_number_in_upper_case() {
     let name = next.file_name().unwrap();
     assert!(name.eq_ignore_ascii_case("movie.part5.rar"), "{name:?}");
 }
+
+// Each volume of a set renamed so that only a number in its name tells them apart.
+#[test]
+fn a_set_named_by_plain_numbers_is_read_from_any_of_its_volumes() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let set = set(version, true, false);
+        let dir = scratch::case("archive-plain-numbers");
+        let name = |index: usize| dir.join(format!("x_{:02}.rar", index + 1));
+        for (index, bytes) in set.volumes.iter().enumerate() {
+            std::fs::write(name(index), bytes).unwrap();
+        }
+        let first = Archive::open(name(0)).unwrap();
+        if version == ArchiveVersion::Rar29 {
+            // Old-style sets aren't named so, whatever the number.
+            assert_eq!(first.volume_path(1), Some(dir.join("x_01.r00")));
+            continue;
+        }
+        let paths: Vec<_> = (0..set.volumes.len()).map(name).collect();
+        for path in &paths {
+            let archive = Archive::open(path).unwrap();
+            assert_eq!(archive.volume_paths(), paths);
+            assert_eq!(archive.members().unwrap().len(), set.members.len());
+            archive.test().unwrap();
+        }
+        std::fs::remove_file(&paths[1]).unwrap();
+        let cut = Archive::open(&paths[2]).unwrap();
+        assert_eq!(cut.volume_path(0).as_ref(), Some(&paths[2]));
+        assert_eq!(cut.volume_path(1).as_ref(), Some(&paths[3]));
+    }
+}
+
+#[test]
+fn a_set_named_by_parts_keeps_to_old_style_names_it_was_given() {
+    let set = set(ArchiveVersion::Rar50, true, false);
+    let dir = scratch::case("archive-parts-past-r99");
+    for (index, bytes) in set.volumes[1..].iter().enumerate() {
+        let name = rars::volume_name::old_style(&dir.join("m.rar"), index + 100).unwrap();
+        std::fs::write(name, bytes).unwrap();
+    }
+    let here = ReadOptions::new().start(VolumeStart::Here);
+    let archive = Archive::open_with_options(dir.join("m.r99"), here).unwrap();
+    assert_eq!(archive.volume_path(1), Some(dir.join("m.s00")));
+    assert_eq!(archive.volume_paths().len(), set.volumes.len() - 1);
+}

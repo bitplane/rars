@@ -2586,7 +2586,9 @@ fn raise_unopened(py: Python<'_>, error: rars_rs::Error, given: Option<&Path>) -
         return map_open_error(error);
     };
     let error = map_open_error(*source);
-    let Some(path) = given.and_then(rars_rs::volume_name::find_first) else {
+    use rars_rs::volume_name::{find_first, find_first_counted};
+    let first = given.and_then(|path| find_first(path).or_else(|| find_first_counted(path)));
+    let Some(path) = first else {
         return error;
     };
     let error = if error.is_instance_of::<Error>(py) {
