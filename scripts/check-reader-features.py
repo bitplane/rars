@@ -35,7 +35,8 @@ def main():
         env.setdefault(key, value)
     manifest = "scripts/reader-consumer/Cargo.toml"
     common = ["--offline", "--locked"]
-    consumer = ["--manifest-path", manifest, "--target-dir", "target/reader-consumer-check"]
+    target = Path(env.get("CARGO_TARGET_DIR", "target")) / "reader-consumer-check"
+    consumer = ["--manifest-path", manifest, "--target-dir", str(target)]
     for combination in combinations:
         name = "-".join(combination) or "none"
         flags = ["--features", ",".join(combination)] if combination else []
