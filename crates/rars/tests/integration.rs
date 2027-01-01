@@ -27,6 +27,7 @@ mod vint;
 mod volume_size;
 
 mod archive_extract;
+mod archive_info;
 mod archive_sets;
 mod builder_directories;
 mod builder_file_comments;

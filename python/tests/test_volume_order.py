@@ -1,3 +1,4 @@
+import io
 import random
 
 import pytest
@@ -72,7 +73,7 @@ def test_listing_checks_order_where_no_member_is_split(tmp_path):
         builder.add_bytes(bytes([index]) * 3989, f"m{index}")
     paths = builder.write(tmp_path / "set.part1.rar")
     for path in paths:
-        with rars.RarFile(path, first_volume_only=True) as volume:
+        with rars.RarFile(path, start="only_this") as volume:
             assert not any(info.is_split_before or info.is_split_after for info in volume.infolist())
     with rars.RarFile(paths[0], volumes=swapped(paths)) as archive:
         with pytest.raises(rars.VolumeOrderError) as raised:
@@ -108,3 +109,38 @@ def test_volumes_recording_no_number_still_fail_on_their_checksums(tmp_path):
     with rars.RarFile(paths[0]) as archive:
         with pytest.raises(rars.ChecksumError):
             archive.testrar(volumes=swapped(paths))
+
+
+@pytest.mark.parametrize(
+    "volumes, options",
+    [
+        (list, {"progress": lambda event: None}),
+        (iter, {"options": rars.ReadOptions(legacy_name_encoding="detect")}),
+        (list, {}),
+    ],
+)
+def test_a_volume_that_cannot_be_read_is_not_taken_for_the_one_after_it(tmp_path, volumes, options):
+    paths = write_set(tmp_path, "rar50")
+    paths[2].write_bytes(b"not a volume")
+    with rars.RarFile(paths[0]) as archive:
+        with pytest.raises(rars.UnsupportedRarFeature, match="in volume 3: unsupported"):
+            archive.testrar(volumes=volumes(paths[1:]), **options)
+
+
+def test_a_list_of_streams_is_read_once_and_knows_its_total(tmp_path):
+    class Stream(io.RawIOBase):
+        def __init__(self, data):
+            self.inner = io.BytesIO(data)
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            return self.inner.readinto(buffer)
+
+    paths = write_set(tmp_path, "rar50")
+    events = []
+    with rars.RarFile(paths[0]) as archive:
+        later = [Stream(path.read_bytes()) for path in paths[1:]]
+        assert archive.read("large.bin", volumes=later, progress=events.append) == PAYLOAD
+    assert {event.total for event in events} == {len(PAYLOAD)}

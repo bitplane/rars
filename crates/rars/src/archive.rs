@@ -1,7 +1,9 @@
 mod extract;
+mod info;
 mod input;
 mod options;
 mod set;
+mod views;
 
 pub use input::{Input, ReadSeek, Source};
 pub use options::{ReadOptions, VolumeStart};
@@ -25,7 +27,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// looked for when a call first needs them, by name beside a volume opened
 /// from a path. So listing a set can fail, and can succeed later once a
 /// volume that was missing is there. A set that has been listed stays as it
-/// was, and volumes that turn up afterwards need it to be opened again.
+/// was, and volumes that turn up or are repaired afterwards need it to be
+/// opened again.
 ///
 /// ```no_run
 /// use rars::{Archive, ReadOptions};
@@ -220,8 +223,8 @@ impl<'a> Archive<'a> {
     /// [error handler](ReadOptions::on_member_error) isn't asked.
     pub fn open_member(&self, member: &ArchiveMember) -> Result<MemberReader> {
         self.check_readable(member)?;
-        self.set.check_history()?;
         let read = self.options.as_read();
+        self.set.check_history(read)?;
         let arriving = self.take_arriving()?;
         let split = member.meta.is_split_before || member.runs_on();
         let needs_set = self.set.is_set()

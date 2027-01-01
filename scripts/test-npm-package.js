@@ -7,6 +7,7 @@ import "./test-npm-browser.mjs";
 import "./test-npm-node.mjs";
 import "./test-npm-local-times.mjs";
 import "./test-npm-salvage.mjs";
+import "./test-npm-volume-start.mjs";
 import "./test-npm-extract-modes.mjs";
 import "./test-npm-extract-behaviour.mjs";
 import "./test-npm-extract-stopped.mjs";
@@ -778,15 +779,13 @@ await check("Node path input and atomic file output work", async () => {
       assert.equal((await whole.entries[0].bytes()).length, 180000);
       whole.close();
     }
-    const alone = await RarArchive.open(paths[1], { firstVolumeOnly: true });
+    const alone = await RarArchive.open(paths[1], { start: "only_this" });
     assert.deepEqual(alone.volumePaths, [paths[1]]);
     assert.equal(alone.volumeIndex, 1);
     alone.close();
-    const firstAlone = await RarArchive.open(paths[0], { firstVolumeOnly: true });
+    const firstAlone = await RarArchive.open(paths[0], { start: "only_this" });
     assert.deepEqual(firstAlone.volumePaths, [paths[0]]);
     firstAlone.close();
-    await assert.rejects(RarArchive.open(paths[1], { firstVolumeOnly: "yes" }),
-      (error) => error instanceof RarError && error.code === "INVALID_OPTION");
     // A self-extracting first volume counts only if it is one.
     const [start, ...rest] = paths;
     const stub = start.replace(/\.rar$/, ".exe");

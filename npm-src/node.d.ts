@@ -9,19 +9,9 @@ export type NodeRarInput = RarInput | string | URL;
 export type VolumeSource = Iterable<NodeRarInput> | AsyncIterable<NodeRarInput>;
 export type NodePath = string | URL;
 
-/** Options for `RarArchive.open()` in Node. */
-export interface NodeOpenOptions extends OpenOptions {
-  /** Read just the file given, whichever volume of a set it is, rather than the set it is in. */
-  firstVolumeOnly?: boolean;
-}
-
 export class RarArchive {
-  /**
-   * The path of any volume of a set opens the whole set. A later volume's goes back to the first,
-   * as long as it and every volume between them are beside it, and the volumes after it are found
-   * by name until one is missing. `firstVolumeOnly` opens the one file.
-   */
-  static open(input: NodeRarInput | readonly NodeRarInput[], options?: NodeOpenOptions): Promise<RarArchive>;
+  /** The path of any volume of a set opens the whole set, unless `start` says otherwise. */
+  static open(input: NodeRarInput | readonly NodeRarInput[], options?: OpenOptions): Promise<RarArchive>;
   readonly entries: readonly import("./base.js").RarEntry[];
   /** Resolved source encoding for legacy names, or null when raw bytes are used. */
   readonly legacyNameEncoding: string | null;
@@ -47,7 +37,7 @@ export class RarArchive {
   readonly truncation?: import("./base.js").Truncation;
   /** The damaged headers `salvage` read past, in file order; always empty without it. */
   readonly headerDamage: readonly import("./base.js").HeaderDamage[];
-  /** The split members `salvage` left out of a volume set, in archive order. */
+  /** The split members `salvage` or `start: "here"` left out of a volume set, in archive order. */
   readonly incompleteMembers: readonly import("./base.js").IncompleteMember[];
   get(name: RarName): import("./base.js").RarEntry | undefined;
   getAll(name: RarName): readonly import("./base.js").RarEntry[];
@@ -154,7 +144,7 @@ export class RarWriter {
 export function checkPassword(
   input: NodeRarInput,
   candidates: Iterable<string | Uint8Array>,
-  options?: OpenOptions & { allowTruncated?: boolean },
+  options?: Omit<OpenOptions, "start"> & { allowTruncated?: boolean },
 ): Promise<import("./base.js").PasswordCheck<RarArchive>>;
 /** Whether the input starts with a RAR signature; an unreadable path is not RAR. */
 export function isRarFile(input: NodeRarInput): Promise<boolean>;

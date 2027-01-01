@@ -135,7 +135,7 @@ def test_a_later_member_reads_only_as_far_as_it_ends(tmp_path):
         for index, path in enumerate(paths)
         if any(
             info.filename == "after.bin" and not info.is_split_after
-            for info in rars.RarFile(path, first_volume_only=True).infolist()
+            for info in rars.RarFile(path, start="only_this").infolist()
         )
     )
     assert after.volume_index < ends < len(paths) - 1
@@ -189,13 +189,44 @@ def test_a_missing_middle_volume_is_named_by_the_listing(tmp_path):
             archive.read("tail.bin")
 
 
-def test_first_volume_only_lists_just_the_first_volume(tmp_path):
+def test_only_this_reads_just_the_volume_given(tmp_path):
     paths = write_set(tmp_path)
-    with rars.RarFile(paths[0], first_volume_only=True) as archive:
+    with rars.RarFile(paths[0], start="only_this") as archive:
         assert archive.namelist() == ["head.txt", "large.bin"]
-        assert archive.read("large.bin") == MEMBERS["large.bin"]
-        with pytest.raises(KeyError, match="first_volume_only"):
+        assert archive.volume_paths() == [paths[0]]
+        assert archive.read("head.txt") == MEMBERS["head.txt"]
+        with pytest.raises(KeyError, match="only_this"):
             archive.read("after.bin")
+        # The next volume is there, and isn't looked at.
+        for read in [
+            lambda: archive.read("large.bin"),
+            lambda: archive.extract("large.bin", tmp_path / "one"),
+            archive.testrar,
+            lambda: archive.extractall(tmp_path / "all"),
+        ]:
+            with pytest.raises(rars.MissingVolume, match="only_this") as raised:
+                read()
+            assert raised.value.volume_index == 1
+            assert raised.value.path is None
+        assert raised.value.written == [tmp_path / "all" / "head.txt"]
+
+
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_only_this_takes_no_other_volumes(tmp_path, as_bytes):
+    paths = write_set(tmp_path)
+    first = paths[0].read_bytes() if as_bytes else paths[0]
+    with pytest.raises(ValueError, match="only_this"):
+        rars.RarFile(first, start="only_this", volumes=paths[1:])
+    with rars.RarFile(first, start="only_this") as archive:
+        for call in [
+            lambda: archive.testrar(volumes=paths[1:]),
+            lambda: archive.read("large.bin", volumes=paths[1:]),
+            lambda: archive.read("head.txt", volumes=paths[1:]),
+            lambda: archive.extractall(tmp_path / "out", volumes=iter(paths[1:])),
+        ]:
+            with pytest.raises(ValueError, match="only_this"):
+                call()
+    assert not (tmp_path / "out").exists()
 
 
 def test_a_set_opened_from_bytes_lists_only_its_first_volume(tmp_path):
@@ -229,7 +260,7 @@ def test_listing_never_reads_packed_data(tmp_path):
     middles = [
         path
         for path in paths[1:]
-        if all(i.is_split_before and i.is_split_after for i in rars.RarFile(path, first_volume_only=True).infolist())
+        if all(i.is_split_before and i.is_split_after for i in rars.RarFile(path, start="only_this").infolist())
     ]
     assert len(middles) > 3
     for path in middles:

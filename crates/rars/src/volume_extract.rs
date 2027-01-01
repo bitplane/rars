@@ -471,6 +471,10 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         }
     }
 
+    fn needs_more(&self) -> bool {
+        self.rules.needs_last && !self.rules.alone && !self.selection_finished()
+    }
+
     /// The error for a member that continues past the volumes there are.
     pub(crate) fn missing_next(&self) -> crate::Error {
         crate::Error::InVolume {
@@ -706,6 +710,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
             volume = last;
             continue;
         }
+        let missing = feed.missing_next();
         match feed.after(volume.volume_end())? {
             Some(next) => {
                 // A member that failed may go on past others in its volume.
@@ -716,8 +721,10 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                 };
                 volume = next;
             }
-            None if feed.rules.wants_all && !feed.selection_finished() => {
-                return Err(feed.missing_next());
+            None if feed.rules.wants_all && !feed.selection_finished() => return Err(missing),
+            // Older volumes don't say that another follows, so only the member shows it.
+            None if goes_on && feed.needs_more() && volume.first_header().is_some() => {
+                return Err(missing);
             }
             None => break,
         }

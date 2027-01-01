@@ -15,6 +15,7 @@ STORED = Path(__file__).resolve().parents[2] / "crates/rars/tests/fixtures/rar50
         (rars.VolumeNaming.PART, "part"),
         (rars.AttributeKind.UNIX, "unix"),
         (rars.ProgressPhase.EXTRACTING, "extracting"),
+        (rars.VolumeStart.ONLY_THIS, "only_this"),
     ],
 )
 def test_members_stand_in_for_the_strings_they_replace(member, value):

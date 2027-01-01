@@ -110,7 +110,7 @@ async function openFirstVolume(wasm, source, password, platform, options) {
   const archive = new wasm.RarFile(await platform.readFile(source.path), password, options);
   let first;
   try {
-    if (archive.isVolume && archive.isFirstVolume !== true) {
+    if (archive.startsLate(platform.baseName(source.path))) {
       first = await firstVolume(wasm, archive, source, password, platform, options);
     }
   } catch (error) {
@@ -152,13 +152,15 @@ async function firstVolume(wasm, archive, source, password, platform, options) {
 // core gives them, as Python and the CLI do, and stops at the first that isn't there, which
 // it returns as `notFound` so a missing volume can be named.
 async function discoverVolumes(wasm, given, password, platform, options) {
-  const { archive: first, source } = await openFirstVolume(wasm, given, password, platform, options);
+  const fromHere = options.start === "here";
+  const { archive: first, source } = fromHere
+    ? { archive: new wasm.RarFile(await platform.readFile(given.path), password, options), source: given }
+    : await openFirstVolume(wasm, given, password, platform, options);
   try {
-    // Undefined when the headers can't tell, as in RAR 1.3 to 2.0 sets.
-    if (!first.isVolume || first.isFirstVolume === false) return { sources: [source] };
+    const name = platform.baseName(source.path);
+    if (!first.isVolume || (first.startsLate(name) && !fromHere)) return { sources: [source] };
     const found = [source];
     const seen = new Set([source.path]);
-    const name = platform.baseName(source.path);
     for (let index = 1; ; index++) {
       const next = first.volumeName(name, index);
       if (next === undefined) break;
@@ -353,7 +355,7 @@ export function startWorker(port, wasm, platform) {
       if (operation === "open" || operation === "read" || operation === "readMany"
           || operation === "test" || operation === "readComment" || operation === "readMemberComment"
           || operation === "extract" || operation === "readLink") {
-        if (operation === "open" && !payload.firstVolumeOnly
+        if (operation === "open" && payload.readOptions.start !== "only_this"
             && payload.sources.length === 1 && payload.sources[0]?.kind === "path") {
           ({ sources: payload.sources, notFound } = await discoverVolumes(
             wasm, payload.sources[0], payload.password, platform, payload.readOptions));

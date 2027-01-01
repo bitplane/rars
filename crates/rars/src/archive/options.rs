@@ -76,6 +76,8 @@ impl<'a> ReadOptions<'a> {
     /// byte decoded before its error. Members that a missing volume cuts are
     /// left out, and listed by
     /// [`Archive::incomplete_members`](crate::Archive::incomplete_members).
+    /// The other members of a solid set whose start is missing are decoded
+    /// without the history they need, rather than refused.
     ///
     /// What it does for headers and missing volumes is settled when the archive
     /// is opened. Changing it for one call changes only how members decode.
@@ -212,7 +214,9 @@ impl<'a> ReadOptions<'a> {
         self
     }
 
-    pub(super) fn as_read(&self) -> ArchiveReadOptions<'_> {
+    /// For what takes [`ArchiveReadOptions`].
+    #[doc(hidden)]
+    pub fn as_read(&self) -> ArchiveReadOptions<'_> {
         ArchiveReadOptions {
             password: self.password.as_deref(),
             cancellation: self.cancellation.as_ref(),

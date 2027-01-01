@@ -28,7 +28,8 @@ const LIMIT_OPTIONS = Object.freeze([
 
 const CALL_OPTIONS = Object.freeze(["signal", "onProgress"]);
 const OPERATION_OPTIONS = Object.freeze([...CALL_OPTIONS, "password"]);
-// `salvage` belongs to open(), but a call may repeat the archive's own setting.
+// `salvage` belongs to open(), but a call may repeat the archive's own setting. `start` is open()'s
+// alone, though every call sends it, since the engine opens the archive again for each.
 const READ_OPTIONS = Object.freeze([
   ...OPERATION_OPTIONS, ...LIMIT_OPTIONS, "legacyNameEncoding", "allowRar3VmPrograms", "salvage",
 ]);
@@ -41,7 +42,7 @@ const EXTRACT_ALL_OPTIONS = Object.freeze([
   ...EXTRACT_ENTRY_OPTIONS, "members", "volumes",
 ]);
 const TEST_OPTIONS = Object.freeze([...READ_MEMBERS_OPTIONS, "volumes"]);
-const OPEN_OPTIONS = Object.freeze([...READ_OPTIONS, "firstVolumeOnly"]);
+const OPEN_OPTIONS = Object.freeze([...READ_OPTIONS, "start"]);
 const FROM_ARCHIVE_OPTIONS = Object.freeze([...READ_OPTIONS, "preserve", "maxStagedBytes"]);
 const WRITE_TO_OPTIONS = Object.freeze([...OPERATION_OPTIONS, "overwrite"]);
 const CHECK_PASSWORD_OPTIONS = Object.freeze([...READ_OPTIONS, "allowTruncated"]);
@@ -63,12 +64,12 @@ export function createApi(runtime) {
   }
 
   /** A call's options, refusing any whose name isn't one of `known`. */
-  function operationOptions(options, known) {
+  function operationOptions(options, known, renamed) {
     if (options == null) return {};
     if (typeof options !== "object") {
       throw new TypeError("operation options must be an object");
     }
-    refuseUnknown(options, known, "operation");
+    refuseUnknown(options, known, "operation", renamed);
     return options;
   }
 
@@ -104,6 +105,12 @@ export function createApi(runtime) {
         throw new RarError("INVALID_OPTION", "salvage must be a boolean");
       }
       limits.salvage = options.salvage;
+    }
+    if (options.start != null) {
+      if (options.start !== "set" && options.start !== "here" && options.start !== "only_this") {
+        throw new RarError("INVALID_OPTION", 'start must be "set", "here" or "only_this"');
+      }
+      limits.start = options.start;
     }
     return limits;
   }
@@ -191,20 +198,19 @@ export function createApi(runtime) {
     }
 
     static async open(input, options) {
-      const operation = operationOptions(options, OPEN_OPTIONS);
-      const { firstVolumeOnly } = operation;
-      if (firstVolumeOnly != null && typeof firstVolumeOnly !== "boolean") {
-        throw new RarError("INVALID_OPTION", "firstVolumeOnly must be a boolean");
-      }
+      const operation = operationOptions(options, OPEN_OPTIONS, { firstVolumeOnly: "start" });
+      const defaults = readOptions(operation);
       const sources = await runtime.prepareArchiveSources(input);
+      if (defaults.start === "only_this" && sources.length > 1) {
+        throw new RarError("INVALID_OPTION", 'start: "only_this" takes one file, not a list of volumes');
+      }
       const result = await runtime.request("open", {
         sources,
-        firstVolumeOnly,
-        readOptions: readOptions(operation),
+        readOptions: defaults,
         password: operation.password,
       }, operation);
       // A path to any volume of a set comes back with the whole set, as found beside it.
-      return new RarArchive(result.sources ?? sources, operation.password, result, readOptions(operation));
+      return new RarArchive(result.sources ?? sources, operation.password, result, defaults);
     }
 
     constructor(sources, password, metadata, defaults) {
@@ -268,6 +274,10 @@ export function createApi(runtime) {
       if (this._defaults.salvage) {
         throw new RarError("INVALID_OPTION",
           "an archive opened with salvage reads the volumes it was opened with; give every volume to open()");
+      }
+      if (this._defaults.start === "only_this") {
+        throw new RarError("INVALID_OPTION",
+          'start: "only_this" reads just the volume given, so it can\'t be combined with volumes');
       }
       if (!runtime.volumeFeed) {
         throw new RarError("UNSUPPORTED_FEATURE",

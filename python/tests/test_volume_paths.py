@@ -85,9 +85,17 @@ def test_an_archive_opened_from_bytes_has_no_volume_paths():
             archive.volume_paths()
 
 
+def test_a_volume_read_alone_lists_only_itself(tmp_path):
+    paths = write_set(tmp_path, "rar50", "set.part01.rar")
+    for path in paths[:2]:
+        with rars.RarFile(path, start="only_this") as archive:
+            assert archive.volume_paths() == [path]
+
+
 def test_a_later_volume_cannot_list_the_set(tmp_path):
     paths = write_set(tmp_path, "rar50", "set.part01.rar")
-    with rars.RarFile(paths[1], first_volume_only=True) as archive:
+    paths[0].unlink()
+    with rars.RarFile(paths[1]) as archive:
         with pytest.raises(ValueError, match="first volume"):
             archive.volume_paths()
 

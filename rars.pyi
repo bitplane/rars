@@ -32,6 +32,7 @@ __all__ = [
     "HeaderDamage",
     "HeaderDamageKind",
     "Symlinks",
+    "VolumeStart",
     "VolumeRepairState",
     "MappedExtraction",
     "MappedVolume",
@@ -79,6 +80,7 @@ _Member: TypeAlias = RarInfo | str | bytes
 _NewName: TypeAlias = str | bytes
 _Overwrite: TypeAlias = bool | Literal["rename"]
 _Symlinks: TypeAlias = Symlinks | Literal["inside", "all", "skip"]
+_VolumeStart: TypeAlias = VolumeStart | Literal["set", "here", "only_this"]
 _MarkOfTheWeb: TypeAlias = Literal["off", "zone", "everything"]
 _Progress: TypeAlias = Callable[[ProgressEvent], object]
 _MemberErrorHandler: TypeAlias = Callable[[Exception], object]
@@ -164,6 +166,20 @@ class Symlinks(str, Enum):
     """Every one as stored; nothing is written through one, a later member replaces it with a directory."""
     SKIP = "skip"
     """None, without a warning."""
+
+class VolumeStart(str, Enum):
+    """Which of a set's volumes `RarFile` reads when it is opened from one of them."""
+    def __new__(cls, value: str) -> Self: ...
+    SET = "set"
+    """The whole set. A later volume goes back to the first, if that and every volume between are
+    beside it. Otherwise the set starts at the volume given, and a member that began before it
+    raises `MissingVolume`."""
+    HERE = "here"
+    """From the volume given on, even when earlier ones are there. A member that began before it is
+    left out, and listed in `incomplete_members`."""
+    ONLY_THIS = "only_this"
+    """Only the file given, so `volumes=` is refused. A member it holds part of is listed, and
+    raises `MissingVolume` when read."""
 
 class VolumeRepairState(str, Enum):
     """What `repair_volumes` did about one volume."""
@@ -337,6 +353,8 @@ class Cancelled(Exception):
 
 @final
 class ProgressEvent:
+    """What a `progress` callback is given. It is called on the thread that made the call,
+    while decoding waits, and must not read an archive itself."""
     @property
     def phase(self) -> ProgressPhase: ...
     @property
@@ -475,15 +493,13 @@ class RarFile:
         password: _Password | None = None,
         options: ReadOptions | None = None,
         cancellation: CancellationToken | None = None,
-        first_volume_only: bool = False,
+        start: _VolumeStart = ...,
         volumes: list[_Source] | tuple[_Source, ...] | None = None,
         salvage: bool = False,
     ) -> Self:
-        """Given the path of any volume of a set, reads the whole set: a later volume's path
-        opens the first, as long as it and every volume between them are beside it, and
-        the volumes after it are found by name when a call needs them. With `volumes` the
-        set is `source` and those. `first_volume_only=True` reads just the file given,
-        whichever volume it is.
+        """Given the path of any volume of a set, reads the volumes `start` says: by default
+        the whole set, as `VolumeStart` describes. Those after the first are found by name
+        when a call needs them. With `volumes` the set is `source` and those.
 
         `salvage=True` reads what survives. Opening reads past damaged headers (see
         `header_damage`), lists a member the file is cut short inside (see `truncation`),
@@ -621,7 +637,10 @@ class RarFile:
         """Where the file ends early, or None. With `salvage=True`, the first volume read that does."""
     @property
     def incomplete_members(self) -> list[IncompleteMember]:
-        """The split members `salvage=True` left out of a volume set."""
+        """The split members `salvage=True` or `start="here"` left out of a volume set.
+
+        With `"here"`, raises `MissingVolume` if the one that began earlier goes on into a volume
+        that is missing."""
     @property
     def header_damage(self) -> list[HeaderDamage]:
         """The damaged headers `salvage=True` read past, in file order; empty without it."""
@@ -672,7 +691,7 @@ class RarFile:
     @property
     def closed(self) -> bool: ...
     @property
-    def first_volume_only(self) -> bool: ...
+    def start(self) -> VolumeStart: ...
     def __enter__(self) -> Self: ...
     def __exit__(
         self,
@@ -847,7 +866,7 @@ class Truncation:
 
 @final
 class IncompleteMember:
-    """A split member left out because part of it is in a volume not given."""
+    """A split member left out because part of it is in a volume that isn't read."""
     @property
     def filename(self) -> str: ...
     @property
