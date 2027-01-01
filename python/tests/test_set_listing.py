@@ -22,8 +22,8 @@ MEMBERS = {
 LATER = ["after.bin", "tail.bin"]
 
 
-def write_set(tmp_path, **options):
-    builder = rars.RarBuilder(version="rar50", level=0, volume_size=4096, **options)
+def write_set(tmp_path, *, version="rar50", **options):
+    builder = rars.RarBuilder(version=version, level=0, volume_size=4096, **options)
     for name, data in MEMBERS.items():
         builder.add_bytes(data, name)
     (tmp_path / "made").mkdir()
@@ -177,16 +177,66 @@ def test_opening_a_set_does_not_look_for_later_volumes(tmp_path):
     assert [Path(p).name for p in written] == list(MEMBERS)
 
 
-def test_a_missing_middle_volume_is_named_by_the_listing(tmp_path):
-    paths = write_set(tmp_path)
+@pytest.mark.parametrize("version", ["rar29", "rar50"])
+def test_a_set_lists_the_volumes_there_are(tmp_path, version):
+    paths = write_set(tmp_path, version=version)
+    missing = paths[2].read_bytes()
     paths[2].unlink()
     with rars.RarFile(paths[0]) as archive:
-        with pytest.raises(rars.MissingVolume, match=paths[2].name) as raised:
-            archive.namelist()
-        assert raised.value.volume_index == 2
-        assert raised.value.path == paths[2]
-        with pytest.raises(rars.MissingVolume):
-            archive.read("tail.bin")
+        # large.bin runs on into the missing volume.
+        assert archive.namelist() == ["head.txt", "large.bin"]
+        assert len(archive) == 2
+        assert [info.filename for info in archive] == archive.namelist()
+        assert archive.missing_volume == 2
+        assert archive.incomplete_members == []
+        assert archive.read("head.txt") == MEMBERS["head.txt"]
+        for read in [
+            lambda: archive.read("large.bin"),
+            archive.testrar,
+            lambda: archive.extractall(tmp_path / "out"),
+        ]:
+            with pytest.raises(rars.MissingVolume, match=paths[2].name) as raised:
+                read()
+            assert raised.value.volume_index == 2
+            assert raised.value.path == paths[2]
+
+        assert "tail.bin" not in archive
+        with pytest.raises(KeyError, match="tail.bin.*missing"):
+            archive.getinfo("tail.bin")
+        with pytest.raises(KeyError, match="tail.bin.*missing"):
+            archive.extract("tail.bin", tmp_path / "one")
+
+        # Once it turns up, the same archive lists the rest.
+        paths[2].write_bytes(missing)
+        assert archive.namelist() == list(MEMBERS)
+        assert archive.missing_volume is None
+        for name, data in MEMBERS.items():
+            assert archive.read(name) == data
+        with pytest.raises(KeyError) as raised:
+            archive.getinfo("other.bin")
+        assert raised.value.args == ("other.bin",)
+
+
+def test_missing_volume_tells_of_a_gap_between_members(tmp_path):
+    for size in range(3_800, 4_096):
+        builder = rars.RarBuilder(version="rar50", level=0, volume_size=4096)
+        for name, length in [("a.bin", size), ("b.bin", 3_000), ("c.bin", 3_000)]:
+            builder.add_bytes(bytes(length), name)
+        paths = builder.write(tmp_path / f"{size}.part1.rar")
+        first = rars.RarFile(paths[0], start="only_this")
+        if first.namelist() == ["a.bin"] and not first.infolist()[0].is_split_after:
+            break
+    assert first.missing_volume is None
+    assert rars.RarFile(paths[0]).missing_volume is None
+    for path in paths[1:]:
+        path.unlink()
+    for archive in [
+        rars.RarFile(paths[0]),
+        rars.RarFile(paths[0], salvage=True),
+        rars.RarFile(paths[0].read_bytes()),
+    ]:
+        assert archive.namelist() == ["a.bin"]
+        assert archive.missing_volume == 1
 
 
 def test_only_this_reads_just_the_volume_given(tmp_path):

@@ -202,10 +202,8 @@ def test_raising_from_on_member_error_stops_the_call(tmp_path):
         archive.testrar(on_member_error=lambda error: (_ for _ in ()).throw(error))
 
 
-def test_on_member_error_reads_every_member():
+def test_on_member_error_must_be_callable():
     archive = rars.RarFile(build("rar50"))
-    with pytest.raises(ValueError, match="members"):
-        archive.extractall(members=["m0.bin"], on_member_error=print)
     with pytest.raises(ValueError, match="callable"):
         archive.testrar(on_member_error=1)
     with pytest.raises(ValueError, match="callable"):
@@ -434,11 +432,28 @@ def test_keep_broken_keeps_nothing_of_a_member_without_its_password(tmp_path):
     assert extracted(tmp_path) == {}
 
 
-def test_reading_a_member_in_a_later_volume_refuses_on_member_error(tmp_path):
-    archive = rars.RarFile(write_set(tmp_path)[0], salvage=True)
-    with pytest.raises(ValueError, match="later volume"):
-        archive.read("tail.txt", on_member_error=print)
-    assert archive.read("tail.txt") == b"tail"
+def test_on_member_error_goes_past_a_chosen_member_in_any_volume(tmp_path):
+    paths = write_set(tmp_path)
+    last = MEMBERS["m1.bin"][-20:]
+    (damaged,) = [path for path in paths if last in path.read_bytes()]
+    assert damaged != paths[0]
+    data = bytearray(damaged.read_bytes())
+    data[data.index(last) + 19] ^= 0xFF
+    damaged.write_bytes(data)
+    archive = rars.RarFile(paths[0])
+
+    failed = []
+    names = ["tail.txt", "m1.bin", "m0.bin"]
+    assert archive.read_many(names, on_member_error=failed.append) == [b"tail", b"", MEMBERS["m0.bin"]]
+    assert archive.read("m1.bin", on_member_error=failed.append) == b""
+    written = archive.extractall(tmp_path / "out", members=names[:2], on_member_error=failed.append)
+    assert written == [tmp_path / "out" / "tail.txt"]
+    assert [(type(error), error.member) for error in failed] == [(rars.ChecksumError, "m1.bin")] * 3
+
+    # One that isn't asked for isn't reported.
+    failed.clear()
+    archive.extractall(tmp_path / "others", members=["m0.bin"], on_member_error=failed.append)
+    assert failed == []
 
 
 @pytest.mark.parametrize("format", FORMATS)

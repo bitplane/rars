@@ -357,7 +357,7 @@ fn extract_selected(
         .map(|_| ())
 }
 
-pub(crate) fn member_meta(member: &crate::ArchiveMember) -> crate::ExtractedEntryMeta {
+pub fn member_meta(member: &crate::ArchiveMember) -> crate::ExtractedEntryMeta {
     let meta = &member.meta;
     let mut extracted = crate::ExtractedEntryMeta::new(
         meta.name.clone(),

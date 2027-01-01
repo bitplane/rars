@@ -6,62 +6,24 @@
 //! thread-local for the length of the call, as the progress callback does, and
 //! what the core holds is a plain function.
 
-use std::cell::{Cell, RefCell};
+use crate::{callbacks, delivery};
+use rars_rs::filename::LegacyNameEncoding;
+use rars_rs::{ArchiveMember, Error, ErrorKind, ExtractionErrorAction as Action, Result};
+use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 
+#[derive(Clone)]
 struct Report {
     callback: js_sys::Function,
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
+    encoding: Option<LegacyNameEncoding>,
     keep_broken: bool,
-    /// What the callback threw, which the call throws instead.
-    raised: Option<JsValue>,
 }
 
 thread_local! {
     static REPORT: RefCell<Option<Report>> = const { RefCell::new(None) };
-    static ENDED: Cell<Option<Ended>> = const { Cell::new(None) };
 }
 
-/// How a member ended.
-#[derive(Clone, Copy)]
-pub(crate) enum Ended {
-    Verified,
-    /// Reported, and gone past with nothing kept.
-    Failed,
-    /// Reported, and what it was given is kept.
-    KeptBroken,
-}
-
-/// Notes how the first member to end since [`Self::take`] did: the one opened
-/// last, whatever members nothing was opened for ended after it.
-pub(crate) struct Ending(());
-
-impl Ending {
-    pub(crate) fn start() -> Self {
-        ENDED.set(None);
-        Self(())
-    }
-
-    pub(crate) fn watching<'a>(
-        &self,
-        options: rars_rs::ArchiveReadOptions<'a>,
-    ) -> rars_rs::ArchiveReadOptions<'a> {
-        options.with_member_verified(&|| {
-            note(Ended::Verified);
-            Ok(())
-        })
-    }
-
-    pub(crate) fn take(&self) -> Option<Ended> {
-        ENDED.take()
-    }
-}
-
-fn note(ended: Ended) {
-    ENDED.set(ENDED.get().or(Some(ended)));
-}
-
-/// One call's report, in force until it is finished or dropped.
+/// One call's report, in force until it is dropped.
 pub(crate) struct Reporting(());
 
 impl Reporting {
@@ -69,7 +31,7 @@ impl Reporting {
     /// failed member ends the call.
     pub(crate) fn start(
         callback: Option<js_sys::Function>,
-        encoding: Option<rars_rs::filename::LegacyNameEncoding>,
+        encoding: Option<LegacyNameEncoding>,
         keep_broken: bool,
     ) -> Option<Self> {
         let callback = callback?;
@@ -78,26 +40,9 @@ impl Reporting {
                 callback,
                 encoding,
                 keep_broken,
-                raised: None,
             })
         });
         Some(Self(()))
-    }
-
-    /// The options with the handler set.
-    pub(crate) fn handling<'a>(
-        &self,
-        options: rars_rs::ArchiveReadOptions<'a>,
-    ) -> rars_rs::ArchiveReadOptions<'a> {
-        options.with_member_error_handler(&handle)
-    }
-
-    /// Ends the call's report. What the callback threw, if anything, is the
-    /// call's error.
-    pub(crate) fn finish(self) -> Result<(), JsValue> {
-        let raised = REPORT.with(|slot| slot.borrow_mut().as_mut().and_then(|r| r.raised.take()));
-        drop(self);
-        raised.map_or(Ok(()), Err)
     }
 }
 
@@ -110,53 +55,31 @@ impl Drop for Reporting {
 /// Gives the callback the error, naming the member, and carries on unless it
 /// throws. A password that opens nothing or an I/O error ends the call, as in
 /// Python and the CLI.
-fn handle(
-    member: &rars_rs::ArchiveMember,
-    error: &rars_rs::Error,
-) -> rars_rs::Result<rars_rs::ExtractionErrorAction> {
-    use rars_rs::{ErrorKind, ExtractionErrorAction as Action};
+pub(crate) fn handle(member: &ArchiveMember, error: &Error) -> Result<Action> {
     if error.ends_extraction() {
         return Ok(Action::Abort);
     }
     // Taken out of the slot so the callback runs with nothing borrowed.
-    let Some((callback, encoding)) = REPORT.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|report| (report.callback.clone(), report.encoding))
-    }) else {
+    let Some(report) = REPORT.with(|slot| slot.borrow().clone()) else {
         return Ok(Action::Abort);
     };
-    let name = match member.decoded_name(encoding) {
+    let name = match member.decoded_name(report.encoding) {
         Ok(name) => String::from_utf8_lossy(&name).into_owned(),
         Err(_) => String::from_utf8_lossy(&member.meta.name).into_owned(),
     };
-    let record = crate::js_error(error.clone());
+    // What the worker refused the member for, if it did, says more than the core's error.
+    let record =
+        callbacks::take_raised().unwrap_or_else(|| crate::js_error(delivery::cause(error.clone())));
     crate::set_error_field(&record, "member", &name.into());
-    let called = callback.call1(&JsValue::NULL, &record);
-    REPORT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(report) = slot.as_mut() else {
-            return Ok(Action::Abort);
-        };
-        match called {
-            Ok(_) => {
-                // A member that failed on its password has nothing of its own to keep.
-                let kept = report.keep_broken
-                    && !matches!(
-                        error.kind(),
-                        ErrorKind::PasswordRequired | ErrorKind::BadPassword
-                    );
-                note(if kept {
-                    Ended::KeptBroken
-                } else {
-                    Ended::Failed
-                });
-                Ok(Action::Continue)
-            }
-            Err(raised) => {
-                report.raised = Some(raised);
-                Ok(Action::Abort)
-            }
-        }
-    })
+    if let Err(thrown) = report.callback.call1(&JsValue::NULL, &record) {
+        callbacks::keep(thrown);
+        return Ok(Action::Abort);
+    }
+    // A member that failed on its password has nothing of its own to keep.
+    let password = matches!(
+        error.kind(),
+        ErrorKind::PasswordRequired | ErrorKind::BadPassword
+    );
+    delivery::failed(report.keep_broken && !password)?;
+    Ok(Action::Continue)
 }

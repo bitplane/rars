@@ -5,6 +5,7 @@ use crate::{
     ReadCancellation, ReadProgress, Result,
 };
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 /// Which of a set's volumes an [`Archive`](crate::Archive) reads when it is
 /// opened from one of them.
@@ -43,6 +44,7 @@ pub struct ReadOptions<'a> {
     cancellation: Option<ReadCancellation>,
     rar50_scratch: Option<Rar50Scratch>,
     pub(super) start: VolumeStart,
+    pub(super) file_name: Option<PathBuf>,
     pub(super) progress: Option<&'a dyn ReadProgress>,
     /// The settings that own nothing. The ones above are never set here.
     read: ArchiveReadOptions<'a>,
@@ -90,6 +92,13 @@ impl<'a> ReadOptions<'a> {
     /// Where a set starts. Settled when the archive is opened.
     pub fn start(mut self, start: VolumeStart) -> Self {
         self.start = start;
+        self
+    }
+
+    /// The first file's, if not opened by path: only it tells a later volume of RAR 3.00 or older.
+    #[doc(hidden)]
+    pub fn file_name(mut self, name: impl Into<Option<PathBuf>>) -> Self {
+        self.file_name = name.into();
         self
     }
 

@@ -5,11 +5,13 @@
 //! facade assembled by `scripts/build-npm.sh`; wasm-bindgen classes are not
 //! exposed from the npm package.
 
-use rars_rs::extract_engine::{walk_selected_volumes, walk_volumes, VolumeSet};
 use rars_rs::filename::LegacyNameEncoding;
-use rars_rs::{ArchiveVersion, Builder};
+use rars_rs::{Archive, ArchiveMember, ArchiveVersion, Builder, ReadOptions, VolumeStart};
+use std::path::PathBuf;
 use wasm_bindgen::prelude::*;
 
+mod callbacks;
+mod delivery;
 mod member_errors;
 mod progress;
 
@@ -45,6 +47,7 @@ pub fn check_password(
 ) -> Result<JsValue, JsValue> {
     use rars_rs::password_check::{PasswordProbe, PasswordVerdict};
     let options = read_options(None, &settings)?;
+    let options = options.as_read();
     let probe = PasswordProbe::read_owned(data, options, allow_truncated).map_err(js_error)?;
     let result = js_sys::Object::new();
     let undetermined = js_sys::Array::new();
@@ -313,8 +316,10 @@ fn js_error(error: rars_rs::Error) -> JsValue {
             set_error_field(&details, name, &value.into());
         }
     }
-    // Python's errors carry it as `volume_index`.
-    if let Some(index) = error.volume_index() {
+    // Python's errors carry it as `volume_index`. What is missing from the first volume is in
+    // one before it, which has no number here.
+    let missing = *error.root_cause() == rars_rs::Error::MissingVolume;
+    if let Some(index) = error.volume_index().filter(|&index| !missing || index > 0) {
         set_error_field(&details, "volumeIndex", &(index as f64).into());
     }
     match error.root_cause() {
@@ -465,7 +470,7 @@ impl RarInfo {
         self.split_before
     }
 
-    /// Whether the member continues into the next volume.
+    /// Whether the member continues past the volumes there are.
     #[wasm_bindgen(getter, js_name = isSplitAfter)]
     pub fn is_split_after(&self) -> bool {
         self.split_after
@@ -487,98 +492,51 @@ impl RarInfo {
 /// An archive opened for reading.
 #[wasm_bindgen]
 pub struct RarFile {
-    archives: Vec<rars_rs::ParsedFile>,
-    password: Option<Vec<u8>>,
+    archive: Archive<'static>,
     infos: Vec<RarInfo>,
+    /// What the names in `infos` were decoded with.
     encoding: Option<LegacyNameEncoding>,
-    detect_encoding: bool,
-    /// Each member's first part: its volume, and its index within that volume.
-    places: Vec<(usize, usize)>,
-    /// The split members `salvage` or `start` left out, as part of each is in a volume not read.
-    incomplete: Vec<Incomplete>,
-    start: rars_rs::VolumeStart,
-    /// Whether the member `start` left out goes on past the first volume.
-    cut_goes_on: bool,
+    opening: Opening,
 }
 
-/// A split member left out of a volume set, as part of it is in a volume that isn't read.
-#[derive(Clone)]
-struct Incomplete {
-    name: String,
-    name_bytes: Vec<u8>,
-    volume_index: usize,
-    missing: &'static str,
+#[derive(Clone, Default)]
+struct Opening {
+    password: Option<Vec<u8>>,
+    encoding: Option<LegacyNameEncoding>,
+    start: VolumeStart,
+    /// The first volume's.
+    file_name: Option<PathBuf>,
 }
 
-/// Returns the member that began before `volumes`, and whether it goes on past the first of them.
-fn drop_cut_start(
-    volumes: &mut [rars_rs::ParsedFile],
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-) -> rars_rs::Result<(Vec<Incomplete>, bool)> {
-    let first = volumes[0].members().next();
-    let Some(cut) = first.filter(|member| member.meta.is_split_before) else {
-        return Ok((Vec::new(), false));
-    };
-    let name = String::from_utf8_lossy(&cut.decoded_name(encoding)?).into_owned();
-    let goes_on = rars_rs::drop_leading_fragment(&mut volumes[0]);
-    let ends = !goes_on
-        || volumes[1..]
-            .iter_mut()
-            .any(|volume| !rars_rs::drop_leading_fragment(volume));
-    let cut = Incomplete {
-        name,
-        name_bytes: cut.meta.name,
-        volume_index: 0,
-        missing: if ends { "start" } else { "both" },
-    };
-    Ok((vec![cut], goes_on))
+/// One call's settings, on what it reads.
+struct Reading {
+    archive: Archive<'static>,
+    encoding: Option<LegacyNameEncoding>,
+    _later: Option<callbacks::LaterVolumes>,
 }
 
-/// Returns the members left out, and whether the one that `start` cut goes on past the first volume.
-fn leave_out(
-    volumes: &mut [rars_rs::ParsedFile],
-    options: rars_rs::ArchiveReadOptions<'_>,
-    start: rars_rs::VolumeStart,
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-) -> rars_rs::Result<(Vec<Incomplete>, bool)> {
-    if options.salvage {
-        return Ok((drop_incomplete(volumes, encoding)?, false));
+impl Reading {
+    /// Throws what a callback threw, if one did, in place of the error that caused.
+    fn run<T>(
+        &self,
+        phase: &'static str,
+        progress: Option<js_sys::Function>,
+        errors: Option<member_errors::Reporting>,
+        read: impl FnOnce(&Archive<'_>) -> rars_rs::Result<T>,
+    ) -> Result<T, JsValue> {
+        let reporter = progress::ReadReporter::new(phase);
+        let archive = self.archive.with(|mut options| {
+            if progress.is_some() {
+                options = options.progress(&reporter).cancellation(&reporter.stop);
+            }
+            if errors.is_some() {
+                options = options.on_member_error(&member_errors::handle);
+            }
+            options
+        });
+        let result = progress::watching(progress, || read(&archive));
+        callbacks::outcome(result.map_err(delivery::cause))
     }
-    match start {
-        rars_rs::VolumeStart::Here => drop_cut_start(volumes, encoding),
-        _ => Ok((Vec::new(), false)),
-    }
-}
-
-/// Under salvage, leaves out the members `volumes` hold only part of, so the rest read
-/// as a whole set, and returns them in archive order.
-fn drop_incomplete(
-    volumes: &mut [rars_rs::ParsedFile],
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-) -> rars_rs::Result<Vec<Incomplete>> {
-    // Only a volume's first or last member can be incomplete; name it as `entries` would.
-    let mut names = std::collections::HashMap::new();
-    for (index, volume) in volumes.iter().enumerate() {
-        for member in volume.members().take(1).chain(volume.members().last()) {
-            let name = String::from_utf8_lossy(&member.decoded_name(encoding)?).into_owned();
-            names.insert((index, member.meta.name.clone()), name);
-        }
-    }
-    Ok(rars_rs::drop_incomplete_members(volumes)
-        .into_iter()
-        .map(|member| Incomplete {
-            name: names
-                .remove(&(member.volume, member.name.clone()))
-                .unwrap_or_else(|| String::from_utf8_lossy(&member.name).into_owned()),
-            name_bytes: member.name,
-            volume_index: member.volume,
-            missing: match member.missing {
-                rars_rs::MissingPart::Start => "start",
-                rars_rs::MissingPart::End => "end",
-                _ => "both",
-            },
-        })
-        .collect())
 }
 
 #[wasm_bindgen]
@@ -588,118 +546,52 @@ impl RarFile {
     ///
     /// A password is needed here only when the archive's headers are
     /// encrypted; for encrypted data in plain headers, pass it to `read`
-    /// instead.
+    /// instead. `fileName` tells where an old volume is in its set, when its
+    /// headers don't.
     #[wasm_bindgen(constructor)]
     pub fn new(
         data: Vec<u8>,
         password: Option<Password>,
         settings: JsValue,
+        file_name: Option<String>,
     ) -> Result<RarFile, JsValue> {
-        let password = password_bytes(password)?;
-        let options = read_options(password.as_deref(), &settings)?;
-        let mut archives =
-            vec![rars_rs::ArchiveReader::read_owned_with_options(data, options).map_err(js_error)?];
-        let detect_encoding = options.legacy_name_encoding == Some(LegacyNameEncoding::Detect);
-        let encoding = if detect_encoding {
-            rars_rs::detect_volume_legacy_name_encoding(&archives)
-        } else {
-            options.legacy_name_encoding
-        };
-        // A volume on its own reads as a lone archive once its split members are gone.
-        let start = volume_start(&settings)?;
-        let (incomplete, cut_goes_on) =
-            leave_out(&mut archives, options, start, encoding).map_err(js_error)?;
-        let infos = archives[0]
-            .members()
-            .map(|member| info_with_encoding(member, encoding))
-            .collect::<rars_rs::Result<Vec<_>>>()
-            .map_err(js_error)?;
-        let places = (0..infos.len()).map(|index| (0, index)).collect();
-        Ok(Self {
-            archives,
-            password,
-            infos,
-            encoding,
-            detect_encoding,
-            places,
-            incomplete,
-            start,
-            cut_goes_on,
-        })
+        Self::open(data, password, &settings, file_name)
     }
 
-    /// Parse an ordered set of archive volumes.
+    /// Parse an ordered set of archive volumes. `fileName` is the first one's.
     #[wasm_bindgen(js_name = openVolumes)]
     pub fn open_volumes(
         volumes: js_sys::Array,
         password: Option<Password>,
         settings: JsValue,
+        file_name: Option<String>,
     ) -> Result<RarFile, JsValue> {
-        let password = password_bytes(password)?;
-        let options = read_options(password.as_deref(), &settings)?;
-        let mut session = rars_rs::read_session::ReadSession::new(options);
-        let mut archives = Vec::with_capacity(volumes.length() as usize);
-        for (index, value) in volumes.iter().enumerate() {
-            if !value.is_instance_of::<js_sys::Uint8Array>() {
-                return Err(binding_error(
+        let volumes = volumes
+            .iter()
+            .map(|volume| match volume.dyn_into::<js_sys::Uint8Array>() {
+                Ok(volume) => Ok(volume.to_vec()),
+                Err(_) => Err(binding_error(
                     "INVALID_OPTION",
                     "each volume must be a Uint8Array",
-                ));
-            }
-            let data = js_sys::Uint8Array::unchecked_from_js(value).to_vec();
-            archives.push(session.read_owned(data).map_err(|error| match index {
-                0 => js_error(error),
-                _ => js_error(rars_rs::Error::InVolume {
-                    index,
-                    source: Box::new(error),
-                }),
-            })?);
-        }
-        let detect_encoding = options.legacy_name_encoding == Some(LegacyNameEncoding::Detect);
-        let encoding = if detect_encoding {
-            rars_rs::detect_volume_legacy_name_encoding(&archives)
-        } else {
-            options.legacy_name_encoding
-        };
-        // A salvaged set may begin late or end early: what it holds only part of is left out.
-        let start = volume_start(&settings)?;
-        let (incomplete, cut_goes_on) =
-            leave_out(&mut archives, options, start, encoding).map_err(js_error)?;
-        // A member starts in the volume holding its first part.
-        let places: Vec<(usize, usize)> = archives
-            .iter()
-            .enumerate()
-            .flat_map(|(volume, archive)| {
-                archive
-                    .members()
-                    .enumerate()
-                    .filter(|(_, member)| !member.meta.is_split_before)
-                    .map(move |(index, _)| (volume, index))
+                )),
             })
-            .collect();
-        let infos = rars_rs::volume_members(&archives)
-            .map_err(js_error)?
-            .into_iter()
-            .zip(places.iter().map(|&(volume, _)| volume))
-            .map(|(member, volume_index)| {
-                info_with_encoding(member, encoding).map(|info| RarInfo {
-                    volume_index,
-                    ..info
-                })
-            })
-            .collect::<rars_rs::Result<Vec<_>>>()
-            .map_err(js_error)?;
-        Ok(Self {
-            archives,
-            password,
-            infos,
-            encoding,
-            detect_encoding,
-            places,
-            incomplete,
-            start,
-            cut_goes_on,
-        })
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::open(volumes, password, &settings, file_name)
+    }
+
+    /// The set this volume starts. `find(index)` is asked for each volume after it that is
+    /// needed, until one is marked as the last or it returns undefined.
+    #[wasm_bindgen(js_name = withVolumes)]
+    pub fn with_volumes(&self, find: js_sys::Function) -> Result<RarFile, JsValue> {
+        let _later = callbacks::LaterVolumes::from(find);
+        let set = self.archive.with_volumes(callbacks::later_volume);
+        callbacks::outcome(Self::list(set, self.opening.clone()))
+    }
+
+    /// The volume that the members listed stop short of, counting the first as 0.
+    #[wasm_bindgen(getter, js_name = missingVolume)]
+    pub fn missing_volume(&self) -> Result<Option<usize>, JsValue> {
+        self.archive.missing_volume().map_err(js_error)
     }
 
     /// The resolved source encoding for legacy filenames.
@@ -712,15 +604,10 @@ impl RarFile {
     /// membersComplete, volumeIndex, message }`, from the first volume that does.
     /// `block` is `member`, `recoveryRecord`, `service`, `comment`, `end` or `unknown`,
     /// and `name` the stored name of a cut member or service block.
-    pub fn truncation(&self) -> JsValue {
+    pub fn truncation(&self) -> Result<JsValue, JsValue> {
         use rars_rs::TruncatedBlock as Block;
-        let Some((volume_index, truncation)) = self
-            .archives
-            .iter()
-            .enumerate()
-            .find_map(|(index, volume)| volume.truncation().map(|cut| (index, cut)))
-        else {
-            return JsValue::UNDEFINED;
+        let Some((volume_index, truncation)) = self.archive.truncation().map_err(js_error)? else {
+            return Ok(JsValue::UNDEFINED);
         };
         let (block, name) = match &truncation.block {
             Block::Member(name) => ("member", Some(name)),
@@ -744,55 +631,61 @@ impl RarFile {
         );
         set_error_field(&record, "volumeIndex", &(volume_index as f64).into());
         set_error_field(&record, "message", &truncation.to_string().into());
-        record.into()
+        Ok(record.into())
     }
 
     /// The damaged headers salvage read past, in file order: `{ kind, offset,
     /// volumeIndex, message }`, `kind` one of `checksum`, `droppedRecord`,
     /// `unreadable`, `resynced` or `quickOpenCopy`.
     #[wasm_bindgen(js_name = headerDamage)]
-    pub fn header_damage(&self) -> js_sys::Array {
+    pub fn header_damage(&self) -> Result<js_sys::Array, JsValue> {
         use rars_rs::HeaderDamageKind as Kind;
         let list = js_sys::Array::new();
-        for (volume_index, volume) in self.archives.iter().enumerate() {
-            for damage in volume.header_damage() {
-                let kind = match damage.kind {
-                    Kind::Checksum { .. } => "checksum",
-                    Kind::DroppedRecord { .. } => "droppedRecord",
-                    Kind::Resynced { .. } => "resynced",
-                    Kind::QuickOpenCopy { .. } => "quickOpenCopy",
-                    _ => "unreadable",
-                };
-                let record = js_sys::Object::new();
-                set_error_field(&record, "kind", &kind.into());
-                set_error_field(&record, "offset", &(damage.offset as f64).into());
-                set_error_field(&record, "volumeIndex", &(volume_index as f64).into());
-                set_error_field(&record, "message", &damage.to_string().into());
-                list.push(&record);
-            }
+        for (volume_index, damage) in self.archive.header_damage().map_err(js_error)? {
+            let kind = match damage.kind {
+                Kind::Checksum { .. } => "checksum",
+                Kind::DroppedRecord { .. } => "droppedRecord",
+                Kind::Resynced { .. } => "resynced",
+                Kind::QuickOpenCopy { .. } => "quickOpenCopy",
+                _ => "unreadable",
+            };
+            let record = js_sys::Object::new();
+            set_error_field(&record, "kind", &kind.into());
+            set_error_field(&record, "offset", &(damage.offset as f64).into());
+            set_error_field(&record, "volumeIndex", &(volume_index as f64).into());
+            set_error_field(&record, "message", &damage.to_string().into());
+            list.push(&record);
         }
-        list
+        Ok(list)
     }
 
     /// The split members salvage left out of a volume set, in archive order:
     /// `{ name, nameBytes, volumeIndex, missing }`, `missing` one of `start`, `end`
     /// or `both`.
     #[wasm_bindgen(js_name = incompleteMembers)]
-    pub fn incomplete_members(&self) -> js_sys::Array {
+    pub fn incomplete_members(&self) -> Result<js_sys::Array, JsValue> {
+        use rars_rs::MissingPart;
         let list = js_sys::Array::new();
-        for member in &self.incomplete {
+        for member in self.archive.incomplete_members().map_err(js_error)? {
+            let name = member.decoded_name(self.encoding).map_err(js_error)?;
+            let missing = match member.missing {
+                MissingPart::Start => "start",
+                MissingPart::End => "end",
+                _ => "both",
+            };
             let record = js_sys::Object::new();
-            set_error_field(&record, "name", &member.name.as_str().into());
             set_error_field(
                 &record,
-                "nameBytes",
-                &js_sys::Uint8Array::from(member.name_bytes.as_slice()),
+                "name",
+                &String::from_utf8_lossy(&name).as_ref().into(),
             );
-            set_error_field(&record, "volumeIndex", &(member.volume_index as f64).into());
-            set_error_field(&record, "missing", &member.missing.into());
+            let name_bytes = js_sys::Uint8Array::from(member.name.as_slice());
+            set_error_field(&record, "nameBytes", &name_bytes);
+            set_error_field(&record, "volumeIndex", &(member.volume as f64).into());
+            set_error_field(&record, "missing", &missing.into());
             list.push(&record);
         }
-        list
+        Ok(list)
     }
 
     /// Every member name, in archive order.
@@ -810,11 +703,7 @@ impl RarFile {
     /// One member's metadata, or `undefined` when no member has that name.
     #[wasm_bindgen(js_name = getInfo)]
     pub fn get_info(&self, name: &str) -> Option<RarInfo> {
-        self.infos
-            .iter()
-            .rev()
-            .find(|info| info.name == name.as_bytes())
-            .cloned()
+        self.index_of(name).map(|index| self.infos[index].clone())
     }
 
     /// Decode one member.
@@ -827,24 +716,10 @@ impl RarFile {
         password: Option<Password>,
         settings: JsValue,
     ) -> Result<Vec<u8>, JsValue> {
-        let password = password_bytes(password)?.or_else(|| self.password.clone());
-        let options = read_options(password.as_deref(), &settings)?;
-        let found = if let Some(index) = self
-            .infos
-            .iter()
-            .rposition(|info| info.name == name.as_bytes())
-        {
-            if self.archives.len() == 1 {
-                self.archives[0].read_member_at_with_options(index, options)
-            } else {
-                rars_rs::read_volume_member_at_with_options(&self.archives, index, options)
-            }
-        } else {
-            Ok(None)
-        };
-        found.map_err(js_error)?.ok_or_else(|| {
+        let index = self.index_of(name).ok_or_else(|| {
             js_error(rars_rs::Error::EntryNotFound.at_entry(name.as_bytes().to_vec(), "reading"))
-        })
+        })?;
+        self.read_at(index, password, settings, None, None)
     }
 
     /// Decode one member by archive-order index.
@@ -861,39 +736,8 @@ impl RarFile {
         progress: Option<js_sys::Function>,
         member_error: Option<js_sys::Function>,
     ) -> Result<Vec<u8>, JsValue> {
-        self.refuse_cut_start(opt_bool(&settings, "salvage")?, |at| at == index)?;
-        self.refuse_continued(&[index])?;
-        let missing = || {
-            binding_error(
-                "ENTRY_NOT_FOUND",
-                &format!("no such archive entry index: {index}"),
-            )
-        };
-        if member_error.is_some() {
-            let data =
-                self.read_reporting(&[index], password, &settings, progress, member_error)?;
-            return data.into_iter().next().flatten().ok_or_else(missing);
-        }
-        let password = password_bytes(password)?.or_else(|| self.password.clone());
-        if progress.is_some() && self.archives.len() == 1 {
-            let options = read_options(password.as_deref(), &settings)?;
-            let data = progress::watching(progress, || {
-                read_counted(&self.archives[0], &[index], options)
-            })
-            .map_err(js_error)?;
-            return data.into_iter().next().flatten().ok_or_else(missing);
-        }
-        let found = if self.archives.len() == 1 {
-            self.archives[0]
-                .read_member_at_with_options(index, read_options(password.as_deref(), &settings)?)
-        } else {
-            rars_rs::read_volume_member_at_with_options(
-                &self.archives,
-                index,
-                read_options(password.as_deref(), &settings)?,
-            )
-        };
-        found.map_err(js_error)?.ok_or_else(missing)
+        let mut read = self.read_members(&[index], password, &settings, progress, member_error)?;
+        Ok(read.pop().expect("one buffer for each member"))
     }
 
     /// Decode selected indices in one session, preserving order and duplicates.
@@ -907,41 +751,15 @@ impl RarFile {
         progress: Option<js_sys::Function>,
         member_error: Option<js_sys::Function>,
     ) -> Result<js_sys::Array, JsValue> {
-        let indices: Vec<usize> = indices.into_iter().map(|index| index as usize).collect();
-        self.refuse_cut_start(opt_bool(&settings, "salvage")?, |at| indices.contains(&at))?;
-        self.refuse_continued(&indices)?;
-        let data = if member_error.is_some() {
-            self.read_reporting(&indices, password, &settings, progress, member_error)?
-        } else {
-            let password = password_bytes(password)?.or_else(|| self.password.clone());
-            let options = read_options(password.as_deref(), &settings)?;
-            if progress.is_some() && self.archives.len() == 1 {
-                progress::watching(progress, || {
-                    read_counted(&self.archives[0], &indices, options)
-                })
-            } else if self.archives.len() == 1 {
-                self.archives[0].read_members_at_with_options(&indices, options)
-            } else {
-                rars_rs::read_volume_members_at_with_options(&self.archives, &indices, options)
-            }
-            .map_err(js_error)?
-        };
-        let results = js_sys::Array::new();
-        for (index, bytes) in indices.into_iter().zip(data) {
-            let bytes = bytes.ok_or_else(|| {
-                binding_error(
-                    "ENTRY_NOT_FOUND",
-                    &format!("no file payload at archive entry index: {index}"),
-                )
-            })?;
-            results.push(&js_sys::Uint8Array::from(bytes.as_slice()));
-        }
-        Ok(results)
+        let indices: Vec<_> = indices.into_iter().map(|index| index as usize).collect();
+        let read = self.read_members(&indices, password, &settings, progress, member_error)?;
+        let read = read.iter().map(|data| js_sys::Uint8Array::from(&**data));
+        Ok(read.collect())
     }
 
     /// Decode every member and discard the bytes, throwing on the first
-    /// checksum failure or wrong password. Given `nextVolume`, the set's later
-    /// volumes are each pulled from it as needed, until it returns undefined.
+    /// checksum failure or wrong password. Given `laterVolume`, the set's later
+    /// volumes are each asked of it by index as they are needed, until it returns undefined.
     /// Given `memberError`, each member that fails is reported to it instead,
     /// and the call carries on.
     pub fn test(
@@ -949,31 +767,14 @@ impl RarFile {
         password: Option<Password>,
         settings: JsValue,
         progress: Option<js_sys::Function>,
-        next_volume: Option<js_sys::Function>,
+        later_volume: Option<js_sys::Function>,
         member_error: Option<js_sys::Function>,
     ) -> Result<(), JsValue> {
-        let password = password_bytes(password)?.or_else(|| self.password.clone());
-        let mut options = read_options(password.as_deref(), &settings)?;
-        self.refuse_cut_start(options.salvage, |_| true)?;
-        let mut next_volume = next_volume;
-        let volumes = self.resolve_call_encoding(&mut options, &mut next_volume)?;
-        let report =
-            member_errors::Reporting::start(member_error, options.legacy_name_encoding, false);
-        let options = report
-            .as_ref()
-            .map_or(options, |report| report.handling(options));
-        let fed = next_volume.is_some();
-        let archives = volumes.as_deref().unwrap_or(&self.archives);
-        let mut result = self.test_with(archives, options, progress, next_volume);
-        if result.is_ok() && !fed {
-            let end = self.check_end(volumes.as_deref(), options.salvage);
-            result = end.map_err(js_error);
-        }
-        if let Some(report) = report {
-            report.finish()?;
-        }
-        result
+        let reading = self.reading(password_bytes(password)?, &settings, later_volume)?;
+        let errors = member_errors::Reporting::start(member_error, reading.encoding, false);
+        reading.run("testing", progress, errors, |archive| archive.test())
     }
+
     /// The archive comment, or `undefined` when there is none.
     #[wasm_bindgen(getter)]
     pub fn comment(&self) -> Result<Option<Vec<u8>>, JsValue> {
@@ -987,10 +788,8 @@ impl RarFile {
         password: Option<Password>,
         settings: JsValue,
     ) -> Result<Option<Vec<u8>>, JsValue> {
-        let password = password_bytes(password)?.or_else(|| self.password.clone());
-        self.archives[0]
-            .comment_with_options(read_options(password.as_deref(), &settings)?)
-            .map_err(js_error)
+        let reading = self.reading(password_bytes(password)?, &settings, None)?;
+        reading.archive.comment().map_err(js_error)
     }
 
     /// The comment attached to the member at `index`, or `undefined` when it has none.
@@ -1001,19 +800,9 @@ impl RarFile {
         password: Option<Password>,
         settings: JsValue,
     ) -> Result<Option<Vec<u8>>, JsValue> {
-        let &(volume, index_in_volume) = self.places.get(index).ok_or_else(|| {
-            binding_error(
-                "ENTRY_NOT_FOUND",
-                &format!("no such archive entry index: {index}"),
-            )
-        })?;
-        let password = password_bytes(password)?.or_else(|| self.password.clone());
-        self.archives[volume]
-            .member_comment_at_with_options(
-                index_in_volume,
-                read_options(password.as_deref(), &settings)?,
-            )
-            .map_err(js_error)
+        let member = self.member(index)?;
+        let reading = self.reading(password_bytes(password)?, &settings, None)?;
+        reading.archive.member_comment(member).map_err(js_error)
     }
 
     /// The raw target of the link at `index`; it is read from the headers and never followed.
@@ -1024,43 +813,20 @@ impl RarFile {
         password: Option<Password>,
         settings: JsValue,
     ) -> Result<Vec<u8>, JsValue> {
-        let &(volume, index_in_volume) = self.places.get(index).ok_or_else(|| {
-            binding_error(
-                "ENTRY_NOT_FOUND",
-                &format!("no such archive entry index: {index}"),
-            )
-        })?;
-        let password = password_bytes(password)?.or_else(|| self.password.clone());
-        let options = read_options(password.as_deref(), &settings)?;
-        let archive = &self.archives[volume];
-        let member = archive
-            .members()
-            .nth(index_in_volume)
-            .ok_or_else(|| binding_error("ENTRY_NOT_FOUND", "no such archive entry"))?;
-        if member.is_legacy_unix_symlink() {
-            return archive
-                .legacy_symlink_target_at_with_options(index_in_volume, options)
-                .map_err(js_error)?
-                .ok_or_else(|| binding_error("INVALID_ARCHIVE", "link has no target"));
-        }
-        if !member.meta.is_redirection {
-            return Err(binding_error(
-                "INVALID_OPTION",
-                &format!(
-                    "{} is not a link",
-                    String::from_utf8_lossy(&member.meta.name)
-                ),
-            ));
-        }
-        member
-            .readable_redirection()
-            .map(|link| link.target_name.clone())
-            .ok_or_else(|| {
+        let member = self.member(index)?;
+        let reading = self.reading(password_bytes(password)?, &settings, None)?;
+        let target = reading.archive.read_link(member).map_err(js_error)?;
+        target.ok_or_else(|| {
+            if member.meta.is_redirection {
                 binding_error(
                     "UNSUPPORTED_FEATURE",
                     "member is a kind of link rars cannot read",
                 )
-            })
+            } else {
+                let name = member.meta.name_lossy();
+                binding_error("INVALID_OPTION", &format!("{name} is not a link"))
+            }
+        })
     }
 
     /// Whether any member is encrypted.
@@ -1086,6 +852,9 @@ impl RarFile {
     /// `readLink(path)` answers for that check: the target of the symbolic link already at
     /// `path` under the output directory, or undefined.
     ///
+    /// What `deliver` throws ends the call, unless its `code` says that something is wrong with
+    /// the member or its name, which fails that member alone.
+    ///
     /// Given `memberError`, each member that fails is reported to it and the call carries
     /// on; a reported member is not delivered, unless `keepBroken`, when it is delivered
     /// with what it was given and `broken: true`. One that failed on its password is not.
@@ -1101,14 +870,12 @@ impl RarFile {
         symlinks: String,
         deliver: js_sys::Function,
         read_link: js_sys::Function,
-        next_volume: Option<js_sys::Function>,
+        later_volume: Option<js_sys::Function>,
         progress: Option<js_sys::Function>,
         member_error: Option<js_sys::Function>,
         keep_broken: bool,
     ) -> Result<(), JsValue> {
-        use member_errors::{Ended, Ending};
-        use rars_rs::{ExtractedLink, SymlinkPolicy};
-        use std::cell::RefCell;
+        use rars_rs::{filename::NameRules, SymlinkPolicy};
         let symlinks = match symlinks.as_str() {
             "inside" => SymlinkPolicy::Inside,
             "all" => SymlinkPolicy::All,
@@ -1120,303 +887,72 @@ impl RarFile {
                 .into())
             }
         };
-        use std::collections::HashSet;
-        use std::rc::Rc;
-        let password = password_bytes(password)?.or_else(|| self.password.clone());
-        let mut options = read_options(password.as_deref(), &settings)?;
-        let mut next_volume = next_volume;
-        let volumes = self.resolve_call_encoding(&mut options, &mut next_volume)?;
-        let report = member_errors::Reporting::start(
-            member_error,
-            options.legacy_name_encoding,
-            keep_broken,
-        );
-        let options = report
-            .as_ref()
-            .map_or(options, |report| report.handling(options));
-        let ending = Ending::start();
-        let options = ending.watching(options);
-        let selected: Option<HashSet<usize>> =
+        let reading = self.reading(password_bytes(password)?, &settings, later_volume)?;
+        let errors = member_errors::Reporting::start(member_error, reading.encoding, keep_broken);
+        let sink = delivery::Delivery {
+            deliver,
+            tree: delivery::JsTree(read_link),
+            family: self.archive.family(),
+            encoding: reading.encoding,
+            // The host Node runs on, which this build can't tell.
+            rules: if posix {
+                NameRules::ANY
+            } else {
+                NameRules::WINDOWS
+            },
+            flatten,
+            symlinks,
+            skipped_symlinks: Default::default(),
+        };
+        let indices: Option<Vec<_>> =
             indices.map(|indices| indices.into_iter().map(|index| index as usize).collect());
-        let chosen = |index: usize| selected.as_ref().is_none_or(|set| set.contains(&index));
-        self.refuse_cut_start(options.salvage, chosen)?;
-        // Later volumes still to arrive have members not listed yet.
-        let total = (next_volume.is_none() && volumes.is_none()).then(|| {
-            self.infos
-                .iter()
-                .enumerate()
-                .filter(|&(index, info)| chosen(index) && !info.link && !info.directory)
-                .map(|(_, info)| info.size as u64)
-                .sum()
+        let done = reading.run("extracting", progress, errors, |archive| match &indices {
+            Some(indices) => archive.extract_members_to(indices, sink),
+            None => archive.extract_to(sink),
         });
-        let archives = volumes.as_deref().unwrap_or(&self.archives);
-        let cut_goes_on = self.cut_goes_on;
-        let fed = next_volume.is_some();
-        let family = archives[0].family();
-        let encoding = options.legacy_name_encoding;
-        // The host Node runs on, which this build can't tell.
-        let rules = if posix {
-            rars_rs::filename::NameRules::ANY
-        } else {
-            rars_rs::filename::NameRules::WINDOWS
-        };
-        let tree = JsTree(read_link);
-        let raised: RefCell<Option<JsValue>> = RefCell::new(None);
-        let skipped_symlinks: RefCell<HashSet<String>> = RefCell::default();
-        // The entry and its bytes.
-        type Pending = (JsValue, Rc<RefCell<Vec<u8>>>);
-        let pending: RefCell<Option<Pending>> = RefCell::new(None);
-        let hand_over = |entry: &JsValue, bytes: &JsValue| -> rars_rs::Result<()> {
-            if let Err(error) = deliver.call2(&JsValue::NULL, entry, bytes) {
-                *raised.borrow_mut() = Some(error);
-                return Err(rars_rs::Error::InvalidArgument("extraction output failed"));
-            }
-            Ok(())
-        };
-        // Hands over the entry before, once it has ended.
-        let flush = || -> rars_rs::Result<()> {
-            let ended = ending.take();
-            let Some((entry, buffer)) = pending.borrow_mut().take() else {
-                return Ok(());
-            };
-            match ended {
-                Some(Ended::Verified) => {}
-                Some(Ended::KeptBroken) => set_error_field(&entry, "broken", &true.into()),
-                Some(Ended::Failed) | None => return Ok(()),
-            }
-            let bytes = js_sys::Uint8Array::from(buffer.borrow().as_slice());
-            hand_over(&entry, &bytes)
-        };
-        let describe =
-            |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<Option<(js_sys::Object, String, String)>> {
-                let Some((stored, path)) = output_paths(meta, family, encoding, flatten, rules)? else {
-                    return Ok(None);
-                };
-                let entry = js_sys::Object::new();
-                set_error_field(&entry, "path", &path.as_str().into());
-                set_error_field(&entry, "stored", &stored.as_str().into());
-                set_error_field(&entry, "isDirectory", &meta.is_directory.into());
-                if let Some(time) = meta.modified {
-                    let seconds = time.unix_seconds() as f64 + f64::from(time.nanoseconds()) / 1e9;
-                    set_error_field(&entry, "mtime", &seconds.into());
-                }
-                if let Some(mode) = rars_rs::output_modes::restored_mode(meta) {
-                    set_error_field(&entry, "mode", &mode.into());
-                    let early = !rars_rs::output_modes::waits_for_end(mode);
-                    set_error_field(&entry, "modeEarly", &early.into());
-                }
-                Ok(Some((entry, stored, path)))
-            };
-        let result = progress::watching(progress, || {
-            let count = progress::ReadCount::with_total("extracting", total);
-            let open =
-                |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<Box<dyn std::io::Write>> {
-                    flush()?;
-                    // A member whose name leaves nothing to write it under is passed over.
-                    let Some((entry, _, _)) = describe(meta)? else {
-                        return Ok(Box::new(std::io::sink()));
-                    };
-                    let buffer = Rc::new(RefCell::new(Vec::new()));
-                    *pending.borrow_mut() = Some((entry.into(), Rc::clone(&buffer)));
-                    Ok(count.counted(Box::new(SharedBytes(buffer))))
-                };
-            let link = |meta: &rars_rs::ExtractedEntryMeta, link: ExtractedLink<'_>| {
-                flush()?;
-                let Some((entry, stored, path)) = describe(meta)? else {
-                    return Ok(());
-                };
-                if symlinks == SymlinkPolicy::Skip && link.is_symlink() {
-                    skipped_symlinks.borrow_mut().insert(stored);
-                    return Ok(());
-                }
-                let target = rars_rs::output_links::link_target_in(
-                    &tree,
-                    std::path::Path::new(""),
-                    std::path::Path::new(&path),
-                    meta,
-                    link,
-                    family,
-                    flatten,
-                    rules,
-                )?;
-                let target = match target {
-                    None if symlinks == SymlinkPolicy::All => {
-                        rars_rs::output_links::stored_symlink_target(link, family, rules)
-                    }
-                    target => target,
-                };
-                let target = match (target, link) {
-                    (Some(target), ExtractedLink::HardLink { .. })
-                        if symlinks != SymlinkPolicy::All =>
-                    {
-                        // Linked to a symlink, it is that symlink in another directory.
-                        let inside = match tree.read_created_link(&target)? {
-                            Some(points_at) => {
-                                rars_rs::output_links::hard_linked_symlink_stays_inside(
-                                    &tree,
-                                    std::path::Path::new(""),
-                                    std::path::Path::new(&path),
-                                    &points_at,
-                                )?
-                            }
-                            None => true,
-                        };
-                        inside.then_some(target)
-                    }
-                    (target, _) => target,
-                };
-                // A kind this build doesn't know is skipped like an unsafe one.
-                let kind = match link {
-                    ExtractedLink::Symlink { directory, .. }
-                    | ExtractedLink::WindowsSymlink { directory, .. } => {
-                        Some(("symlink", directory))
-                    }
-                    ExtractedLink::Junction { .. } => Some(("junction", true)),
-                    ExtractedLink::HardLink { .. } => Some(("hardlink", false)),
-                    ExtractedLink::FileCopy { .. } => Some(("copy", false)),
-                    _ => None,
-                };
-                let links_to_skipped = matches!(
-                    link,
-                    ExtractedLink::HardLink { .. } | ExtractedLink::FileCopy { .. }
-                ) && target
-                    .as_ref()
-                    .is_some_and(|target| skipped_symlinks.borrow().contains(&slash_path(target)));
-                if links_to_skipped {
-                    return Err(rars_rs::Error::InvalidArgument(
-                        "hard link or file copy target is a symbolic link left out",
-                    ));
-                }
-                match target.zip(kind) {
-                    Some((target, (kind, directory))) => {
-                        let detail = js_sys::Object::new();
-                        set_error_field(&detail, "kind", &kind.into());
-                        set_error_field(&detail, "target", &slash_path(&target).into());
-                        set_error_field(&detail, "directory", &directory.into());
-                        set_error_field(&entry, "link", &detail);
-                    }
-                    None => {
-                        set_error_field(&entry, "skipped", &true.into());
-                        let raw = String::from_utf8_lossy(link.target()).into_owned();
-                        set_error_field(&entry, "target", &raw.into());
-                    }
-                }
-                hand_over(&entry, &JsValue::UNDEFINED)
-            };
-            let result = if let Some(members) = &selected {
-                with_later_volumes(archives, options, cut_goes_on, next_volume, |mut later| {
-                    let mut link = link;
-                    walk_selected_volumes(
-                        VolumeSet::Arriving(rars_rs::extract_engine::Arriving {
-                            first: &archives[0],
-                            later: &mut *later,
-                        }),
-                        options,
-                        members,
-                        &mut |_, meta| open(meta),
-                        &mut link,
-                    )
-                    .and_then(|()| flush())
-                })
-            } else if (options.salvage || self.is_whole_alone()) && next_volume.is_none() {
-                // A salvaged set may end early: it is the volumes it was opened with, and
-                // waits for no more. A volume on its own reads as a lone archive once its
-                // split members are gone.
-                Ok(if archives.len() == 1 {
-                    archives[0].extract_with_links(options, open, link)
-                } else {
-                    let mut link = link;
-                    walk_volumes(archives, options, &mut |_, meta| open(meta), &mut link)
-                }
-                .and_then(|()| flush()))
-            } else {
-                with_later_volumes(archives, options, cut_goes_on, next_volume, |mut later| {
-                    let mut link = link;
-                    walk_volumes(
-                        rars_rs::extract_engine::Arriving {
-                            first: &archives[0],
-                            later: &mut *later,
-                        },
-                        options,
-                        &mut |_, meta| open(meta),
-                        &mut link,
-                    )
-                    .and_then(|()| flush())
-                })
-            };
-            let result = if fed || selected.is_some() {
-                result
-            } else {
-                let end = || self.check_end(volumes.as_deref(), options.salvage);
-                result.map(|done| done.and_then(|()| end()))
-            };
-            if matches!(result, Ok(Ok(()))) {
-                count.finish();
-            } else if raised.borrow().is_none() {
-                // A member that verified before the failure is still handed over;
-                // the failure wins over one in doing so.
-                let _ = flush();
-                raised.take();
-            }
-            (result, progress::thrown())
-        });
-        let (result, thrown) = result;
-        if let Some(error) = raised.into_inner().or(thrown) {
-            return Err(error);
-        }
-        if let Some(report) = report {
-            report.finish()?;
-        }
-        result?.map_err(js_error)
+        delivery::clear();
+        done.map(drop)
     }
 
-    /// Volume `index` of the set, named as RAR names it and counted from this one, `first_name`;
-    /// undefined when the name can't take one.
+    /// The file name of volume `index` of the set, counted from this one, as RAR names it;
+    /// undefined when `fileName` can't take a number, or wasn't given.
     #[wasm_bindgen(js_name = volumeName)]
-    pub fn volume_name(&self, first_name: &str, index: usize) -> Option<String> {
-        let (first, path) = (&self.archives[0], std::path::Path::new(first_name));
-        match self.start {
-            rars_rs::VolumeStart::Here => first.volume_path_from(path, index),
-            _ => first.volume_path(path, index),
-        }
-        .map(|name| name.to_string_lossy().into_owned())
+    pub fn volume_name(&self, index: usize) -> Option<String> {
+        let name = self.opening.file_name.as_deref()?;
+        let name = self.first().volume_path_from(name, index)?;
+        Some(name.to_string_lossy().into_owned())
     }
 
     /// Whether the (first) archive opened is one volume of a set.
     #[wasm_bindgen(getter, js_name = isVolume)]
     pub fn is_volume(&self) -> bool {
-        self.archives[0].is_volume()
+        self.first().is_volume()
     }
 
     /// The (first) archive's place in its set, counting the first as 0; undefined when
     /// its headers don't record it.
     #[wasm_bindgen(getter, js_name = volumeIndex)]
     pub fn volume_index(&self) -> Option<f64> {
-        let index = self.archives[0].volume_index();
-        let index = index.filter(|&index| index > 0 || !self.begins_inside_a_member());
-        index.map(|index| index as f64)
+        self.first().volume_index().map(|index| index as f64)
     }
 
     /// Whether the (first) archive starts its set; undefined when its headers can't tell.
     #[wasm_bindgen(getter, js_name = isFirstVolume)]
     pub fn is_first_volume(&self) -> Option<bool> {
-        if self.begins_inside_a_member() {
-            return Some(false);
-        }
-        self.archives[0].is_first_volume()
+        self.first().is_first_volume()
     }
 
     /// Whether the (first) archive is a later volume of its set, by its headers or, where they
     /// don't say, its file name.
-    #[wasm_bindgen(js_name = startsLate)]
-    pub fn starts_late(&self, name: &str) -> bool {
-        self.is_late(Some(std::path::Path::new(name)))
+    #[wasm_bindgen(getter, js_name = startsLate)]
+    pub fn starts_late(&self) -> bool {
+        self.first().starts_late(self.opening.file_name.as_deref())
     }
 
     /// How the set names its volume files: "part" or "old".
     #[wasm_bindgen(getter, js_name = volumeNaming)]
     pub fn volume_naming(&self) -> String {
-        match self.archives[0].volume_naming() {
+        match self.first().volume_naming() {
             rars_rs::volume_name::VolumeNaming::Part => "part",
             rars_rs::volume_name::VolumeNaming::Old => "old",
         }
@@ -1427,375 +963,129 @@ impl RarFile {
     /// archive and zero otherwise.
     #[wasm_bindgen(getter, js_name = sfxOffset)]
     pub fn sfx_offset(&self) -> f64 {
-        self.archives[0].sfx_offset() as f64
+        self.first().sfx_offset() as f64
     }
 
     /// Which family of the format this archive belongs to: `rar13`,
     /// `rar15_40` or `rar50_plus`.
     #[wasm_bindgen(getter)]
     pub fn family(&self) -> String {
-        self.archives[0].family().as_str().to_string()
+        self.archive.family().as_str().to_string()
     }
 }
 
 impl RarFile {
-    /// The header that shows it is gone once the member is left out.
-    fn begins_inside_a_member(&self) -> bool {
-        let first = self.incomplete.first();
-        first.is_some_and(|cut| cut.volume_index == 0 && cut.missing != "end")
-    }
-
-    fn is_late(&self, name: Option<&std::path::Path>) -> bool {
-        self.begins_inside_a_member() || self.archives[0].starts_late(name)
-    }
-
-    /// Whether it is one volume read by itself, with no member that goes on into another.
-    fn is_whole_alone(&self) -> bool {
-        let volume = &self.archives[0];
-        let last = volume.members().last();
-        self.start == rars_rs::VolumeStart::OnlyThis
-            && volume.is_volume()
-            && last.is_none_or(|member| !member.meta.is_split_after)
-    }
-
-    /// The engine doesn't miss a volume that only a member left out goes on into, nor one after
-    /// a set given whole. `pulled` are the volumes read for this call, if any were.
-    fn check_end(
-        &self,
-        pulled: Option<&[rars_rs::ParsedFile]>,
-        salvage: bool,
-    ) -> rars_rs::Result<()> {
-        if salvage || self.start == rars_rs::VolumeStart::OnlyThis {
-            return Ok(());
-        }
-        let cut = self.incomplete.first();
-        let cut_goes_on = pulled.is_none() && cut.is_some_and(|cut| cut.missing == "both");
-        let volumes = pulled.unwrap_or(&self.archives);
-        let last = volumes
-            .last()
-            .and_then(rars_rs::ParsedFile::has_next_volume);
-        if cut_goes_on || last == Some(true) {
-            return Err(rars_rs::Error::InVolume {
-                index: volumes.len(),
-                source: Box::new(rars_rs::Error::MissingVolume),
-            });
-        }
-        Ok(())
-    }
-
-    /// The engine calls a member that began earlier damaged, when a volume is missing.
-    fn refuse_cut_start(
-        &self,
-        salvage: bool,
-        chosen: impl Fn(usize) -> bool,
-    ) -> Result<(), JsValue> {
-        if salvage {
-            return Ok(());
-        }
-        let first = &self.archives[0];
-        if first.is_solid() && self.is_late(None) {
-            return Err(js_error(rars_rs::Error::SolidVolumesNotRead));
-        }
-        let cut = first.members().next();
-        let cut = cut.filter(|member| member.meta.is_split_before);
-        match cut {
-            Some(cut) if chosen(0) => Err(js_error(
-                rars_rs::Error::MissingVolume.at_entry(cut.meta.name, "decoding"),
-            )),
-            _ => Ok(()),
-        }
-    }
-
-    /// Refuses a read of a member that a volume on its own holds only the start of:
-    /// the rest is in the next volume, which wasn't given, so it is missing, as
-    /// reading the set would report. Salvage has left such members out already.
-    fn refuse_continued(&self, indices: &[usize]) -> Result<(), JsValue> {
-        let [archive] = self.archives.as_slice() else {
-            return Ok(());
+    fn open(
+        source: impl Into<rars_rs::Source>,
+        password: Option<Password>,
+        settings: &JsValue,
+        file_name: Option<String>,
+    ) -> Result<Self, JsValue> {
+        let opening = Opening {
+            password: password_bytes(password)?,
+            encoding: name_encoding(settings)?,
+            start: volume_start(settings)?,
+            file_name: file_name.map(PathBuf::from),
         };
-        let continued = archive.members().enumerate().any(|(index, member)| {
-            member.meta.is_split_after && !member.meta.is_split_before && indices.contains(&index)
-        });
-        if continued {
-            return Err(js_error(rars_rs::Error::InVolume {
-                index: 1,
-                source: Box::new(rars_rs::Error::MissingVolume),
-            }));
-        }
-        Ok(())
+        let options = read_options(opening.password.clone(), settings)?
+            .start(opening.start)
+            .file_name(opening.file_name.clone());
+        Archive::open_with_options(source, options)
+            .and_then(|archive| Self::list(archive, opening))
+            .map_err(js_error)
     }
 
-    fn resolve_call_encoding(
-        &self,
-        options: &mut rars_rs::ArchiveReadOptions<'_>,
-        next_volume: &mut Option<js_sys::Function>,
-    ) -> Result<Option<Vec<rars_rs::ParsedFile>>, JsValue> {
-        match options.legacy_name_encoding {
-            Some(LegacyNameEncoding::Detect) if next_volume.is_some() => {
-                let volumes = with_later_volumes(
-                    &self.archives,
-                    *options,
-                    self.cut_goes_on,
-                    next_volume.take(),
-                    |mut later| {
-                        let mut volumes = vec![self.archives[0].clone()];
-                        while volumes
-                            .last()
-                            .expect("the first volume is present")
-                            .has_next_volume()
-                            != Some(false)
-                        {
-                            let Some(volume) = later.next() else { break };
-                            volumes.push(volume?);
-                        }
-                        Ok(volumes)
-                    },
-                )?
-                .map_err(js_error)?;
-                options.legacy_name_encoding =
-                    rars_rs::detect_volume_legacy_name_encoding(&volumes);
-                Ok(Some(volumes))
-            }
-            Some(LegacyNameEncoding::Detect) => {
-                options.legacy_name_encoding = if self.detect_encoding {
-                    self.encoding
-                } else {
-                    rars_rs::detect_volume_legacy_name_encoding(&self.archives)
-                };
-                Ok(None)
-            }
-            None => {
-                options.legacy_name_encoding = self.encoding;
-                Ok(None)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// `test` once its options are settled.
-    fn test_with(
-        &self,
-        archives: &[rars_rs::ParsedFile],
-        options: rars_rs::ArchiveReadOptions<'_>,
-        progress: Option<js_sys::Function>,
-        next_volume: Option<js_sys::Function>,
-    ) -> Result<(), JsValue> {
-        // A volume on its own is the start of its set, so running out of it is a
-        // missing volume, as extraction and Python have it. Salvage stops there.
-        let lone_volume = !options.salvage
-            && !self.is_whole_alone()
-            && archives.len() == 1
-            && archives[0].is_volume();
-        if next_volume.is_some() || lone_volume {
-            return progress::watching(progress, || {
-                let count = progress::ReadCount::with_total("testing", None);
-                let result =
-                    with_later_volumes(archives, options, self.cut_goes_on, next_volume, |later| {
-                        archives[0].extract_with_volumes(later, options, |_| {
-                            Ok(count.counted(Box::new(std::io::sink())))
-                        })
-                    });
-                if matches!(result, Ok(Ok(()))) {
-                    count.finish();
-                }
-                result
-            })?
-            .map_err(js_error);
-        }
-        if progress.is_some() {
-            return progress::watching(progress, || test_counted(archives, options))
-                .map_err(js_error);
-        }
-        if archives.len() == 1 {
-            return archives[0].test_with_options(options).map_err(js_error);
-        }
-        rars_rs::extract_volumes_to_with_options(archives, options, |_| {
-            Ok(Box::new(std::io::sink()) as Box<dyn std::io::Write>)
+    fn list(archive: Archive<'static>, opening: Opening) -> rars_rs::Result<Self> {
+        let encoding = match opening.encoding {
+            Some(LegacyNameEncoding::Detect) => archive.detect_legacy_name_encoding(),
+            encoding => encoding,
+        };
+        let infos = archive
+            .members()?
+            .iter()
+            .map(|member| RarInfo::new(member, encoding))
+            .collect::<rars_rs::Result<_>>()?;
+        Ok(Self {
+            archive,
+            infos,
+            encoding,
+            opening,
         })
-        .map_err(js_error)
     }
 
-    /// Reads `indices` with each member that fails reported to `member_error`, as
-    /// Python's `on_member_error`. A reported member gets what was delivered for it
-    /// under salvage, and nothing otherwise: what a decoder wrote before it found
-    /// the failure isn't the member's own.
-    fn read_reporting(
+    fn first(&self) -> &rars_rs::ParsedFile {
+        self.archive.start_volume()
+    }
+
+    fn index_of(&self, name: &str) -> Option<usize> {
+        let named = |info: &RarInfo| info.name == name.as_bytes();
+        self.infos.iter().rposition(named)
+    }
+
+    fn member(&self, index: usize) -> Result<&ArchiveMember, JsValue> {
+        let members = self.archive.members().map_err(js_error)?;
+        members.get(index).ok_or_else(|| {
+            binding_error(
+                "ENTRY_NOT_FOUND",
+                &format!("no such archive entry index: {index}"),
+            )
+        })
+    }
+
+    /// `later_volume(index)` gives the volumes after the first, in place of those it was opened with.
+    fn reading(
+        &self,
+        password: Option<Vec<u8>>,
+        settings: &JsValue,
+        later_volume: Option<js_sys::Function>,
+    ) -> Result<Reading, JsValue> {
+        let password = password.or_else(|| self.opening.password.clone());
+        let options = read_options(password, settings)?;
+        let requested = name_encoding(settings)?;
+        let detects = requested == Some(LegacyNameEncoding::Detect);
+        let arrives = later_volume.is_some();
+        let _later = later_volume.map(callbacks::LaterVolumes::from);
+        let archive = if !arrives {
+            self.archive.clone()
+        } else if detects {
+            // Every name is wanted before the first is used.
+            self.archive.with_volumes(callbacks::later_volume)
+        } else {
+            let volumes = (1..).map_while(callbacks::later_volume);
+            self.archive.arriving(volumes)
+        };
+        let archive = archive.with(|_| options);
+        let encoding = if detects {
+            archive.detect_legacy_name_encoding()
+        } else {
+            requested.or(self.encoding)
+        };
+        // Detecting asks for volumes, and says nothing of one that couldn't be given.
+        if let Some(thrown) = callbacks::take_raised() {
+            return Err(thrown);
+        }
+        Ok(Reading {
+            archive: archive.with(|options| options.legacy_name_encoding(encoding)),
+            encoding,
+            _later,
+        })
+    }
+
+    fn read_members(
         &self,
         indices: &[usize],
         password: Option<Password>,
         settings: &JsValue,
         progress: Option<js_sys::Function>,
         member_error: Option<js_sys::Function>,
-    ) -> Result<Vec<Option<Vec<u8>>>, JsValue> {
-        // A set's reads count the outputs opened, which a member failing before its
-        // output would upset.
-        let later = |index: usize| match self.places.get(index) {
-            Some(&(0, at)) => self.archives[0]
-                .members()
-                .nth(at)
-                .is_none_or(|member| member.meta.is_split_after),
-            _ => true,
-        };
-        if self.archives.len() > 1 && indices.iter().any(|&index| later(index)) {
-            return Err(binding_error(
-                "INVALID_OPTION",
-                "onMemberError can't be combined with reading a member in a later volume; test() and extractAll() can carry on past those",
-            ));
-        }
-        let password = password_bytes(password)?.or_else(|| self.password.clone());
-        let mut options = read_options(password.as_deref(), settings)?;
-        self.resolve_call_encoding(&mut options, &mut None)?;
-        let report =
-            member_errors::Reporting::start(member_error, options.legacy_name_encoding, false);
-        let options = report
-            .as_ref()
-            .map_or(options, |report| report.handling(options));
-        let data = if progress.is_some() && self.archives.len() == 1 {
-            progress::watching(progress, || {
-                read_counted(&self.archives[0], indices, options)
-            })
-        } else if self.archives.len() == 1 {
-            self.archives[0].read_members_at_with_options(indices, options)
-        } else {
-            rars_rs::read_volume_members_at_with_options(&self.archives, indices, options)
-        };
-        if let Some(report) = report {
-            report.finish()?;
-        }
-        data.map_err(js_error)
-    }
-}
-
-/// Tests the archive or set a member at a time, counting each as it is verified.
-fn test_counted(
-    archives: &[rars_rs::ParsedFile],
-    options: rars_rs::ArchiveReadOptions<'_>,
-) -> rars_rs::Result<()> {
-    // The callback names directories and every member with a payload in archive
-    // order, a member at a time; each counts as it is verified.
-    let members: Vec<rars_rs::ArchiveMember> = if archives.len() == 1 {
-        archives[0].members().collect()
-    } else {
-        rars_rs::volume_members(archives)?
-    };
-    let mut sizes = members
-        .iter()
-        .filter(|member| member.meta.is_directory || member.meta.has_payload())
-        .map(|member| (!member.meta.is_directory).then_some(member.meta.unpacked_size))
-        .collect::<Vec<_>>()
-        .into_iter();
-    let total = members
-        .iter()
-        .filter(|member| member.meta.has_payload())
-        .map(|member| member.meta.unpacked_size)
-        .sum();
-    let count = progress::ReadCount::new("testing", total);
-    let mut previous = 0;
-    let mut tested = |_: &rars_rs::ExtractedEntryMeta| {
-        count.add(std::mem::take(&mut previous));
-        previous = sizes.next().flatten().unwrap_or(0);
-        Ok(())
-    };
-    if archives.len() == 1 {
-        archives[0].test_with_options_and_callback(options, &mut tested)?;
-    } else {
-        rars_rs::test_volumes_with_options_and_callback(archives, options, &mut tested)?;
-    }
-    count.finish();
-    Ok(())
-}
-
-/// Collects one member's bytes for `extractEach`.
-struct SharedBytes(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
-
-impl std::io::Write for SharedBytes {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-thread_local! {
-    /// The caller's next-volume function for the call in progress, and what it threw.
-    /// It is kept here, not in the volume iterator, because the core reads later volumes
-    /// through an iterator that must be `Send`, which a JavaScript function isn't; bare
-    /// WebAssembly has one thread, so the call that set it is the one that reads it.
-    static NEXT_VOLUME: std::cell::RefCell<Option<js_sys::Function>> =
-        const { std::cell::RefCell::new(None) };
-    static VOLUME_RAISED: std::cell::RefCell<Option<JsValue>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// A set's later volumes, pulled from the caller's function as the core reaches them.
-struct Arriving<'a> {
-    session: rars_rs::read_session::ReadSession<'a>,
-    /// Whether the next volume starts with more of the member that was left out.
-    cut_goes_on: bool,
-}
-
-impl Iterator for Arriving<'_> {
-    type Item = rars_rs::Result<rars_rs::ParsedFile>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let answer = NEXT_VOLUME.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|next| next.call0(&JsValue::NULL))
-        })?;
-        match answer {
-            Ok(volume) if volume.is_undefined() || volume.is_null() => {
-                let missing = std::mem::take(&mut self.cut_goes_on);
-                missing.then_some(Err(rars_rs::Error::MissingVolume))
-            }
-            Ok(volume) => match volume.dyn_into::<js_sys::Uint8Array>() {
-                Ok(bytes) => Some(self.session.read_owned(bytes.to_vec()).map(|mut volume| {
-                    self.cut_goes_on =
-                        self.cut_goes_on && rars_rs::drop_leading_fragment(&mut volume);
-                    volume
-                })),
-                Err(_) => Some(Err(rars_rs::Error::InvalidArgument(
-                    "a volume must be a Uint8Array",
-                ))),
-            },
-            Err(error) => {
-                VOLUME_RAISED.with(|slot| *slot.borrow_mut() = Some(error));
-                Some(Err(rars_rs::Error::InvalidArgument(
-                    "volumes raised an exception",
-                )))
-            }
-        }
-    }
-}
-
-/// Runs `run` with the set's later volumes: those opened with `archives`, or, given
-/// `next`, each pulled from it as needed until it returns undefined. What `next` threw
-/// is raised in place of the error it caused.
-fn with_later_volumes<T>(
-    archives: &[rars_rs::ParsedFile],
-    options: rars_rs::ArchiveReadOptions<'_>,
-    cut_goes_on: bool,
-    next: Option<js_sys::Function>,
-    run: impl FnOnce(
-        Box<dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send + '_>,
-    ) -> rars_rs::Result<T>,
-) -> Result<rars_rs::Result<T>, JsValue> {
-    let Some(next) = next else {
-        return Ok(run(Box::new(archives[1..].iter().cloned().map(Ok))));
-    };
-    let session = rars_rs::read_session::ReadSession::continuing(&archives[0], options);
-    NEXT_VOLUME.with(|slot| *slot.borrow_mut() = Some(next));
-    let result = run(Box::new(Arriving {
-        session,
-        cut_goes_on,
-    }));
-    NEXT_VOLUME.with(|slot| *slot.borrow_mut() = None);
-    match VOLUME_RAISED.with(|slot| slot.borrow_mut().take()) {
-        Some(error) => Err(error),
-        None => Ok(result),
+    ) -> Result<Vec<Vec<u8>>, JsValue> {
+        let reading = self.reading(password_bytes(password)?, settings, None)?;
+        let members = indices.iter().map(|&index| self.member(index));
+        let members = members.collect::<Result<Vec<_>, _>>()?;
+        let errors = member_errors::Reporting::start(member_error, reading.encoding, false);
+        reading.run("reading", progress, errors, |archive| {
+            archive.read_many(members)
+        })
     }
 }
 
@@ -1872,139 +1162,36 @@ impl rars_rs::old_volumes::SetFolder for JsFolder {
     }
 }
 
-/// The output directory as the Node worker sees it, for the link containment check.
-struct JsTree(js_sys::Function);
-
-impl JsTree {
-    fn ask(
-        &self,
-        path: &std::path::Path,
-        stored: bool,
-    ) -> std::io::Result<Option<std::path::PathBuf>> {
-        let answer = self
-            .0
-            .call2(&JsValue::NULL, &slash_path(path).into(), &stored.into())
-            .map_err(|_| std::io::Error::other("reading a link in the output directory failed"))?;
-        Ok(answer.as_string().map(std::path::PathBuf::from))
-    }
-
-    /// The target of the symlink made for the member stored as `stored`, wherever it was put.
-    fn read_created_link(
-        &self,
-        stored: &std::path::Path,
-    ) -> std::io::Result<Option<std::path::PathBuf>> {
-        self.ask(stored, true)
-    }
-}
-
-impl rars_rs::output_links::OutputTree for JsTree {
-    fn read_link(&self, path: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
-        self.ask(path, false)
-    }
-}
-
-/// A relative path as `/`-separated text, the form the worker joins onto its directory.
-/// An absolute path, as an `all` link's target may be, keeps its one leading `/`.
-fn slash_path(path: &std::path::Path) -> String {
-    let mut slashed = String::new();
-    for part in path.components() {
-        if part == std::path::Component::RootDir {
-            slashed.push('/');
-            continue;
-        }
-        if !slashed.is_empty() && !slashed.ends_with('/') {
-            slashed.push('/');
-        }
-        slashed.push_str(&part.as_os_str().to_string_lossy());
-    }
-    slashed
-}
-
-/// The member's stored and output paths, `/`-separated, as the library's extraction maps
-/// them under `rules`. They differ only when flattening. `None` when nothing is
-/// left of the name.
-fn output_paths(
-    meta: &rars_rs::ExtractedEntryMeta,
-    family: rars_rs::ArchiveFamily,
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-    flatten: bool,
-    rules: rars_rs::filename::NameRules,
-) -> rars_rs::Result<Option<(String, String)>> {
-    let Some((_, stored)) =
-        rars_rs::extract_engine::member_output_path(meta, family, encoding, rules)?
-    else {
-        return Ok(None);
-    };
-    let relative = if flatten {
-        rars_rs::output_staging::flat_relative(&stored)
-    } else {
-        stored.clone()
-    };
-    Ok(Some((slash_path(&stored), slash_path(&relative))))
-}
-
-/// Selected members decoded in one pass, counted as they decode. Unselected solid
-/// predecessors decode into a sink and aren't counted.
-fn read_counted(
-    archive: &rars_rs::ParsedFile,
-    indices: &[usize],
-    options: rars_rs::ArchiveReadOptions<'_>,
-) -> rars_rs::Result<Vec<Option<Vec<u8>>>> {
-    let selected: std::collections::HashSet<usize> = indices.iter().copied().collect();
-    let total = archive
-        .members()
-        .enumerate()
-        .filter(|(index, member)| selected.contains(index) && member.meta.has_payload())
-        .map(|(_, member)| member.meta.unpacked_size)
-        .sum();
-    let count = progress::ReadCount::new("reading", total);
-    let data =
-        archive.read_members_at_wrapped(indices, options, |_, writer| count.counted(writer))?;
-    count.finish();
-    Ok(data)
-}
-
-fn info_with_encoding(
-    member: rars_rs::ArchiveMember,
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-) -> rars_rs::Result<RarInfo> {
-    let display_name = String::from_utf8_lossy(&member.decoded_name(encoding)?).into_owned();
-    let mut info = info_from_member(member);
-    info.display_name = display_name;
-    Ok(info)
-}
-
-fn info_from_member(member: rars_rs::ArchiveMember) -> RarInfo {
-    let solid = member.is_solid();
-    let crc = member.crc32();
-    // A malformed extended time record still leaves the main header's time.
-    let times = member.times().unwrap_or_else(|_| rars_rs::FileTimes {
-        modified: member.meta.modification_time(),
-        ..Default::default()
-    });
-    let link = member.meta.is_redirection || member.is_legacy_unix_symlink();
-    let seconds = |time: Option<rars_rs::Timestamp>| {
-        time.map(|time| time.unix_seconds() as f64 + f64::from(time.nanoseconds()) / 1e9)
-    };
-    RarInfo {
-        mtime: seconds(times.modified),
-        atime: seconds(times.accessed),
-        birthtime: seconds(times.created),
-        display_name: String::from_utf8_lossy(&member.meta.name).into_owned(),
-        name: member.meta.name,
-        size: member.meta.unpacked_size as f64,
-        packed_size: member.meta.packed_size as f64,
-        crc,
-        host_os: member.meta.host_os.map(|os| os as f64),
-        file_attr: member.meta.file_attr as f64,
-        encrypted: member.meta.is_encrypted,
-        stored: member.meta.is_stored,
-        solid,
-        directory: member.meta.is_directory,
-        split_before: member.meta.is_split_before,
-        split_after: member.meta.is_split_after,
-        volume_index: 0,
-        link,
+impl RarInfo {
+    fn new(member: &ArchiveMember, encoding: Option<LegacyNameEncoding>) -> rars_rs::Result<Self> {
+        // A malformed extended time record still leaves the main header's time.
+        let times = member.times().unwrap_or_else(|_| rars_rs::FileTimes {
+            modified: member.meta.modification_time(),
+            ..Default::default()
+        });
+        let seconds = |time: Option<rars_rs::Timestamp>| {
+            time.map(|time| time.unix_seconds() as f64 + f64::from(time.nanoseconds()) / 1e9)
+        };
+        Ok(Self {
+            display_name: String::from_utf8_lossy(&member.decoded_name(encoding)?).into_owned(),
+            name: member.meta.name.clone(),
+            size: member.meta.unpacked_size as f64,
+            packed_size: member.meta.packed_size as f64,
+            crc: member.crc32(),
+            host_os: member.meta.host_os.map(|os| os as f64),
+            file_attr: member.meta.file_attr as f64,
+            mtime: seconds(times.modified),
+            atime: seconds(times.accessed),
+            birthtime: seconds(times.created),
+            encrypted: member.meta.is_encrypted,
+            stored: member.meta.is_stored,
+            solid: member.is_solid(),
+            directory: member.meta.is_directory,
+            split_before: member.meta.is_split_before,
+            split_after: member.meta.is_split_after,
+            volume_index: member.volume_index(),
+            link: member.meta.is_redirection || member.is_legacy_unix_symlink(),
+        })
     }
 }
 
@@ -2249,21 +1436,19 @@ impl RarBuilder {
         settings: JsValue,
         max_staged_bytes: Option<f64>,
     ) -> Result<RarBuilder, JsValue> {
-        let password = password_bytes(password)?.or_else(|| archive.password.clone());
-        let mut options = read_options(password.as_deref(), &settings)?;
-        if archive.start == rars_rs::VolumeStart::OnlyThis && archive.is_volume() {
+        if archive.opening.start == VolumeStart::OnlyThis && archive.is_volume() {
             return Err(binding_error(
                 "INVALID_OPTION",
                 "an archive opened with start: \"only_this\" can't rewrite its volume set; open it without that",
             ));
         }
-        archive.refuse_cut_start(options.salvage, |_| true)?;
-        archive.check_end(None, options.salvage).map_err(js_error)?;
-        archive.resolve_call_encoding(&mut options, &mut None)?;
-        let (first, later) = archive
-            .archives
-            .split_first()
-            .expect("a file has a first volume");
+        let password = password_bytes(password)?.or_else(|| archive.opening.password.clone());
+        let reading = archive.reading(password.clone(), &settings, None)?;
+        let archives = reading.archive.parsed_volumes().map_err(js_error)?;
+        let options = read_options(password.clone(), &settings)?;
+        let options = options.legacy_name_encoding(reading.encoding);
+        let options = options.as_read();
+        let (first, later) = archives.split_first().expect("a file has a first volume");
         if preserve {
             let issues = first.rewrite_preservation_issues();
             if !issues.is_empty() {
@@ -2291,7 +1476,7 @@ impl RarBuilder {
             inner,
             resources: rars_rs::WriterResources::default(),
             rewrite: Some(Rewrite {
-                archives: archive.archives.clone(),
+                archives,
                 password,
                 settings,
                 payloads: payloads
@@ -2402,7 +1587,7 @@ impl RarBuilder {
             Some(limit) => limit,
             None => rars_rs::rewrite_payload_bytes(&payloads).map_err(js_error)?,
         };
-        let options = read_options(rewrite.password.as_deref(), &rewrite.settings)?;
+        let options = read_options(rewrite.password.clone(), &rewrite.settings)?;
         let mut builder = self.inner.clone();
         let raised = std::cell::RefCell::new(None);
         let (first, later) = rewrite
@@ -2412,7 +1597,7 @@ impl RarBuilder {
         let staged = first.with_rewrite_payloads(
             later,
             &payloads,
-            options,
+            options.as_read(),
             &rars_rs::RewriteStaging {
                 directory: std::path::PathBuf::new(),
                 max_staged_bytes: limit,
@@ -2755,15 +1940,15 @@ fn read_limit(settings: &JsValue, key: &str) -> Result<Option<u64>, JsValue> {
 }
 
 /// Which of a set's volumes the archive was opened to read; `set` unless `settings` says.
-fn volume_start(settings: &JsValue) -> Result<rars_rs::VolumeStart, JsValue> {
+fn volume_start(settings: &JsValue) -> Result<VolumeStart, JsValue> {
     let start = opt_value(settings, "start")?;
     if start.is_null() || start.is_undefined() {
-        return Ok(rars_rs::VolumeStart::Set);
+        return Ok(VolumeStart::Set);
     }
     match start.as_string().as_deref() {
-        Some("set") => Ok(rars_rs::VolumeStart::Set),
-        Some("here") => Ok(rars_rs::VolumeStart::Here),
-        Some("only_this") => Ok(rars_rs::VolumeStart::OnlyThis),
+        Some("set") => Ok(VolumeStart::Set),
+        Some("here") => Ok(VolumeStart::Here),
+        Some("only_this") => Ok(VolumeStart::OnlyThis),
         _ => Err(binding_error(
             "INVALID_OPTION",
             "start must be \"set\", \"here\" or \"only_this\"",
@@ -2771,33 +1956,36 @@ fn volume_start(settings: &JsValue) -> Result<rars_rs::VolumeStart, JsValue> {
     }
 }
 
-fn read_options<'a>(
-    password: Option<&'a [u8]>,
-    settings: &JsValue,
-) -> Result<rars_rs::ArchiveReadOptions<'a>, JsValue> {
-    let mut options = rars_rs::ArchiveReadOptions::with_optional_password(password);
+fn name_encoding(settings: &JsValue) -> Result<Option<LegacyNameEncoding>, JsValue> {
     let encoding = opt_value(settings, "legacyNameEncoding")?;
-    if !encoding.is_null() && !encoding.is_undefined() {
-        options.legacy_name_encoding = Some(
-            encoding
-                .as_string()
-                .ok_or_else(|| {
-                    binding_error("INVALID_OPTION", "legacyNameEncoding must be a string")
-                })?
-                .parse()
-                .map_err(js_error)?,
-        );
+    if encoding.is_null() || encoding.is_undefined() {
+        return Ok(None);
     }
-    options.max_header_count = read_limit(settings, "maxHeaderCount")?;
-    options.max_header_bytes = read_limit(settings, "maxHeaderBytes")?;
-    options.max_member_output_bytes = read_limit(settings, "maxMemberOutputBytes")?;
-    options.max_total_output_bytes = read_limit(settings, "maxTotalOutputBytes")?;
-    options.max_reader_workspace_bytes = read_limit(settings, "maxReaderWorkspaceBytes")?;
-    options.rar50_dictionary_size_limit = read_limit(settings, "maxRar50DictionaryBytes")?;
-    options.rar50_buffered_decode_limit = read_limit(settings, "maxRar50BufferedMemberBytes")?;
-    options.allow_rar3_vm_programs = opt_bool(settings, "allowRar3VmPrograms")?;
-    options.salvage = opt_bool(settings, "salvage")?;
-    Ok(options)
+    let encoding = encoding
+        .as_string()
+        .ok_or_else(|| binding_error("INVALID_OPTION", "legacyNameEncoding must be a string"))?;
+    encoding.parse().map(Some).map_err(js_error)
+}
+
+fn read_options(
+    password: Option<Vec<u8>>,
+    settings: &JsValue,
+) -> Result<ReadOptions<'static>, JsValue> {
+    let options = ReadOptions::new()
+        .legacy_name_encoding(name_encoding(settings)?)
+        .max_header_count(read_limit(settings, "maxHeaderCount")?)
+        .max_header_bytes(read_limit(settings, "maxHeaderBytes")?)
+        .max_member_output_bytes(read_limit(settings, "maxMemberOutputBytes")?)
+        .max_total_output_bytes(read_limit(settings, "maxTotalOutputBytes")?)
+        .max_reader_workspace_bytes(read_limit(settings, "maxReaderWorkspaceBytes")?)
+        .max_rar50_dictionary_bytes(read_limit(settings, "maxRar50DictionaryBytes")?)
+        .max_rar50_buffered_member_bytes(read_limit(settings, "maxRar50BufferedMemberBytes")?)
+        .rar3_vm_programs(opt_bool(settings, "allowRar3VmPrograms")?)
+        .salvage(opt_bool(settings, "salvage")?);
+    Ok(match password {
+        Some(password) => options.password(password),
+        None => options,
+    })
 }
 
 // This export exists only in the test engine built by coverage-wasm.py.
@@ -2815,19 +2003,8 @@ mod host_tests {
                 .add_bytes(b"same".to_vec(), payload.to_vec(), None, None)
                 .unwrap();
         }
-        let archive = rars_rs::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let infos: Vec<_> = archive.members().map(super::info_from_member).collect();
-        let file = super::RarFile {
-            places: (0..infos.len()).map(|index| (0, index)).collect(),
-            infos,
-            encoding: None,
-            detect_encoding: false,
-            archives: vec![archive],
-            password: None,
-            incomplete: Vec::new(),
-            start: rars_rs::VolumeStart::Set,
-            cut_goes_on: false,
-        };
+        let archive = rars_rs::Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let file = super::RarFile::list(archive, super::Opening::default()).unwrap();
         assert_eq!(file.get_info("same").unwrap().size, 6.0);
     }
 
@@ -2843,11 +2020,9 @@ mod host_tests {
                     .add_bytes(name.to_vec(), b"repeated payload ".repeat(4), None, None)
                     .unwrap();
             }
-            let archive = rars_rs::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            let flags: Vec<_> = archive
-                .members()
-                .map(|member| super::info_from_member(member).solid)
-                .collect();
+            let archive = rars_rs::Archive::open(builder.to_bytes().unwrap()).unwrap();
+            let file = super::RarFile::list(archive, super::Opening::default()).unwrap();
+            let flags: Vec<_> = file.infos.iter().map(|info| info.solid).collect();
             assert_eq!(flags, [false, true], "{version:?}");
         }
     }

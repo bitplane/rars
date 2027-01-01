@@ -308,6 +308,9 @@ fn a_call_with_nothing_to_read_still_starts_and_finishes() {
                 .map(drop)
                 .unwrap()
         }),
+        watched(&archive, |archive| {
+            archive.extract_members_to(&[], keep_all).map(drop).unwrap()
+        }),
     ] {
         assert_eq!(seen.totals, Some((Some(0), Some(0))));
         assert!(seen.ended && seen.finished.is_empty());
@@ -349,6 +352,26 @@ fn a_set_with_a_volume_missing_has_no_totals_and_does_not_finish() {
     assert!(!seen.ended);
     assert!(seen.finished.len() < set.members.len());
     assert!(seen.finished.contains(&(0, Verified)));
+}
+
+#[test]
+fn members_listed_from_a_set_with_a_volume_missing_have_totals() {
+    let set = set(ArchiveVersion::Rar50, true, false);
+    let dir = scratch::case("progress-short");
+    let paths = set.write(&dir, 0..set.volumes.len() - 1);
+    let archive = Archive::open(&paths[0]).unwrap();
+    let listed = archive.members().unwrap();
+    let (read, seen) = watched(&archive, |archive| archive.read(&listed[0]));
+    assert!(read.unwrap() == set.members[0].1);
+    let size = set.members[0].1.len() as u64;
+    assert_eq!(seen.totals, Some((Some(size), Some(1))));
+    assert_eq!((seen.completed, seen.ended), (size, true));
+
+    let (past, seen) = watched(&archive, |archive| {
+        archive.extract_members_to(&[0, listed.len()], keep_all)
+    });
+    assert_eq!(*past.unwrap_err().root_cause(), Error::MissingVolume);
+    assert_eq!(seen.totals, Some((None, None)));
 }
 
 #[test]
@@ -421,6 +444,12 @@ fn a_member_not_asked_for_is_reported_only_when_it_is_decoded() {
             watched(&archive, |archive| {
                 archive
                     .extract_all_with_options(&*out, options)
+                    .map(drop)
+                    .unwrap()
+            }),
+            watched(&archive, |archive| {
+                archive
+                    .extract_members_to(&[0, 2], keep_all)
                     .map(drop)
                     .unwrap()
             }),

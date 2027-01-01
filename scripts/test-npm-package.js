@@ -602,6 +602,8 @@ await check("directories, links and every time round-trip", async () => {
     assert.equal(file.isLink, false);
     await assert.rejects(file.readLink(), (error) => error.code === "INVALID_OPTION");
     if (modern) {
+      // Its target is in its header, and it stores no data.
+      await assert.rejects(link.bytes(), (error) => error.code === "INVALID_OPTION");
       assert.equal(file.atime.valueOf(), atime.valueOf());
       assert.equal(file.birthtime.valueOf(), birthtime.valueOf());
     }
@@ -697,7 +699,7 @@ await check("a redirection that stores data reads the same with progress", async
   assert.deepEqual(await entry.bytes(), LARGE);
   assert.deepEqual(await entry.bytes({ onProgress: () => {} }), LARGE);
   assert.deepEqual(await archive.readMany(["hello.txt", "large.txt"], { onProgress: () => {} }), [HELLO, LARGE]);
-  // The engine's own events; the last one counts what the call returned, nothing for a test.
+  // The engine's own events.
   const tested = [];
   await archive.test({ onProgress: (event) => tested.push(event) });
   const both = LARGE.length + HELLO.length;
@@ -793,7 +795,7 @@ await check("Node path input and atomic file output work", async () => {
     await rm(start);
     await writeFile(stub, "MZ some other program");
     const cutOff = await RarArchive.open(paths[1]);
-    assert.deepEqual(cutOff.volumePaths, [paths[1]]);
+    assert.deepEqual(cutOff.volumePaths, paths.slice(1));
     cutOff.close();
     await writeFile(stub, Buffer.concat([Buffer.from("MZ"), Buffer.alloc(4096), startBytes]));
     const selfExtracting = await RarArchive.open(paths[1]);

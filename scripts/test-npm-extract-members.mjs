@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -31,23 +31,24 @@ async function repeated(options) {
   return parts;
 }
 
-async function extractsEach(archive, options) {
+async function extractsEach(archive, solid) {
   assert.deepEqual(archive.entries.map((entry) => entry.name), ["same.txt", "big.bin", "same.txt"]);
-  for (const [index, data] of [[0, "first"], [2, "second"]]) {
+  // A solid archive has what comes before the second decoded for it, which counts too.
+  for (const [index, data, total] of [[0, "first", 5], [2, "second", solid ? 5011 : 6]]) {
     for (const overwrite of [false, true]) {
       const out = fresh();
       const events = [];
       const onProgress = (event) => events.push(event);
-      const file = await archive.entries[index].extract(out, { ...options, overwrite, onProgress });
+      const file = await archive.entries[index].extract(out, { overwrite, onProgress });
       assert.equal(file, path.join(out, "same.txt"));
       assert.equal(await readFile(file, "utf8"), data);
       assert.deepEqual(await readdir(out), ["same.txt"]);
       const totals = new Set(events.map((event) => event.total).filter((total) => total > 0));
-      assert.deepEqual([...totals], [data.length]);
+      assert.deepEqual([...totals], [total]);
     }
   }
   const out = fresh();
-  assert.deepEqual(await archive.extractAll(out, { ...options, members: [archive.entries[2], "big.bin"] }),
+  assert.deepEqual(await archive.extractAll(out, { members: [archive.entries[2], "big.bin"] }),
     ["big.bin", "same.txt"].map((name) => path.join(out, name)));
   assert.equal(await readFile(path.join(out, "same.txt"), "utf8"), "second");
 }
@@ -56,7 +57,7 @@ try {
   for (const settings of [{ level: 0 }, { level: 3, solid: true }, { level: 0, volumeSize: 2000 }]) {
     for (const salvage of [false, true]) {
       await check(`one of two entries with a name extracts alone: ${JSON.stringify({ ...settings, salvage })}`, async () => {
-        await extractsEach(await RarArchive.open(await repeated(settings), { salvage }));
+        await extractsEach(await RarArchive.open(await repeated(settings), { salvage }), settings.solid);
       });
     }
   }
@@ -117,6 +118,115 @@ try {
             (error) => error.code === "CHECKSUM_MISMATCH", label);
           assert.equal(await readFile(path.join(strict, "same.txt"), "utf8"), "first", label);
         }
+      }
+    }
+  });
+
+  await check("only the members chosen are reported, and gone past", async () => {
+    for (const settings of [{}, { volumeSize: 2000 }]) {
+      const archive = await RarArchive.open(await failing(settings, true));
+      for (const members of [[0, 2, 3], [0, 3]]) {
+        const failed = [];
+        const written = await archive.extractAll(fresh(), {
+          members: members.map((index) => archive.entries[index]),
+          onMemberError: (error) => failed.push([error.member, error.code]),
+        });
+        assert.deepEqual(written.map((file) => path.basename(file)), ["same.txt", "last.txt"]);
+        assert.deepEqual(failed, members.includes(2) ? [["same.txt", "CHECKSUM_MISMATCH"]] : []);
+      }
+    }
+  });
+
+  await check("a link nobody chose is not read", async () => {
+    const writer = new RarWriter({ version: "rar29", level: 0 }).addSymlink("link", "the target").add("a.txt", "a");
+    const data = await writer.bytes();
+    data[Buffer.from(data).indexOf("the target")] ^= 1;
+    const archive = await RarArchive.open(data);
+    await assert.rejects(archive.extractAll(fresh()), (error) => error.code === "CHECKSUM_MISMATCH");
+    const written = await archive.extractAll(fresh(), { members: ["a.txt"] });
+    assert.deepEqual(written.map((file) => path.basename(file)), ["a.txt"]);
+  });
+
+  await check("a member the worker can't write is the one reported", async () => {
+    const extracted = async (data, prepare) => {
+      const out = fresh();
+      await mkdir(out);
+      await prepare?.(out);
+      const failed = [];
+      const onMemberError = (error) => failed.push([error.member, error.code]);
+      const written = await (await RarArchive.open(data)).extractAll(out, { onMemberError });
+      return [written.map((file) => path.relative(out, file)), failed];
+    };
+    const linked = await new RarWriter({ version: "rar50", level: 0 })
+      .add("a.txt", "damaged").addSymlink("link", "a.txt").add("z.txt", "last").bytes();
+    const broken = redirect(linked, "link", HARD_LINK);
+    broken[Buffer.from(broken).indexOf("damaged")] ^= 1;
+    assert.deepEqual(await extracted(broken),
+      [["z.txt"], [["a.txt", "CHECKSUM_MISMATCH"], ["link", "INVALID_ARCHIVE"]]]);
+
+    const twice = await new RarWriter({ level: 0 }).add("same.txt", "1").add("qqqq.txt", "2").add("z.txt", "3").bytes();
+    assert.deepEqual(await extracted(renamed(twice, "qqqq.txt", "same.txt")),
+      [["same.txt", "z.txt"], [["same.txt", "INVALID_ARCHIVE"]]]);
+
+    const climbing = await new RarWriter({ level: 0 }).add("qq", "1").add("z.txt", "2").bytes();
+    assert.deepEqual(await extracted(renamed(climbing, "qq", "..")), [["z.txt"], [["..", "UNSAFE_ENTRY_NAME"]]]);
+
+    const long = `${"n".repeat(300)}.txt`;
+    const lengthy = await new RarWriter({ level: 0 }).add("a.txt", "1").add(long, "2").add("z.txt", "3").bytes();
+    assert.deepEqual(await extracted(lengthy), [["a.txt", "z.txt"], [[long, "IO"]]]);
+
+    const through = await new RarWriter({ level: 0 }).add("d/a.txt", "1").add("z.txt", "2").bytes();
+    if (process.platform !== "win32") {
+      assert.deepEqual(await extracted(through, (out) => symlink(temporary, path.join(out, "d"))),
+        [["z.txt"], [["d/a.txt", "UNSAFE_ENTRY_NAME"]]]);
+    }
+
+    // The disk's own refusal still ends the call, before anything after it, and blames no member.
+    const out = fresh();
+    await mkdir(path.join(out, "d"), { recursive: true });
+    await writeFile(path.join(out, "d", "a.txt"), "already there");
+    const failed = [];
+    await assert.rejects((await RarArchive.open(through)).extractAll(out, { onMemberError: (error) => failed.push(error) }),
+      (error) => error.code === "IO" && error.details.systemCode === "EEXIST" && error.written.length === 0);
+    assert.deepEqual(failed, []);
+  });
+
+  await check("a member refused for its name still gives a solid archive its history", async () => {
+    const noise = Uint8Array.from({ length: 4000 }, (_, index) => (index * index * 7919) >> 5);
+    const writer = new RarWriter({ version: "rar50", solid: true }).add("qq", noise).add("z.txt", noise);
+    const data = renamed(await writer.bytes(), "qq", "..");
+    const entries = (await RarArchive.open(data)).entries;
+    assert.ok(entries[1].compressedSize * 2 < entries[0].compressedSize, "z.txt repeats the one refused");
+    const damaged = Uint8Array.from(data);
+    damaged[Buffer.from(data).indexOf("..") + 500] ^= 1;
+    for (const [bytes, kept, also] of [[data, ["z.txt"], []], [damaged, [], ["z.txt"]]]) {
+      const failed = [];
+      const archive = await RarArchive.open(bytes);
+      const written = await archive.extractAll(fresh(), { onMemberError: (error) => failed.push([error.member, error.code]) });
+      assert.deepEqual(written.map((file) => path.basename(file)), kept);
+      assert.deepEqual(failed[0], ["..", "UNSAFE_ENTRY_NAME"]);
+      assert.deepEqual(failed.slice(1).map(([member]) => member), also);
+      await assert.rejects(archive.extractAll(fresh()), (error) => error.code === "UNSAFE_ENTRY_NAME");
+    }
+  });
+
+  await check("progress ends where the engine got to", async () => {
+    for (const solid of [false, true]) {
+      const writer = new RarWriter({ version: "rar50", solid });
+      for (const name of ["a", "b", "c"]) writer.add(name, new Uint8Array(1000).fill(name.charCodeAt(0)));
+      const archive = await RarArchive.open(await writer.bytes());
+      const members = [archive.entries[2]];
+      for (const [run, total] of [
+        [(options) => members[0].bytes(options), solid ? 3000 : 1000],
+        [(options) => archive.readMany(members, options), solid ? 3000 : 1000],
+        [(options) => archive.extractAll(fresh(), { ...options, members }), solid ? 3000 : 1000],
+        [(options) => archive.test(options), 3000],
+      ]) {
+        const counts = [];
+        let last;
+        await run({ onProgress: (event) => { last = event; counts.push(event.completed); } });
+        assert.deepEqual(counts, [...counts].sort((left, right) => left - right), `solid=${solid}`);
+        assert.deepEqual([last.completed, last.total], [total, total], `solid=${solid}`);
       }
     }
   });

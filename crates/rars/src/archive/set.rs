@@ -49,7 +49,7 @@ pub(super) struct VolumeSet {
     starts_late: bool,
     /// The volumes after `start_volume`, as far as they have been read.
     later: Mutex<Vec<Arc<ParsedFile>>>,
-    listing: OnceLock<Listing>,
+    listing: OnceLock<Box<Listing>>,
 }
 
 pub(super) struct Listing {
@@ -59,6 +59,9 @@ pub(super) struct Listing {
     by_name: OnceLock<Vec<usize>>,
     /// How many volumes the members were listed from.
     volumes: usize,
+    pub(super) missing: Option<usize>,
+    /// What replaces this once the missing volume turns up. Callers may still hold members of it.
+    longer: OnceLock<Box<Listing>>,
     /// The fragments of a salvaged set's `incomplete` members.
     left_out: Vec<FragmentPlace>,
 }
@@ -153,10 +156,11 @@ impl VolumeSet {
         later: Vec<Arc<ParsedFile>>,
         options: &ReadOptions<'_>,
     ) -> Self {
+        let name = first.file_source_path().or(options.file_name.as_deref());
         Self {
             id: ArchiveId::default(),
             solid: first.is_solid(),
-            starts_late: first.starts_late(first.file_source_path()),
+            starts_late: first.starts_late(name),
             start_volume: Arc::new(first),
             rest,
             start: options.start,
@@ -212,11 +216,8 @@ impl VolumeSet {
             return Some(Ok(Arc::clone(&self.start_volume)));
         };
         // One that turned up since would have members that the listing doesn't.
-        if self
-            .listing
-            .get()
-            .is_some_and(|listing| index >= listing.volumes)
-        {
+        let listing = self.last_listing();
+        if listing.is_some_and(|listing| !self.may_grow(listing) && index >= listing.volumes) {
             return None;
         }
         if let Some(volume) = self.known().get(at) {
@@ -267,13 +268,40 @@ impl VolumeSet {
         })
     }
 
+    fn last_listing(&self) -> Option<&Listing> {
+        let mut last = self.listing.get()?;
+        while let Some(longer) = last.longer.get() {
+            last = longer;
+        }
+        Some(last)
+    }
+
+    /// A salvaged set stays as it was listed, without the members it left out.
+    fn may_grow(&self, listing: &Listing) -> bool {
+        listing.missing.is_some() && !self.salvage
+    }
+
     pub(super) fn listing(&self, read: ArchiveReadOptions<'_>) -> Result<&Listing> {
-        if let Some(listing) = self.listing.get() {
-            return Ok(listing);
+        let last = self.last_listing();
+        if let Some(listing) = last {
+            let grown = self.may_grow(listing)
+                && self
+                    .volume(&mut self.session(read), listing.volumes)
+                    .is_some();
+            if !grown {
+                return Ok(listing);
+            }
         }
         read.check_cancelled()?;
-        let listing = self.list(read)?;
-        Ok(self.listing.get_or_init(|| listing))
+        let listing = Box::new(self.list(read)?);
+        let Some(last) = last else {
+            return Ok(self.listing.get_or_init(|| listing));
+        };
+        // What follows a volume marked as the last is another set's.
+        if listing.volumes == last.volumes {
+            return Ok(last);
+        }
+        Ok(last.longer.get_or_init(|| listing))
     }
 
     fn list(&self, read: ArchiveReadOptions<'_>) -> Result<Listing> {
@@ -281,8 +309,10 @@ impl VolumeSet {
         let mut left_out = Vec::new();
         let mut members: Vec<_>;
         let mut count = 1;
+        let mut missing;
         if self.is_set() && (self.salvage || !matches!(self.rest, Rest::Nowhere)) {
-            let volumes = self.every_volume(read)?;
+            let volumes;
+            (volumes, missing) = self.volumes_there(read)?;
             count = volumes.len();
             if self.salvage {
                 let fragments;
@@ -302,11 +332,16 @@ impl VolumeSet {
                 set.push_without(volume, &here)
                     .map_err(|error| error.in_volume(index))?;
             }
-            members = set
-                .finish()
-                .map_err(|error| error.in_volume(volumes.len()))?;
+            missing = missing.or(set.is_pending().then_some(count));
+            members = set.into_members();
         } else {
             members = self.start_volume.members().collect();
+            let goes_on = self.start_volume.has_next_volume() == Some(true)
+                || members.last().is_some_and(|last| last.meta.is_split_after);
+            missing = goes_on.then_some(count);
+        }
+        if self.is_alone() {
+            missing = None;
         }
         if self.cut_start() == CutStart::LeftOut
             && members
@@ -336,6 +371,8 @@ impl VolumeSet {
             incomplete,
             by_name: OnceLock::new(),
             volumes: count,
+            missing,
+            longer: OnceLock::new(),
             left_out,
         })
     }
@@ -357,23 +394,24 @@ impl VolumeSet {
         &self,
         read: ArchiveReadOptions<'_>,
     ) -> Result<Vec<Arc<ParsedFile>>> {
+        match self.volumes_there(read)? {
+            (_, Some(missing)) if !self.salvage => Err(Error::MissingVolume.in_volume(missing)),
+            (volumes, _) => Ok(volumes),
+        }
+    }
+
+    /// The volumes up to the first that is missing, and its index.
+    pub(super) fn volumes_there(
+        &self,
+        read: ArchiveReadOptions<'_>,
+    ) -> Result<(Vec<Arc<ParsedFile>>, Option<usize>)> {
         let mut volumes = Vec::new();
         for volume in self.in_order(read) {
             volumes.push(volume.map_err(|error| error.in_volume(volumes.len()))?);
         }
         let goes_on = volumes.last().and_then(|last| last.has_next_volume()) == Some(true);
-        if goes_on && !self.salvage {
-            return Err(Error::MissingVolume.in_volume(volumes.len()));
-        }
-        Ok(volumes)
-    }
-
-    /// The volumes whose headers say what the archive is like: one alone misses no other.
-    pub(super) fn headers(&self, read: ArchiveReadOptions<'_>) -> Result<Vec<Arc<ParsedFile>>> {
-        match self.rest {
-            Rest::Nowhere => Ok(vec![Arc::clone(&self.start_volume)]),
-            Rest::Given | Rest::Beside(_) | Rest::Asked(_) => self.every_volume(read),
-        }
+        let missing = goes_on.then_some(volumes.len());
+        Ok((volumes, missing))
     }
 
     pub(super) fn path_of(&self, index: usize) -> Option<PathBuf> {
@@ -443,8 +481,12 @@ impl VolumeSet {
         indices: &HashSet<usize>,
         arriving: bool,
     ) -> Result<Option<Span>> {
-        // A set that can't be listed can still be read up to what is wrong with it.
+        // A set that can't be listed, or not that far, can still be read up to what is wrong with it.
         let listing = (!arriving).then(|| self.listing(read).ok()).flatten();
+        let listing = listing.filter(|listing| {
+            let listed = |&index: &usize| index < listing.members.len();
+            listing.missing.is_none() || indices.iter().all(listed)
+        });
         let Some(listing) = listing else {
             return Ok(indices.iter().max().map(|last| Span {
                 from: Place::default(),

@@ -17,7 +17,7 @@ use crate::{
     ExtractedLink, ExtractionDecision, ExtractionOutcome, IncompleteMember, MemberReader, Result,
 };
 use set::{Later, Listing, VolumeSet};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -154,12 +154,14 @@ impl<'a> Archive<'a> {
         }
     }
 
-    /// Every member, in archive order. One split across volumes is listed once.
+    /// Every member of the volumes there are, in archive order. One split
+    /// across volumes is listed once.
     ///
-    /// Fails with [`Error::MissingVolume`] when a volume of the set isn't
-    /// there. [`ReadOptions::salvage`] lists what there is instead, and so
-    /// does [`VolumeStart::OnlyThis`]. A volume opened from bytes or a reader
-    /// has no name to find others by, so it lists only its own members.
+    /// When a later volume isn't there the list ends before it, and
+    /// [`Self::missing_volume`] says so. A member that goes on into that volume
+    /// is listed, and reading it fails with [`Error::MissingVolume`]. Once the
+    /// volume is there, this lists its members too. A volume opened from bytes
+    /// or a reader has no name to find others by.
     pub fn members(&self) -> Result<&[ArchiveMember]> {
         Ok(&self.listing()?.members)
     }
@@ -174,6 +176,16 @@ impl<'a> Archive<'a> {
     /// them isn't read: with [`ReadOptions::salvage`] or [`VolumeStart::Here`].
     pub fn incomplete_members(&self) -> Result<&[IncompleteMember]> {
         Ok(&self.listing()?.incomplete)
+    }
+
+    /// The volume that [`Self::members`] stops short of, counting the one the
+    /// set is read from as 0. `None` when the set is whole, or is read with
+    /// [`VolumeStart::OnlyThis`].
+    ///
+    /// RAR 1.3 to 2.0 volumes don't record that another follows, so there only
+    /// a member that goes on into it tells.
+    pub fn missing_volume(&self) -> Result<Option<usize>> {
+        Ok(self.listing()?.missing)
     }
 
     fn listing(&self) -> Result<&Listing> {
@@ -290,6 +302,38 @@ impl<'a> Archive<'a> {
     /// failed, may have been written. Skipping a file in a solid archive is
     /// refused unless [`ReadOptions::solid_skip_budget`] allows it.
     pub fn extract_to(&self, sink: impl MemberSink) -> Result<ExtractionOutcome> {
+        self.extract_into(None, sink)
+    }
+
+    /// Reads as [`Self::extract_to`] does, but only the members with these
+    /// [indices](ArchiveMember::index), and no volume past the last of them.
+    ///
+    /// `sink` isn't asked about the others. A solid archive has those before
+    /// the last one chosen decoded too, and they count towards the limits.
+    pub fn extract_members_to(
+        &self,
+        members: &[usize],
+        sink: impl MemberSink,
+    ) -> Result<ExtractionOutcome> {
+        self.extract_into(Some(&members.iter().copied().collect()), sink)
+    }
+
+    fn extract_into(
+        &self,
+        chosen: Option<&HashSet<usize>>,
+        sink: impl MemberSink,
+    ) -> Result<ExtractionOutcome> {
+        let span = match chosen {
+            Some(chosen) => {
+                let read = self.options.as_read();
+                let Some(span) = self.set.span_of(read, chosen, self.arriving.is_some())? else {
+                    self.reading_nothing::<()>()?;
+                    return Ok(ExtractionOutcome::Complete);
+                };
+                Some(span)
+            }
+            None => None,
+        };
         let arriving = self.take_arriving()?;
         let takes_links = sink.takes_links();
         let taking = RefCell::new(Taking {
@@ -303,20 +347,23 @@ impl<'a> Archive<'a> {
             let member = taking.link.take().expect("a link is asked about first");
             taking.sink.link(&member, link)
         };
-        self.reading(arriving.is_some(), None, |read| {
+        let emitting = Cell::new(true);
+        self.reading(arriving.is_some(), chosen, |read| {
             let mut selector = SinkSelector {
                 archive: &self.set.id,
                 solid: self.set.solid,
                 taking: &taking,
                 takes_links,
+                chosen,
+                emitting: &emitting,
             };
             let links = if takes_links {
-                Links::Emit(&mut link)
+                Links::EmitChosen(&mut link, &emitting)
             } else {
                 Links::Skip
             };
             self.set
-                .walk_chosen(read, arriving, None, links, &mut selector)
+                .walk_chosen(read, arriving, span, links, &mut selector)
         })?;
         Ok(if taking.into_inner().stopped {
             ExtractionOutcome::Stopped
@@ -363,8 +410,13 @@ impl<'a> Archive<'a> {
         let Some(progress) = self.options.progress else {
             return read(options);
         };
-        // One that can't be listed is read as far as it goes, with no totals.
-        let listed = (!arriving).then(|| self.members().ok()).flatten();
+        // A set that can't be listed, or not whole, is read as far as it goes, with no totals.
+        let listing = (!arriving).then(|| self.listing().ok()).flatten();
+        let listed = listing.map(|listing| listing.members.as_slice());
+        let listed = listed.filter(|members| {
+            let wanted = wanted.is_some_and(|wanted| wanted.iter().all(|&at| at < members.len()));
+            wanted || options.salvage || listing.is_some_and(|listing| listing.missing.is_none())
+        });
         let (solid, is_set) = (self.set.solid, self.set.is_set());
         let tracker = ReadTracker::start(progress, listed, wanted, solid, is_set);
         let result = read(options.tracked_by(&tracker))?;
@@ -431,13 +483,22 @@ struct SinkSelector<'s, S> {
     solid: bool,
     taking: &'s RefCell<Taking<S>>,
     takes_links: bool,
+    chosen: Option<&'s HashSet<usize>>,
+    emitting: &'s Cell<bool>,
 }
 
 impl<S: MemberSink> Select for SinkSelector<'_, S> {
     fn decide(&mut self, member: &ArchiveMember) -> Result<Option<ExtractionDecision>> {
         let taking = &mut *self.taking.borrow_mut();
-        let member = member.clone().of(self.archive);
         (taking.member, taking.link) = (None, None);
+        let chosen = self
+            .chosen
+            .is_none_or(|chosen| chosen.contains(&member.index()));
+        self.emitting.set(chosen);
+        if !chosen {
+            return Ok(Some(crate::member_read::unchosen(member, self.solid)));
+        }
+        let member = member.clone().of(self.archive);
         let meta = &member.meta;
         if meta.is_redirection || crate::output_links::is_legacy_symlink_member(meta) {
             if !self.takes_links && (meta.is_redirection || !self.solid) {
