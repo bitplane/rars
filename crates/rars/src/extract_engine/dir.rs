@@ -1,7 +1,8 @@
-use super::volumes::{walk_selected_volumes, walk_volumes, Segment, VolumeSet, Volumes};
+use super::volumes::{
+    read_segments, walk_selected_volumes, walk_volumes, Segment, VolumeSet, Volumes,
+};
 use super::{restore_output_metadata, ExtractEngine, Warning};
 use crate::extract_dir::{ExtractError, ExtractedDir, SkippedLink};
-use crate::extraction_control::PasswordProof;
 use crate::member::Place;
 use crate::member_batches::Settles;
 use crate::output_links::{MakeLink, OpenOutput, Select, Settled};
@@ -279,7 +280,7 @@ pub fn extract_volumes(
     outputs: &Mutex<impl Outputs + Send>,
 ) -> crate::Result<()> {
     if let Some(volumes) = set.opened() {
-        if let Some(segments) = super::volumes::segments(volumes, &read) {
+        if let Some(segments) = super::volumes::segments(volumes, &[], &[], &read) {
             return extract_segments(volumes, segments, read, outputs, |read, at, open, link| {
                 let run = crate::volume_extract::VolumeSelection {
                     volume: at.volume,
@@ -374,41 +375,22 @@ pub(crate) fn extract_segments<V: Borrow<crate::ParsedFile>>(
         &mut MakeLink<'_>,
     ) -> crate::Result<()>,
 ) -> crate::Result<()> {
-    let outputs = &Mutex::new(PublishInline(outputs));
-    // One walk would know the password by what it opened in the volumes before.
-    let proof = PasswordProof::default();
-    let read = crate::ArchiveReadOptions {
-        password_proof: Some(&proof),
-        ..read
-    };
-    for segment in segments {
-        let (Segment::Whole(_, first) | Segment::Split(first)) = &segment;
-        proof.seek(&read, read.member_errors.is_some(), |password| {
-            let volume = volumes[first.volume].borrow();
-            volume.drivers().password_fits(password, &read)
-        });
-        match &segment {
-            Segment::Whole(archive, first) => {
-                let handler = |member: &crate::ArchiveMember, error: &crate::Error| {
-                    let at = member.index();
-                    let member = member.clone();
-                    let member = member.at(first.index + at, first.volume, first.file + at);
-                    let caller = read.member_errors.expect("installed only over a handler");
-                    (caller.0)(&member, error)
-                };
-                read.volume_started(first.volume);
-                let read = read
-                    .tracked_from(first.index)
-                    .wrapping_member_errors(&handler);
-                extract_archive(archive, read, None, outputs)
-                    .map_err(|error| error.in_member_volume(first.volume))?;
-            }
-            Segment::Split(at) => settle_volumes(read, outputs, |read, open, link| {
+    let alone = segments.len() == 1;
+    let inline = &Mutex::new(PublishInline(outputs));
+    read_segments(
+        volumes,
+        segments,
+        read,
+        |archive, read| match alone {
+            true => extract_archive(archive, read, None, outputs),
+            false => extract_archive(archive, read, None, inline),
+        },
+        |read, at| {
+            settle_volumes(read, inline, |read, open, link| {
                 walk_split(read, at, open, link)
-            })?,
-        }
-    }
-    Ok(())
+            })
+        },
+    )
 }
 
 /// Publishes on the calling thread throughout: a publish thread, once started for one segment,

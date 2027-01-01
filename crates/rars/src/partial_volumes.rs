@@ -50,7 +50,14 @@ impl IncompleteMember {
 /// as a break in the set: the member before it is missing its end, and the
 /// continuation its start. Archives that are not volumes are left alone.
 pub fn drop_incomplete_members(volumes: &mut [ParsedFile]) -> Vec<IncompleteMember> {
-    let (incomplete, fragments) = find_incomplete_members(&*volumes);
+    drop_incomplete(volumes, &[])
+}
+
+pub(crate) fn drop_incomplete(
+    volumes: &mut [ParsedFile],
+    after_gaps: &[usize],
+) -> Vec<IncompleteMember> {
+    let (incomplete, fragments) = find_incomplete_members(&*volumes, after_gaps);
     for (index, end) in fragments {
         remove_file(&mut volumes[index], end);
     }
@@ -58,8 +65,10 @@ pub fn drop_incomplete_members(volumes: &mut [ParsedFile]) -> Vec<IncompleteMemb
 }
 
 /// What [`drop_incomplete_members`] removes: the members, and the volume and end of each fragment.
+/// No member goes on into a volume in `after_gaps`, whatever its headers match.
 pub(crate) fn find_incomplete_members<'v>(
     volumes: impl IntoIterator<Item = &'v ParsedFile>,
+    after_gaps: &[usize],
 ) -> (Vec<IncompleteMember>, Vec<(usize, End)>) {
     let mut incomplete = Vec::new();
     let mut drops = Vec::new();
@@ -67,7 +76,7 @@ pub(crate) fn find_incomplete_members<'v>(
     for (index, volume) in volumes.into_iter().enumerate() {
         let (first, last) = split_ends(volume);
         let carried = running.take().and_then(|mut chain| match &first {
-            Some(first) if chain.key.continues_as(&first.key) => {
+            Some(first) if !after_gaps.contains(&index) && chain.key.continues_as(&first.key) => {
                 chain.key.take_size(&first.key);
                 Some(chain)
             }

@@ -2490,13 +2490,15 @@ pub(crate) fn extract_volumes_impl(
 }
 
 /// The set's first volume, once the set is known not to be empty, mixed or out of order.
-pub(crate) fn check_volume_set<V: std::borrow::Borrow<ParsedFile>>(
-    archives: &[V],
-) -> Result<&ParsedFile> {
+/// The volumes in `after_gaps` don't follow on from the one before.
+pub(crate) fn check_volume_set<'v, V: std::borrow::Borrow<ParsedFile>>(
+    archives: &'v [V],
+    after_gaps: &[usize],
+) -> Result<&'v ParsedFile> {
     let Some(first) = archives.first().map(V::borrow) else {
         return Err(Error::InvalidHeader("volume set is empty"));
     };
-    volume_order::check_set(archives)?;
+    volume_order::check_set(archives, after_gaps)?;
     if archives
         .iter()
         .any(|archive| archive.borrow().family() != first.family())
@@ -2517,7 +2519,7 @@ pub(crate) fn extract_volume_set(
 ) -> Result<()> {
     let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
-    let first = check_volume_set(archives)?;
+    let first = check_volume_set(archives, &[])?;
     first.drivers().volumes(
         &mut archives[1..].iter().cloned().map(Ok),
         options,
@@ -2625,7 +2627,7 @@ fn check_volume_members(archives: &[ParsedFile]) -> Result<()> {
     {
         return Err(Error::InvalidHeader("mixed archive families in volume set"));
     }
-    volume_order::check_set(archives)?;
+    volume_order::check_set(archives, &[])?;
     if volume_fragments(archives)
         .next()
         .is_some_and(|(_, _, member)| member.is_split_before())

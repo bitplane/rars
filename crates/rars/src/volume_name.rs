@@ -334,6 +334,26 @@ pub fn part_style(first: &Path, index: usize, width: usize) -> Option<PathBuf> {
     Some(first.with_file_name(name))
 }
 
+/// The first and last volumes missing between two of a set, which a self-extracting first volume
+/// is part of. `None` when `after` follows on, or their names are not of one set.
+#[doc(hidden)]
+pub fn missing_between(before: &Path, after: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (earlier, later) = (parse(before)?, parse(after)?);
+    if (earlier.naming, earlier.base) != (later.naming, later.base) {
+        return None;
+    }
+    let first = earlier.index?.checked_add(1)?;
+    let last = later.index?.checked_sub(1)?;
+    if first > last {
+        return None;
+    }
+    let name = |index| match part_width(before) {
+        Some(width) => part_style(before, index, width),
+        None => old_style(before, index),
+    };
+    Some((name(first)?, name(last)?))
+}
+
 /// The digit count of the first volume's `.partN.rar` (or `.partN.exe`) number, if it has one.
 pub fn part_width(first: &Path) -> Option<usize> {
     parse(first)

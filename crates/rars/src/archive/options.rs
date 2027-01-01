@@ -45,6 +45,7 @@ pub struct ReadOptions<'a> {
     rar50_scratch: Option<Rar50Scratch>,
     pub(super) start: VolumeStart,
     pub(super) file_name: Option<PathBuf>,
+    pub(super) leave_out_incomplete: bool,
     pub(super) progress: Option<&'a dyn ReadProgress>,
     /// The settings that own nothing. The ones above are never set here.
     read: ArchiveReadOptions<'a>,
@@ -92,6 +93,14 @@ impl<'a> ReadOptions<'a> {
     /// Where a set starts. Settled when the archive is opened.
     pub fn start(mut self, start: VolumeStart) -> Self {
         self.start = start;
+        self
+    }
+
+    /// Leaves out the members that a missing volume cuts, as [`Self::salvage`] does, without
+    /// reading past damage. With either, a list of paths may skip volumes, as their names show.
+    #[doc(hidden)]
+    pub fn leave_out_incomplete(mut self, leave_out: bool) -> Self {
+        self.leave_out_incomplete = leave_out;
         self
     }
 

@@ -18,6 +18,20 @@ impl VolumeOrder {
         self.follows(volume.volume_number())
     }
 
+    /// [`Self::next`] for volume `index` of those given, which starts afresh after a gap.
+    pub(crate) fn next_past(
+        &mut self,
+        after_gaps: &[usize],
+        index: usize,
+        volume: &ParsedFile,
+    ) -> Result<()> {
+        if after_gaps.contains(&index) {
+            *self = Self::after(volume);
+            return Ok(());
+        }
+        self.next(volume)
+    }
+
     pub(crate) fn starting(first: Option<VolumeNumber>) -> Self {
         let start = match first {
             Some(VolumeNumber::Absolute(number)) => number,
@@ -49,16 +63,20 @@ impl VolumeOrder {
     }
 }
 
-pub(crate) fn check_set<V: std::borrow::Borrow<ParsedFile>>(archives: &[V]) -> Result<()> {
+pub(crate) fn check_set<V: std::borrow::Borrow<ParsedFile>>(
+    archives: &[V],
+    after_gaps: &[usize],
+) -> Result<()> {
     let Some((first, later)) = archives.split_first() else {
         return Ok(());
     };
     let mut order = VolumeOrder::after(first.borrow());
     later.iter().enumerate().try_for_each(|(index, volume)| {
+        let index = index + 1;
         order
-            .next(volume.borrow())
+            .next_past(after_gaps, index, volume.borrow())
             .map_err(|error| Error::InVolume {
-                index: index + 1,
+                index,
                 source: Box::new(error),
             })
     })

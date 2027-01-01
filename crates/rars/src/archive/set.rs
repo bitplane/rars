@@ -1,5 +1,6 @@
 use super::input::{Input, Source};
 use super::options::{ReadOptions, VolumeStart};
+use crate::extract_engine::{segments, Segment};
 use crate::extraction_control::Selector;
 use crate::extraction_links::Links;
 use crate::filename::{detect_legacy_name_encoding, LegacyNameEncoding};
@@ -13,9 +14,10 @@ use crate::volume_extract::{
 use crate::volume_name;
 use crate::volume_order::VolumeOrder;
 use crate::{
-    ArchiveMember, ArchiveReadOptions, Error, ExtractedEntryMeta, IncompleteMember, MissingPart,
-    ParsedFile, Result, VolumeMembers,
+    ArchiveMember, ArchiveReadOptions, Error, ErrorKind, ExtractedEntryMeta, IncompleteMember,
+    MissingPart, ParsedFile, Result, VolumeMembers,
 };
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -44,12 +46,17 @@ pub(super) struct VolumeSet {
     pub(super) solid: bool,
     rest: Rest,
     start: VolumeStart,
-    pub(super) salvage: bool,
+    salvage: bool,
+    leaves_out_incomplete: bool,
+    /// The volumes that don't follow on from the one before, as volumes between are missing.
+    pub(super) after_gaps: Vec<usize>,
     /// Whether the set has volumes before `start_volume`, which are not read.
     starts_late: bool,
     /// The volumes after `start_volume`, as far as they have been read.
     later: Mutex<Vec<Arc<ParsedFile>>>,
     listing: OnceLock<Box<Listing>>,
+    /// The members a partial set leaves out when it can't be listed.
+    unlisted: OnceLock<Vec<IncompleteMember>>,
 }
 
 pub(super) struct Listing {
@@ -62,7 +69,7 @@ pub(super) struct Listing {
     pub(super) missing: Option<usize>,
     /// What replaces this once the missing volume turns up. Callers may still hold members of it.
     longer: OnceLock<Box<Listing>>,
-    /// The fragments of a salvaged set's `incomplete` members.
+    /// The fragments of a partial set's `incomplete` members.
     left_out: Vec<FragmentPlace>,
 }
 
@@ -157,6 +164,11 @@ impl VolumeSet {
         options: &ReadOptions<'_>,
     ) -> Self {
         let name = first.file_source_path().or(options.file_name.as_deref());
+        let salvage = options.as_read().salvage;
+        let after_gaps = match rest {
+            Rest::Given if salvage || options.leave_out_incomplete => after_gaps(&first, &later),
+            _ => Vec::new(),
+        };
         Self {
             id: ArchiveId::default(),
             solid: first.is_solid(),
@@ -164,9 +176,12 @@ impl VolumeSet {
             start_volume: Arc::new(first),
             rest,
             start: options.start,
-            salvage: options.as_read().salvage,
+            salvage,
+            leaves_out_incomplete: options.leave_out_incomplete,
+            after_gaps,
             later: Mutex::new(later),
             listing: OnceLock::new(),
+            unlisted: OnceLock::new(),
         }
     }
 
@@ -179,8 +194,11 @@ impl VolumeSet {
             rest,
             start,
             salvage: self.salvage,
+            leaves_out_incomplete: self.leaves_out_incomplete,
+            after_gaps: Vec::new(),
             later: Mutex::default(),
             listing: OnceLock::new(),
+            unlisted: OnceLock::new(),
         }
     }
 
@@ -189,14 +207,19 @@ impl VolumeSet {
         self.start_volume.is_volume() || matches!(self.rest, Rest::Given)
     }
 
+    /// Whether the members that a missing volume cuts are left out, not errors.
+    pub(super) fn is_partial(&self) -> bool {
+        self.salvage || self.leaves_out_incomplete
+    }
+
     pub(super) fn is_alone(&self) -> bool {
         self.start == VolumeStart::OnlyThis
     }
 
     /// Refuses a solid set that starts late, whose every member needs history from the start.
-    /// Salvaging gives what decodes without it.
+    /// Salvaging, or reading what there is of a set, gives what decodes without it.
     pub(super) fn check_history(&self, read: ArchiveReadOptions<'_>) -> Result<()> {
-        if self.starts_late && self.solid && !read.salvage {
+        if self.starts_late && self.solid && !read.salvage && !self.leaves_out_incomplete {
             return Err(Error::SolidVolumesNotRead);
         }
         Ok(())
@@ -276,9 +299,9 @@ impl VolumeSet {
         Some(last)
     }
 
-    /// A salvaged set stays as it was listed, without the members it left out.
+    /// A partial set stays as it was listed, without the members it left out.
     fn may_grow(&self, listing: &Listing) -> bool {
-        listing.missing.is_some() && !self.salvage
+        listing.missing.is_some() && !self.is_partial()
     }
 
     pub(super) fn listing(&self, read: ArchiveReadOptions<'_>) -> Result<&Listing> {
@@ -304,26 +327,81 @@ impl VolumeSet {
         Ok(last.longer.get_or_init(|| listing))
     }
 
+    /// The members that a missing volume cuts in `volumes`, and their fragments there.
+    fn cut_in(&self, volumes: &[Arc<ParsedFile>]) -> (Vec<IncompleteMember>, Vec<FragmentPlace>) {
+        let there = volumes.iter().map(Arc::as_ref);
+        let (members, fragments) = find_incomplete_members(there, &self.after_gaps);
+        let fragments = fragments.into_iter().map(|(volume, end)| FragmentPlace {
+            volume,
+            file: match end {
+                End::First => 0,
+                End::Last => volumes[volume].member_refs().count() - 1,
+            },
+        });
+        (members, fragments.collect())
+    }
+
+    /// [`Self::cut_in`] the volumes that reading a set gets to before it fails, when that is also
+    /// why it can't be listed.
+    fn cut_before_failing(
+        &self,
+        read: ArchiveReadOptions<'_>,
+    ) -> (Vec<IncompleteMember>, Vec<FragmentPlace>) {
+        let volumes: Vec<_> = self.in_order(read).map_while(Result::ok).collect();
+        self.cut_in(&volumes)
+    }
+
+    pub(super) fn incomplete(&self, read: ArchiveReadOptions<'_>) -> Result<&[IncompleteMember]> {
+        match self.listing(read) {
+            Ok(listing) => Ok(&listing.incomplete),
+            Err(error) if !self.is_partial() || error.kind() == ErrorKind::Cancelled => Err(error),
+            Err(_) => {
+                let cut = || self.cut_before_failing(read).0;
+                Ok(self.unlisted.get_or_init(cut))
+            }
+        }
+    }
+
+    /// The fragments of the members that a partial set leaves out.
+    fn left_out(&self, read: ArchiveReadOptions<'_>) -> Cow<'_, [FragmentPlace]> {
+        if !self.is_partial() {
+            return Cow::Borrowed(&[]);
+        }
+        match self.listing(read) {
+            Ok(listing) => Cow::Borrowed(&listing.left_out),
+            Err(_) => Cow::Owned(self.cut_before_failing(read).1),
+        }
+    }
+
+    /// The stretches that the set's members can be read in, for more of them to decode at once.
+    /// None has it read in one walk, which also reports what is wrong with it.
+    pub(super) fn segments(
+        &self,
+        read: ArchiveReadOptions<'_>,
+    ) -> Option<(Vec<Arc<ParsedFile>>, Vec<Segment>)> {
+        // A solid set is read in one go, unless it is all in one volume.
+        let goes_on = self.start_volume.has_next_volume() != Some(false);
+        if read.salvage || self.solid && goes_on || self.check_history(read).is_err() {
+            return None;
+        }
+        let volumes = self.every_volume(read).ok()?;
+        let left_out = self.left_out(read);
+        let segments = segments(&volumes, &left_out, &self.after_gaps, &read)?;
+        Some((volumes, segments))
+    }
+
     fn list(&self, read: ArchiveReadOptions<'_>) -> Result<Listing> {
         let mut incomplete = Vec::new();
         let mut left_out = Vec::new();
         let mut members: Vec<_>;
         let mut count = 1;
         let mut missing;
-        if self.is_set() && (self.salvage || !matches!(self.rest, Rest::Nowhere)) {
+        if self.is_set() && (self.is_partial() || !matches!(self.rest, Rest::Nowhere)) {
             let volumes;
             (volumes, missing) = self.volumes_there(read)?;
             count = volumes.len();
-            if self.salvage {
-                let fragments;
-                (incomplete, fragments) = find_incomplete_members(volumes.iter().map(Arc::as_ref));
-                left_out.extend(fragments.into_iter().map(|(volume, end)| FragmentPlace {
-                    volume,
-                    file: match end {
-                        End::First => 0,
-                        End::Last => volumes[volume].member_refs().count() - 1,
-                    },
-                }));
+            if self.is_partial() {
+                (incomplete, left_out) = self.cut_in(&volumes);
             }
             let mut set = VolumeMembers::from_any_volume();
             for (index, volume) in volumes.iter().enumerate() {
@@ -384,18 +462,23 @@ impl VolumeSet {
     ) -> impl Iterator<Item = Result<Arc<ParsedFile>>> + 's {
         let mut order = VolumeOrder::after(&self.start_volume);
         let later = self.volumes_from(self.session(read), &self.start_volume, 1);
-        let later =
-            later.map(move |volume| volume.and_then(|volume| order.next(&volume).map(|()| volume)));
+        let later = later.enumerate().map(move |(at, volume)| {
+            let volume = volume?;
+            order.next_past(&self.after_gaps, at + 1, &volume)?;
+            Ok(volume)
+        });
         std::iter::once(Ok(Arc::clone(&self.start_volume))).chain(later)
     }
 
-    /// The whole set, which may end early only when salvaged.
+    /// The whole set, which may end early only when partial.
     pub(super) fn every_volume(
         &self,
         read: ArchiveReadOptions<'_>,
     ) -> Result<Vec<Arc<ParsedFile>>> {
         match self.volumes_there(read)? {
-            (_, Some(missing)) if !self.salvage => Err(Error::MissingVolume.in_volume(missing)),
+            (_, Some(missing)) if !self.is_partial() => {
+                Err(Error::MissingVolume.in_volume(missing))
+            }
             (volumes, _) => Ok(volumes),
         }
     }
@@ -452,7 +535,7 @@ impl VolumeSet {
     pub(super) fn cut_start(&self) -> CutStart {
         if !self.starts_late {
             CutStart::Damage
-        } else if self.salvage || self.start == VolumeStart::Here {
+        } else if self.is_partial() || self.start == VolumeStart::Here {
             CutStart::LeftOut
         } else {
             CutStart::Missing
@@ -528,10 +611,9 @@ impl VolumeSet {
                 from: Place::default(),
             },
         };
-        let left_out = if arriving.is_none() && self.salvage {
-            self.listing(read)?.left_out.clone()
-        } else {
-            Vec::new()
+        let left_out = match &arriving {
+            None => self.left_out(read).into_owned(),
+            Some(_) => Vec::new(),
         };
         let mut selection = VolumeSelection {
             volume: span.from.volume,
@@ -540,10 +622,11 @@ impl VolumeSet {
         };
         let mut rules = FeedRules {
             stop_at_last: arriving.is_some(),
-            needs_last: arriving.is_some() || !self.salvage,
+            needs_last: arriving.is_some() || !self.is_partial(),
             alone: self.is_alone(),
             cut_start: self.cut_start(),
             left_out,
+            after_gaps: self.after_gaps.clone(),
             first_member: span.from.index,
             files_before: 0,
             wants_all,
@@ -612,7 +695,7 @@ impl VolumeSet {
         self.volume_there(&mut self.session(read), member.place.volume)
     }
 
-    /// Refuses a member that arriving volumes had whole, but a salvaged set of its own doesn't.
+    /// Refuses a member that arriving volumes had whole, but a partial set of its own doesn't.
     pub(super) fn check_whole(
         &self,
         read: ArchiveReadOptions<'_>,
@@ -622,12 +705,26 @@ impl VolumeSet {
             volume: member.place.volume,
             file: member.place.file,
         };
-        if self.salvage && self.listing(read)?.left_out.contains(&place) {
+        if self.left_out(read).contains(&place) {
             let name = member.meta.name.clone();
             return Err(Error::MissingVolume.at_entry(name, "reading"));
         }
         Ok(())
     }
+}
+
+fn after_gaps(first: &ParsedFile, later: &[Arc<ParsedFile>]) -> Vec<usize> {
+    let volumes = std::iter::once(first).chain(later.iter().map(Arc::as_ref));
+    let paths: Vec<_> = volumes.map(ParsedFile::file_source_path).collect();
+    let skips = |pair: &[Option<&Path>]| {
+        matches!(*pair, [Some(before), Some(after)]
+            if volume_name::missing_between(before, after).is_some())
+    };
+    let pairs = paths.windows(2).enumerate();
+    pairs
+        .filter(|(_, pair)| skips(pair))
+        .map(|(at, _)| at + 1)
+        .collect()
 }
 
 /// The first volume of the set `given` is a later one of, if it can be reached.

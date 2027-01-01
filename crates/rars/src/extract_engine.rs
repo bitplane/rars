@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-pub(crate) use volumes::segments;
+pub(crate) use volumes::{read_segments, segments, Segment};
 pub use volumes::{
     walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSet, Volumes,
 };

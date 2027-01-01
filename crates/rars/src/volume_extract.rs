@@ -58,6 +58,8 @@ pub(crate) struct FeedRules {
     pub(crate) cut_start: CutStart,
     /// The fragments of members that aren't all there.
     pub(crate) left_out: Vec<FragmentPlace>,
+    /// The volumes that don't follow on from the one before.
+    pub(crate) after_gaps: Vec<usize>,
     /// The index of the selection's first member among the archive's.
     pub(crate) first_member: usize,
     /// Members left out of the copy of the volume the walk starts from.
@@ -74,6 +76,7 @@ impl Default for FeedRules {
             alone: false,
             cut_start: CutStart::Damage,
             left_out: Vec::new(),
+            after_gaps: Vec::new(),
             first_member: 0,
             files_before: 0,
             wants_all: false,
@@ -428,6 +431,11 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         self.index.saturating_sub(1)
     }
 
+    /// Whether volumes are missing before the one most recently handed out.
+    fn is_after_gap(&self) -> bool {
+        self.rules.after_gaps.contains(&self.current_index())
+    }
+
     /// Once the set has ended, the iterator is never advanced again.
     pub(crate) fn next(&mut self) -> crate::Result<Option<A>> {
         self.options.check_cancelled()?;
@@ -441,6 +449,9 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         if let Some(volume) = &volume {
             self.options.volume_started(self.index - 1);
             let number = volume.volume_number();
+            if self.is_after_gap() {
+                self.order = None;
+            }
             match &mut self.order {
                 None => self.order = Some(crate::volume_order::VolumeOrder::starting(number)),
                 Some(order) => {
@@ -720,6 +731,9 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     (0, false)
                 };
                 volume = next;
+                if feed.is_after_gap() {
+                    session = volume.session(&options, &allowance, &budget.control);
+                }
             }
             None if feed.rules.wants_all && !feed.selection_finished() => return Err(missing),
             // Older volumes don't say that another follows, so only the member shows it.

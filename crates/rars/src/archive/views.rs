@@ -54,8 +54,8 @@ impl<'a> Archive<'a> {
         self.set.check_history(read)?;
         let volumes = self.set.every_volume(read)?;
         let mut volumes: Vec<_> = volumes.into_iter().map(Arc::unwrap_or_clone).collect();
-        if self.set.salvage {
-            crate::drop_incomplete_members(&mut volumes);
+        if self.set.is_partial() {
+            crate::partial_volumes::drop_incomplete(&mut volumes, &self.set.after_gaps);
             return Ok(volumes);
         }
         let cut = volumes[0].members().next();
