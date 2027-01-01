@@ -1659,19 +1659,20 @@ impl RarBuilder {
 #[wasm_bindgen(js_name = repair)]
 pub fn repair(data: Vec<u8>, password: Option<Password>) -> Result<Vec<u8>, JsValue> {
     let password = password_bytes(password)?;
-    repair_core(&data, password.as_deref())
+    repair_core(data, password)
         .map(|result| result.data)
         .map_err(js_error)
 }
 
 fn repair_core(
-    data: &[u8],
-    password: Option<&[u8]>,
+    data: Vec<u8>,
+    password: Option<Vec<u8>>,
 ) -> rars_rs::Result<rars_rs::RecoveryRepairResult> {
-    rars_rs::ArchiveReader::repair_with_options(
-        data,
-        rars_rs::ArchiveReadOptions::with_optional_password(password),
-    )
+    let mut options = ReadOptions::new();
+    if let Some(password) = password {
+        options = options.password(password);
+    }
+    rars_rs::repair_with_options(data, options)
 }
 
 #[wasm_bindgen]
@@ -1730,7 +1731,7 @@ impl RepairResult {
 #[wasm_bindgen(js_name = repairDetailed)]
 pub fn repair_detailed(data: Vec<u8>, password: Option<Password>) -> Result<RepairResult, JsValue> {
     let password = password_bytes(password)?;
-    let result = repair_core(&data, password.as_deref()).map_err(js_error)?;
+    let result = repair_core(data, password).map_err(js_error)?;
     Ok(RepairResult {
         data: result.data,
         report: RepairReport {
