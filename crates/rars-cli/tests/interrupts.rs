@@ -214,6 +214,21 @@ fn a_signal_stops_each_command_that_writes_and_nothing_partial_is_left() {
     }
 }
 
+#[test]
+fn a_signal_leaves_what_was_written_of_a_file_that_is_to_be_kept_broken() {
+    let root = scratch::case("interrupted-keep-broken");
+    fs::write(root.join("text"), text(TEXT)).unwrap();
+    run(Command::new(RARS)
+        .args(["a", "--level", "1", "packed.rar", "text"])
+        .current_dir(&root));
+    for signal in signals() {
+        let arguments = [RARS, "x", "--keep-broken", "packed.rar", "out"];
+        let left = interrupted(&root, signal, &["packed.rar"], &arguments);
+        let kept = left.iter().find(|(path, _)| path.ends_with("text"));
+        assert!(kept.is_some_and(|(_, size)| *size > 0), "{left:?}");
+    }
+}
+
 /// `unrars x -vp` waits for an answer with part of a member staged.
 #[test]
 fn a_signal_at_a_question_ends_the_run_and_removes_what_is_staged() {

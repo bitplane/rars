@@ -6610,7 +6610,8 @@ mod tests {
         // WinRAR 7.12 salts a whole set once, so every volume shares one key.
         for stem in ["encrypted_multivol", "header_encrypted_stored_multivol"] {
             let before = derivations();
-            let mut session = crate::read_session::ReadSession::new(
+            let mut session = crate::read_session::ReadSession::sharing(
+                Default::default(),
                 ArchiveReadOptions::with_password(b"password"),
             );
             let volumes = (1..=3)
@@ -6640,7 +6641,10 @@ mod tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn extracting_a_set_parsed_without_its_password_derives_its_key_once() {
-        let mut session = crate::read_session::ReadSession::new(ArchiveReadOptions::new());
+        let mut session = crate::read_session::ReadSession::sharing(
+            Default::default(),
+            ArchiveReadOptions::new(),
+        );
         let volumes = (1..=4)
             .map(|part| {
                 session
@@ -6665,7 +6669,7 @@ mod tests {
     #[test]
     fn read_session_reports_a_wrong_password_on_every_volume() {
         let options = ArchiveReadOptions::with_password(b"wrong");
-        let mut session = crate::read_session::ReadSession::new(options);
+        let mut session = crate::read_session::ReadSession::sharing(Default::default(), options);
         for part in 1..=3 {
             let name = format!("header_encrypted_stored_multivol.part{part}.rar");
             let error = session.read_path(rar50_fixture(&name)).unwrap_err();
@@ -6676,7 +6680,7 @@ mod tests {
         }
 
         // With readable headers, opening leaves it to whoever reads the member.
-        let mut session = crate::read_session::ReadSession::new(options);
+        let mut session = crate::read_session::ReadSession::sharing(Default::default(), options);
         let volumes: Vec<_> = (1..=3)
             .map(|part| {
                 let name = format!("encrypted_multivol.part{part}.rar");
@@ -6890,7 +6894,10 @@ mod key_cache_extraction_tests {
     }
     #[test]
     fn read_session_debug_does_not_expose_password_bytes() {
-        let session = ReadSession::new(ArchiveReadOptions::with_password(b"secret"));
+        let session = ReadSession::sharing(
+            Default::default(),
+            ArchiveReadOptions::with_password(b"secret"),
+        );
         assert_eq!(
             format!("{session:?}"),
             "ReadSession { has_password: true, .. }"

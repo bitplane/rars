@@ -4,14 +4,16 @@
 //! such as python-rarfile and SABnzbd send and parse, as observed from unrar
 //! run as a black box. Like unrar, it accepts switches it does not know.
 
-use crate::output::{restore_output_metadata, ExtractedOutput, OverwritePolicy};
+use crate::output::OverwritePolicy;
 use crate::password::{error_is_password_class, Password};
 use crate::stdout::{
     self, check as check_stdout, closed as stdout_closed, note_error as note_stdout_error,
 };
 use crate::stdout::{write as write_stdout, BROKEN_PIPE};
 use crate::{display_text, interrupt, lock};
-use rars::extract_engine::{Arriving, ExtractEngine, OutputKind, Uncreated};
+use rars::extract_engine::{
+    restore_output_metadata, Arriving, ExtractEngine, ExtractedOutput, OutputKind, Uncreated,
+};
 use rars::output_links::Settled;
 use rars::{ArchiveReadOptions, ArchiveReader, ErrorKind, ParsedFile};
 use std::borrow::Cow;

@@ -27,33 +27,27 @@ use cli::{AddArgs, Command, ExtractArgs, InfoArgs, PasswordArgs, TestArgs};
 use error::{CliError, CliResult};
 use input::add_inputs;
 use output::{
-    damaged_member_warning, incomplete_member_warning, kept_broken_warning, print_ok_entry,
-    print_ok_name, restore_output_metadata, warn_archive_structure, OverwritePolicy,
+    damaged_member_warning, incomplete_member_warning, kept_broken_warning, warn_archive_structure,
+    PassedLines,
 };
 use password::{
-    classify_rars_error, ensure_password_for_archives_extract, error_is_password_class,
-    for_each_archive_prompting, parse_archives_prompting, password_bytes,
-    read_archive_path_prompting_with_options, refuse_wrong_password, resolve_password, Password,
+    classify_rars_error, error_is_password_class, open_alone, open_set, password_bytes,
+    refuse_wrong_password, resolve_password, unlock, Password, PasswordCell,
 };
 use progress::{CliProgress, ReadProgress};
-use rars::extract_engine::ExtractEngine;
 use rars::filename::LegacyNameEncoding;
-use rars::output_links::Settled;
 use rars::output_staging::failed_entry_name;
 use rars::volume_name::{self, VolumeNaming};
-use rars::{
-    test_volumes_with_options_and_callback, ArchiveReadOptions, ArchiveReader, ArchiveVersion,
-    ParsedFile as DetectedArchive,
-};
+use rars::{Archive, ArchiveVersion, MemberOutcome, ReadProgressEvent};
 use repair::cmd_repair;
 use std::fs;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use stdout::say;
 use time::format_filetime_utc;
-use volumes::{refuse_existing_set, sort_volume_paths, split_at_gaps};
+use volumes::{gaps, refuse_existing_set, sort_volume_paths};
 
 #[doc(hidden)]
 pub fn rars_main() {
@@ -98,8 +92,8 @@ fn run(cli: cli::Cli) -> CliResult<()> {
     configure_threads(cli.threads)?;
     match cli.command {
         Command::Info(args) => cmd_info(args),
-        Command::Test(args) => cmd_test(args, &ReadProgress::new(cli.progress)),
-        Command::Extract(args) => cmd_extract(args, &ReadProgress::new(cli.progress)),
+        Command::Test(args) => cmd_test(args, &ReadProgress::new(cli.progress, "Testing")),
+        Command::Extract(args) => cmd_extract(args, &ReadProgress::new(cli.progress, "Extracting")),
         Command::Repair(args) => cmd_repair(args, CliProgress::for_reading(cli.progress)),
         Command::Add(args) => cmd_add(args, CliProgress::new(cli.progress)),
         Command::Delete(args) => delete::cmd_delete(args, CliProgress::new(cli.progress)),
@@ -156,70 +150,53 @@ fn display_bytes_lossy(bytes: &[u8]) -> String {
 }
 
 fn cmd_info(args: InfoArgs) -> CliResult<()> {
-    let scratch = args.read_options.scratch();
-    let mut password = resolve_password_args(&args.password)?;
+    let password = password_cell(&args.password)?;
+    let options = args.read_options.options();
     let mut unread_comment = None;
-    for_each_archive_prompting(
-        &args.paths,
-        &mut password,
-        &args.read_options,
-        |path, archive, password| {
-            refuse_wrong_password(
-                &[path.to_path_buf()],
-                std::slice::from_ref(&archive),
-                password,
-                &args.read_options,
-            )?;
-            let path_display = path.to_string_lossy();
-            let path = path_display.as_ref();
-            let family = archive.family();
-            if args.verbose {
-                say!("{path}: {family:?} at offset {}", archive.sfx_offset());
-            } else {
-                print_terse_header(path, &archive);
-            }
-            warn_archive_structure(Path::new(path), &archive);
-            let mut options = args.read_options.options(password, scratch.as_ref());
-            if options.legacy_name_encoding == Some(LegacyNameEncoding::Detect) {
-                options.legacy_name_encoding = archive.detect_legacy_name_encoding();
-            }
-            let comment = info_comment(path, &archive, options, &mut unread_comment);
-            let comment = comment.as_deref();
-            if !args.verbose {
-                return info_terse(&archive, comment, options);
-            }
-            match archive {
-                DetectedArchive::Rar13(archive) => {
-                    info_rar13_verbose(path, &archive, comment, options)?
-                }
-                DetectedArchive::Rar15To40(archive) => {
-                    info_rar15_40_verbose(path, &archive, comment, options)?
-                }
-                DetectedArchive::Rar50Plus(archive) => info_rar50_verbose(&archive, comment)?,
-                _ => {
-                    return Err(CliError::general(format!(
-                        "archive family {family:?} is not handled by info output"
-                    )));
-                }
-            }
-            Ok(())
-        },
-    )?;
+    for path in &args.paths {
+        let archive = open_alone(path, &password, &options)?;
+        refuse_wrong_password(std::slice::from_ref(path), &archive)?;
+        let path_display = path.to_string_lossy();
+        let name = path_display.as_ref();
+        if args.verbose {
+            say!(
+                "{name}: {:?} at offset {}",
+                archive.family(),
+                archive.start_volume().sfx_offset()
+            );
+        } else {
+            print_terse_header(name, &archive);
+        }
+        warn_archive_structure(std::slice::from_ref(path), &archive);
+        let encoding = match args.read_options.legacy_name_encoding {
+            Some(LegacyNameEncoding::Detect) => archive.detect_legacy_name_encoding(),
+            encoding => encoding,
+        };
+        let comment = info_comment(name, &archive, &mut unread_comment);
+        let comment = comment.as_deref();
+        if !args.verbose {
+            info_terse(&archive, comment, encoding)?;
+        } else if let Some(archive) = archive.as_rar13() {
+            info_rar13_verbose(name, archive, comment, encoding)?;
+        } else if let Some(archive) = archive.as_rar15_40() {
+            info_rar15_40_verbose(name, archive, comment, encoding)?;
+        } else if let Some(archive) = archive.as_rar50() {
+            info_rar50_verbose(archive, comment)?;
+        }
+    }
     unread_comment.map_or(Ok(()), Err)
 }
 
-fn print_terse_header(path: &str, archive: &DetectedArchive) {
-    let label = match archive {
-        DetectedArchive::Rar13(_) => "RAR 1.3",
-        DetectedArchive::Rar15To40(_) => "RAR 1.5-4.x",
-        DetectedArchive::Rar50Plus(_) => "RAR 5.0+",
+fn print_terse_header(path: &str, archive: &Archive<'_>) {
+    let label = match archive.family() {
+        rars::ArchiveFamily::Rar13 => "RAR 1.3",
+        rars::ArchiveFamily::Rar15To40 => "RAR 1.5-4.x",
+        rars::ArchiveFamily::Rar50Plus => "RAR 5.0+",
         _ => "unknown",
     };
-    let sfx_offset = archive.sfx_offset();
-    if sfx_offset > 0 {
-        say!("{path}: {label} (SFX, payload at offset {sfx_offset})");
-    } else {
-        say!("{path}: {label}");
+    match archive.start_volume().sfx_offset() {
+        0 => say!("{path}: {label}"),
+        offset => say!("{path}: {label} (SFX, payload at offset {offset})"),
     }
 }
 
@@ -298,13 +275,12 @@ fn display_legacy_name(
 /// than damage kept it from being read, a password over anything else.
 fn info_comment(
     path: &str,
-    archive: &DetectedArchive,
-    options: ArchiveReadOptions<'_>,
+    archive: &Archive<'_>,
     unread: &mut Option<CliError>,
 ) -> Option<Vec<u8>> {
-    let error = match archive.comment_with_options(options) {
+    let error = match archive.comment() {
         Ok(comment) => {
-            if let Err(error) = archive.test_comment_with_options(options) {
+            if let Err(error) = archive.test_comment() {
                 eprintln!("warning: archive comment in '{path}' is damaged: {error}");
             }
             return comment;
@@ -330,14 +306,14 @@ fn info_comment(
 /// The archive comment and one line per member, then what only one family has:
 /// RAR 5 archive metadata ahead, and RAR 1.5-4 subblocks or RAR 5 services after.
 fn info_terse(
-    archive: &DetectedArchive,
+    archive: &Archive<'_>,
     comment: Option<&[u8]>,
-    options: ArchiveReadOptions<'_>,
+    encoding: Option<LegacyNameEncoding>,
 ) -> CliResult<()> {
-    if let Some(metadata) = match archive {
-        DetectedArchive::Rar50Plus(archive) => archive.main.archive_metadata(),
-        _ => None,
-    } {
+    let metadata = archive
+        .as_rar50()
+        .and_then(|archive| archive.main.archive_metadata());
+    if let Some(metadata) = metadata {
         if let Some(name) = &metadata.name {
             say!("  Archive name: {}", display_bytes_lossy(name));
         }
@@ -350,10 +326,10 @@ fn info_terse(
     }
     print_entry_table(
         archive
-            .members()
+            .members()?
+            .iter()
             .map(|member| {
-                let mut name =
-                    display_bytes_lossy(&member.decoded_name(options.legacy_name_encoding)?);
+                let mut name = display_bytes_lossy(&member.decoded_name(encoding)?);
                 if let rars::ArchiveMemberDetail::Rar50Plus {
                     redirection: Some(redirection),
                     ..
@@ -366,28 +342,25 @@ fn info_terse(
             })
             .collect::<rars::Result<Vec<_>>>()?,
     );
-    match archive {
-        DetectedArchive::Rar15To40(archive) => {
-            let kinds: Vec<String> = archive
-                .new_subs()
-                .map(|sub| format!("{:?}", sub.kind))
-                .collect();
-            if !kinds.is_empty() {
-                say!("  Subblocks: {}", kinds.join(", "));
-            }
+    if let Some(archive) = archive.as_rar15_40() {
+        let kinds: Vec<String> = archive
+            .new_subs()
+            .map(|sub| format!("{:?}", sub.kind))
+            .collect();
+        if !kinds.is_empty() {
+            say!("  Subblocks: {}", kinds.join(", "));
         }
-        DetectedArchive::Rar50Plus(archive) => {
-            // The archive comment is shown above, so its service isn't listed again.
-            let names: Vec<String> = archive
-                .services()
-                .filter(|service| comment.is_none() || service.name != b"CMT")
-                .map(|service| service_label(&service.name))
-                .collect();
-            if !names.is_empty() {
-                say!("  Services: {}", names.join(", "));
-            }
+    }
+    if let Some(archive) = archive.as_rar50() {
+        // The archive comment is shown above, so its service isn't listed again.
+        let names: Vec<String> = archive
+            .services()
+            .filter(|service| comment.is_none() || service.name != b"CMT")
+            .map(|service| service_label(&service.name))
+            .collect();
+        if !names.is_empty() {
+            say!("  Services: {}", names.join(", "));
         }
-        _ => {}
     }
     Ok(())
 }
@@ -396,7 +369,7 @@ fn info_rar13_verbose(
     path: &str,
     archive: &rars::rar13::Archive,
     comment: Option<&[u8]>,
-    options: ArchiveReadOptions<'_>,
+    encoding: Option<LegacyNameEncoding>,
 ) -> CliResult<()> {
     say!(
         "  rar13 main: flags={:#04x} head_size={} sfx_offset={}",
@@ -431,7 +404,7 @@ fn info_rar13_verbose(
     for (index, entry) in archive.entries.iter().enumerate() {
         say!(
             "  #{index}: {} pack={} unp={} method={} flags={:#04x} attr={:#04x} checksum={:#06x}",
-            display_legacy_name(&entry.name, false, options.legacy_name_encoding)?,
+            display_legacy_name(&entry.name, false, encoding)?,
             entry.header.pack_size,
             entry.header.unp_size,
             entry.header.method,
@@ -455,7 +428,7 @@ fn info_rar15_40_verbose(
     path: &str,
     archive: &rars::rar15_40::Archive,
     comment: Option<&[u8]>,
-    options: ArchiveReadOptions<'_>,
+    encoding: Option<LegacyNameEncoding>,
 ) -> CliResult<()> {
     say!(
         "  rar15-40 main: flags={:#06x} head_size={} sfx_offset={}",
@@ -469,7 +442,7 @@ fn info_rar15_40_verbose(
     for (index, file) in archive.files().enumerate() {
         say!(
             "  #{index}: {} pack={} unp={} method={:#04x} flags={:#06x} attr={:#010x} crc={:#010x} ver={}",
-            display_legacy_name(&file.name, file.name_is_unicode(), options.legacy_name_encoding)?,
+            display_legacy_name(&file.name, file.name_is_unicode(), encoding)?,
             file.pack_size,
             file.unp_size,
             file.method,
@@ -581,37 +554,20 @@ fn info_rar50_verbose(archive: &rars::rar50::Archive, comment: Option<&[u8]>) ->
     Ok(())
 }
 
-fn cmd_test(args: TestArgs, progress: &Arc<ReadProgress>) -> CliResult<()> {
-    let scratch = args.read_options.scratch();
-    let mut password = resolve_password_args(&args.password)?;
+fn cmd_test(args: TestArgs, progress: &ReadProgress) -> CliResult<()> {
+    let password = password_cell(&args.password)?;
     let paths = volume_set_paths(args.paths);
-    let (runs, gaps) = split_at_gaps(&paths);
+    let gaps = gaps(&paths);
     warn_missing_volumes(&gaps);
-    let mut archives = if paths.len() == 1 {
-        vec![read_archive_path_prompting_with_options(
-            &paths[0],
-            &mut password,
-            &args.read_options,
-        )?]
-    } else {
-        parse_archives_prompting(&paths, &mut password, &args.read_options)?
-    };
-    let truncated = warn_truncated(&paths, &archives);
-    let mut skipped = 0;
-    let mut passed_over = PassedOver::default();
-    for run in runs {
-        let paths = &paths[run.clone()];
-        let archives = &mut archives[run];
-        skipped += skip_incomplete_members(paths, archives);
-        passed_over += test_volume_run(
-            paths,
-            archives,
-            &mut password,
-            &args.read_options,
-            scratch.as_ref(),
-            progress,
-        )?;
-    }
+    let archive = open_set(&paths, &password, &args.read_options)?;
+    let truncated = warn_archive_structure(&paths, &archive);
+    let skipped = warn_incomplete_members(&paths, &archive);
+    let archive = unlock(archive, &password)?;
+    refuse_wrong_password(&paths, &archive)?;
+    let scratch = args.read_options.rar50_scratch_dir.is_some();
+    let held = scratch.then(interrupt::hold);
+    let passed_over = test_members(&paths, &archive, progress)?;
+    drop(held);
     passed_over.password_result(&paths)?;
     incomplete_set_result(gaps.len(), skipped)?;
     passed_over.result(&paths)?;
@@ -625,6 +581,8 @@ struct PassedOver {
     damaged: usize,
     locked: usize,
     refused: usize,
+    /// Whole, but the output directory has no place for them.
+    unwritten: usize,
     unnamed: usize,
     comments: usize,
     /// Damaged headers `x --keep-broken` read past.
@@ -636,6 +594,7 @@ impl std::ops::AddAssign for PassedOver {
         self.damaged += other.damaged;
         self.locked += other.locked;
         self.refused += other.refused;
+        self.unwritten += other.unwritten;
         self.unnamed += other.unnamed;
         self.comments += other.comments;
         self.headers += other.headers;
@@ -666,6 +625,12 @@ impl PassedOver {
         if self.damaged > 0 {
             problems.push(format!("{} damaged member(s)", self.damaged));
         }
+        if self.unwritten > 0 {
+            problems.push(format!(
+                "{} member(s) that could not be written",
+                self.unwritten
+            ));
+        }
         if self.unnamed > 0 {
             problems.push(format!("{} member(s) with no name", self.unnamed));
         }
@@ -687,38 +652,34 @@ impl PassedOver {
 
 /// The members `test` or `x` fails on, as the library reports them: it warns
 /// about each and carries on with the next, unless the error says nothing
-/// about the member itself. `test` also prints each member that passes, in
-/// archive order.
+/// about the member itself.
 struct DamagedMembers<'p> {
     path: &'p Path,
-    progress: &'p Arc<ReadProgress>,
+    progress: &'p ReadProgress,
     count: AtomicUsize,
     /// Members that need the password no one gave.
     locked: AtomicUsize,
     /// Members the password given doesn't open, though it opens others.
     refused: AtomicUsize,
-    /// Members `test` found with no name, which `x` cannot write.
-    unnamed: AtomicUsize,
-    /// The member `test` last started, not yet known to pass.
-    testing: Mutex<Option<rars::ExtractedEntryMeta>>,
-    /// One of our own callbacks failed, and its error ends the run.
-    callback_failed: AtomicBool,
-    /// Under `x --keep-broken`, the member whose output is open.
-    keep_broken: Option<&'p KeptBroken>,
+    /// Members that `x` has no place for.
+    unwritten: AtomicUsize,
+    /// Under `test`, the members that passed.
+    passed: Option<&'p PassedLines<'p>>,
+    /// Under `x --keep-broken`, whether the member that failed has a file to keep.
+    kept: Option<&'p AtomicBool>,
 }
 
 impl<'p> DamagedMembers<'p> {
-    fn new(path: &'p Path, progress: &'p Arc<ReadProgress>) -> Self {
+    fn new(path: &'p Path, progress: &'p ReadProgress) -> Self {
         Self {
-            keep_broken: None,
             path,
             progress,
             count: AtomicUsize::new(0),
             locked: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
-            unnamed: AtomicUsize::new(0),
-            testing: Mutex::new(None),
-            callback_failed: AtomicBool::new(false),
+            unwritten: AtomicUsize::new(0),
+            passed: None,
+            kept: None,
         }
     }
 
@@ -728,25 +689,24 @@ impl<'p> DamagedMembers<'p> {
         member: &rars::ArchiveMember,
         error: &rars::Error,
     ) -> rars::Result<rars::ExtractionErrorAction> {
-        lock(&self.testing).take();
-        // A wrong password, an I/O error or our own output failing ends the run.
-        if self.callback_failed.load(Ordering::Relaxed) || error.ends_extraction() {
+        if error.ends_extraction() {
             return Ok(rars::ExtractionErrorAction::Abort);
         }
-        if matches!(error.root_cause(), rars::Error::MemberEndedEarly { .. }) {
+        let whole = matches!(error.root_cause(), rars::Error::MemberEndedEarly { .. });
+        if let Some(passed) = self.passed {
+            if whole {
+                passed.print(&member.meta.name, false);
+            }
+            passed.write();
+        }
+        if whole {
             // Only `test` asks for this: the member is whole, its size is wrong.
-            self.progress.suspend(|| {
-                print_ok_name(&member.meta.name, false);
-                eprintln!(
-                    "{}",
-                    damaged_member_warning(self.path, &member.meta.name, error, "")
-                );
-            });
+            let warning = damaged_member_warning(self.path, &member.meta.name, error, "");
+            self.progress.suspend(|| eprintln!("{warning}"));
             return Ok(rars::ExtractionErrorAction::Continue);
         }
-        let password_class = error_is_password_class(error);
-        if !password_class && self.keep_broken.is_some_and(KeptBroken::keep) {
-            // Its output stays, and is finished like a verified member's.
+        let kept = self.kept.is_some_and(|kept| kept.load(Ordering::Relaxed));
+        if kept && !error_is_password_class(error) {
             let warning = kept_broken_warning(self.path, &member.meta.name, error);
             self.progress.suspend(|| eprintln!("{warning}"));
             self.count.fetch_add(1, Ordering::Relaxed);
@@ -759,45 +719,11 @@ impl<'p> DamagedMembers<'p> {
         let count = match error.kind() {
             rars::ErrorKind::PasswordRequired => &self.locked,
             rars::ErrorKind::BadPassword => &self.refused,
+            _ if error.is_of_output() => &self.unwritten,
             _ => &self.count,
         };
         count.fetch_add(1, Ordering::Relaxed);
         Ok(rars::ExtractionErrorAction::Continue)
-    }
-
-    /// `test`'s callback, as each member starts. A member with no name is
-    /// still checked, but reported, since `x` has no name to write it under.
-    fn testing(&self, meta: &rars::ExtractedEntryMeta) {
-        self.progress.reached(&meta.name);
-        if meta.name.is_empty() {
-            self.progress.suspend(|| {
-                eprintln!("warning: {}: a member has no name", self.path.display());
-            });
-            self.unnamed.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        *lock(&self.testing) = Some(meta.clone());
-    }
-
-    /// Prints the member being tested as passed.
-    fn verified(&self) -> rars::Result<()> {
-        if let Some(entry) = lock(&self.testing).take() {
-            // Redrawing the bar for each line would slow a redirected listing.
-            if std::io::stdout().is_terminal() {
-                self.progress.suspend(|| print_ok_entry(&entry));
-            } else {
-                print_ok_entry(&entry);
-            }
-        }
-        Ok(())
-    }
-
-    /// Notes that one of our callbacks failed, so its error is not gone past.
-    fn callback<T>(&self, result: rars::Result<T>) -> rars::Result<T> {
-        if result.is_err() {
-            self.callback_failed.store(true, Ordering::Relaxed);
-        }
-        result
     }
 
     fn passed_over(&self) -> PassedOver {
@@ -805,43 +731,51 @@ impl<'p> DamagedMembers<'p> {
             damaged: self.count.load(Ordering::Relaxed),
             locked: self.locked.load(Ordering::Relaxed),
             refused: self.refused.load(Ordering::Relaxed),
-            unnamed: self.unnamed.load(Ordering::Relaxed),
+            unwritten: self.unwritten.load(Ordering::Relaxed),
             ..PassedOver::default()
         }
     }
 }
 
-/// For `x --keep-broken` and `unrars -kb`: the member whose output the
-/// library opened last, until it verifies, so one it fails on after delivering
-/// its bytes can be kept.
-#[derive(Default)]
-struct KeptBroken {
-    open: AtomicBool,
+/// Prints each member that `test` verifies, in archive order, and warns about
+/// any with no name: they are checked too, but `x` has nothing to write them under.
+struct TestedMembers<'t> {
+    path: &'t Path,
+    progress: &'t ReadProgress,
+    members: &'t [rars::ArchiveMember],
+    passed: &'t PassedLines<'t>,
+    unnamed: AtomicUsize,
 }
 
-impl KeptBroken {
-    /// Opens a member's output, noting it if there is one to keep.
-    fn open(
-        &self,
-        engine: &mut ExtractEngine<'_>,
-        meta: &rars::ExtractedEntryMeta,
-    ) -> rars::Result<Box<dyn Write + Send>> {
-        let outputs = engine.opened();
-        let writer = engine.open_settled(meta)?;
-        self.open
-            .store(engine.opened() > outputs, Ordering::Relaxed);
-        Ok(writer)
-    }
-
-    /// The member verified: what fails next is another.
-    fn close(&self) {
-        self.open.store(false, Ordering::Relaxed);
-    }
-
-    /// Whether the member the library failed on has an output to keep. Its
-    /// output is then published as a verified member's is.
-    fn keep(&self) -> bool {
-        self.open.swap(false, Ordering::Relaxed)
+impl rars::ReadProgress for TestedMembers<'_> {
+    fn report(&self, event: ReadProgressEvent<'_>) {
+        self.progress.report(event);
+        match event {
+            ReadProgressEvent::MemberStarted { name: [], .. } => {
+                self.passed.write();
+                self.progress.suspend(|| {
+                    eprintln!("warning: {}: a member has no name", self.path.display());
+                });
+                self.unnamed.fetch_add(1, Ordering::Relaxed);
+            }
+            ReadProgressEvent::MemberFinished {
+                index,
+                name: name @ [_, ..],
+                outcome: MemberOutcome::Verified,
+            } => {
+                let meta = self.members.get(index).map(|member| &member.meta);
+                let is_directory = meta.is_some_and(|meta| meta.is_directory);
+                // A link that stores no data has nothing to test.
+                if is_directory || meta.is_none_or(|meta| meta.has_payload()) {
+                    self.passed.print(name, is_directory);
+                }
+            }
+            _ => {}
+        }
+        self.passed.write_if_due();
+        if stdout::closed() {
+            interrupt::token().cancel();
+        }
     }
 }
 
@@ -850,22 +784,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Warns about each archive whose file ends early or that has malformed
-/// blocks passed over, returning the paths of those whose cut may have lost
-/// members. A cut that can't have, such as one inside the end block, stays a
-/// warning: the members decide whether the command fails.
-fn warn_truncated(paths: &[PathBuf], archives: &[DetectedArchive]) -> Vec<PathBuf> {
-    paths
-        .iter()
-        .zip(archives)
-        .filter_map(|(path, archive)| {
-            warn_archive_structure(path, archive);
-            let truncation = archive.truncation()?;
-            (!truncation.members_complete).then(|| path.clone())
-        })
-        .collect()
 }
 
 /// Fails a command that read a truncated archive, after it has done what it could.
@@ -883,77 +801,58 @@ fn truncated_result(truncated: &[PathBuf]) -> CliResult<()> {
     }
 }
 
-/// Tests one archive, or one run of consecutive volumes, printing each
-/// member's result as it goes. Returns the members it went past.
-fn test_volume_run(
+/// Tests an archive or a set, printing each member's result as it goes.
+/// Returns the members it went past.
+fn test_members(
     paths: &[PathBuf],
-    archives: &[DetectedArchive],
-    password: &mut Option<Password>,
-    read_options: &cli::ReadOptionsArgs,
-    scratch: Option<&rars::Rar50Scratch>,
-    progress: &Arc<ReadProgress>,
+    archive: &Archive<'_>,
+    progress: &ReadProgress,
 ) -> CliResult<PassedOver> {
-    let damaged = DamagedMembers::new(&paths[0], progress);
+    let path = &paths[0];
+    let passed = PassedLines::new(progress);
+    let mut damaged = DamagedMembers::new(path, progress);
+    damaged.passed = Some(&passed);
     let handler = |member: &rars::ArchiveMember, error: &rars::Error| damaged.handle(member, error);
-    let tested = |meta: &rars::ExtractedEntryMeta| {
-        damaged.testing(meta);
-        stdout::check()
+    let tested = TestedMembers {
+        path,
+        progress,
+        // A set that can't be listed is read as far as it goes.
+        members: archive.members().unwrap_or_default(),
+        passed: &passed,
+        unnamed: AtomicUsize::new(0),
     };
-    let verified = || damaged.verified();
-    ensure_password_for_archives_extract(archives, password)?;
-    refuse_wrong_password(paths, archives, password_bytes(password), read_options)?;
-    let _held = scratch.map(|_| interrupt::hold());
-    progress.begin("Testing", archives);
-    if let [archive] = archives {
-        let options = read_options
-            .options(password_bytes(password), scratch)
-            .with_strict_member_sizes(true)
-            .with_member_error_handler(&handler)
-            .with_member_verified(&verified);
-        archive
-            .test_with_options_and_callback(options, tested)
-            .map_err(|err| {
-                classify_rars_error(err, |err| {
-                    format!(
-                        "failed to test archive '{}': {err}{}",
-                        paths[0].display(),
-                        retry_hint(err)
-                    )
-                })
-            })?;
-    } else {
-        let options = read_options
-            .options(password_bytes(password), scratch)
-            .with_strict_member_sizes(true)
-            .with_member_error_handler(&handler)
-            .with_member_verified(&verified);
-        test_volumes_with_options_and_callback(archives, options, tested).map_err(|err| {
-            classify_rars_error(err, |err| {
-                format!(
-                    "failed to test volume set '{}': {err}{}",
-                    display_paths(paths),
-                    retry_hint(err)
-                )
-            })
-        })?;
-    }
-    progress.finish();
+    let result = archive
+        .with(|options| {
+            options
+                .strict_member_sizes(true)
+                .on_member_error(&handler)
+                .progress(&tested)
+        })
+        .test();
+    passed.write();
+    result.map_err(|err| {
+        classify_rars_error(err, |err| match paths {
+            [path] => format!(
+                "failed to test archive '{}': {err}{}",
+                path.display(),
+                retry_hint(err)
+            ),
+            paths => format!(
+                "failed to test volume set '{}': {err}{}",
+                display_paths(paths),
+                retry_hint(err)
+            ),
+        })
+    })?;
     let mut passed_over = damaged.passed_over();
-    passed_over += test_archive_comment(&paths[0], &archives[0], password, read_options, scratch)?;
+    passed_over.unnamed = tested.unnamed.into_inner();
+    passed_over += test_archive_comment(path, archive)?;
     Ok(passed_over)
 }
 
 /// Checks the archive comment, which `test` reports like a damaged member.
-/// A run that starts past the first volume has none.
-fn test_archive_comment(
-    path: &Path,
-    archive: &DetectedArchive,
-    password: &Option<Password>,
-    read_options: &cli::ReadOptionsArgs,
-    scratch: Option<&rars::Rar50Scratch>,
-) -> CliResult<PassedOver> {
-    let options = read_options.options(password_bytes(password), scratch);
-    let Err(error) = archive.test_comment_with_options(options) else {
+fn test_archive_comment(path: &Path, archive: &Archive<'_>) -> CliResult<PassedOver> {
+    let Err(error) = archive.test_comment() else {
         return Ok(PassedOver::default());
     };
     if matches!(
@@ -1017,10 +916,11 @@ fn warn_missing_volumes(gaps: &[(PathBuf, PathBuf)]) {
     }
 }
 
-/// Drops the members a run of volumes holds only part of, warning about each.
-fn skip_incomplete_members(paths: &[PathBuf], archives: &mut [DetectedArchive]) -> usize {
-    let incomplete = rars::drop_incomplete_members(archives);
-    for member in &incomplete {
+/// Warns about each member left out because a missing volume has part of it, and counts them.
+fn warn_incomplete_members(paths: &[PathBuf], archive: &Archive<'_>) -> usize {
+    // A set that can't be listed is read as far as it goes.
+    let incomplete = archive.incomplete_members().unwrap_or_default();
+    for member in incomplete {
         eprintln!(
             "{}",
             incomplete_member_warning(&paths[member.volume], member)
@@ -1048,121 +948,77 @@ fn incomplete_set_result(gaps: usize, skipped: usize) -> CliResult<()> {
     )))
 }
 
-fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult<()> {
+fn cmd_extract(mut args: ExtractArgs, progress: &ReadProgress) -> CliResult<()> {
     // Kept files are written where they belong, with what was read of them.
     args.read_options.salvage = args.keep_broken;
-    let in_place = args.in_place || args.keep_broken;
-    let scratch = args.read_options.scratch();
-    let mut password = resolve_password_args(&args.password)?;
-    let overwrite: OverwritePolicy = args.overwrite.into();
+    let password = password_cell(&args.password)?;
     let mut paths = args.paths;
     reject_ambiguous_extract_target(&paths)?;
     // Invariant: clap enforces at least two positional paths (archive + outdir).
     let out_dir = paths.pop().expect("outdir");
     validate_extract_destination(&out_dir)?;
     let paths = volume_set_paths(paths);
-    let (runs, gaps) = split_at_gaps(&paths);
+    let gaps = gaps(&paths);
     warn_missing_volumes(&gaps);
 
-    let mut archives = if paths.len() == 1 {
-        vec![read_archive_path_prompting_with_options(
-            &paths[0],
-            &mut password,
-            &args.read_options,
-        )?]
-    } else {
-        parse_archives_prompting(&paths, &mut password, &args.read_options)?
+    let archive = open_set(&paths, &password, &args.read_options)?;
+    let truncated = warn_archive_structure(&paths, &archive);
+    let archive = unlock(archive, &password)?;
+    refuse_wrong_password(&paths, &archive)?;
+    let skipped = warn_incomplete_members(&paths, &archive);
+
+    let kept = AtomicBool::new(false);
+    let mut damaged = DamagedMembers::new(&paths[0], progress);
+    damaged.kept = args.keep_broken.then_some(&kept);
+    let handler = |member: &rars::ArchiveMember, error: &rars::Error| damaged.handle(member, error);
+    let unnamed = AtomicUsize::new(0);
+    let left_out = |name: &[u8], target: Option<&[u8]>| {
+        progress.suspend(|| output::warn_left_out(name, target));
+        unnamed.fetch_add(usize::from(target.is_none()), Ordering::Relaxed);
     };
-    let truncated = warn_truncated(&paths, &archives);
-    ensure_password_for_archives_extract(&archives, &mut password)?;
-    refuse_wrong_password(
-        &paths,
-        &archives,
-        password_bytes(&password),
-        &args.read_options,
-    )?;
-    let family = archives
-        .first()
-        .map(DetectedArchive::family)
-        .ok_or("no archive parts provided")?;
+    let options = rars::ExtractOptions::new()
+        .overwrite(args.overwrite.into())
+        .flatten(args.flatten)
+        .in_place(args.in_place || args.keep_broken)
+        .keep_broken(args.keep_broken)
+        .restore_modes(!args.ignore_attributes)
+        .symlinks(args.symlinks.into())
+        .mark_of_the_web(args.mark_of_the_web.into())
+        .careful(true)
+        .exists_hint("")
+        .on_left_out(&left_out)
+        .broken_output(&kept);
     let held = interrupt::hold();
-    let mut engine = ExtractEngine::new(&out_dir, overwrite, in_place, args.flatten, family);
-    output::print_engine_warnings(&mut engine, progress);
-    engine.refuse_decoded_repeats();
-    if args.ignore_attributes {
-        engine.ignore_modes();
-    }
-    if args.keep_broken {
-        engine.keep_unverified_in_place();
-    }
-    engine.symlinks(args.symlinks.into());
-    engine.mark_of_the_web(&archives[0], args.mark_of_the_web.into());
-    let kept = KeptBroken::default();
-    let mut options = args
-        .read_options
-        .options(password_bytes(&password), scratch.as_ref());
-    if options.legacy_name_encoding == Some(LegacyNameEncoding::Detect) {
-        options.legacy_name_encoding = rars::detect_volume_legacy_name_encoding(&archives);
-    }
-    let mut skipped = 0;
-    for run in &runs {
-        skipped += skip_incomplete_members(&paths[run.clone()], &mut archives[run.clone()]);
-    }
-    let mut passed_over = PassedOver::default();
-    progress.begin("Extracting", &archives);
-    for run in runs {
-        let (paths, archives) = (&paths[run.clone()], &archives[run]);
-        let mut damaged = DamagedMembers::new(&paths[0], progress);
-        damaged.keep_broken = args.keep_broken.then_some(&kept);
-        let handler =
-            |member: &rars::ArchiveMember, error: &rars::Error| damaged.handle(member, error);
-        let options = options.with_member_error_handler(&handler);
-        let result = extract_archives(archives, options, &mut engine, &damaged)
-            .and_then(|()| engine.queued_failure());
-        passed_over += damaged.passed_over();
-        if let Err(err) = result {
-            // Keep verified predecessors; retain the extraction error if ending the run fails.
-            if let (_, Err(failure)) = engine.abandon() {
-                progress.suspend(|| eprintln!("warning: {failure}"));
+    let extracted = archive
+        .with(|read| {
+            let read = read.on_member_error(&handler);
+            // Following progress costs each member a little.
+            match progress.hidden() {
+                true => read,
+                false => read.progress(progress),
             }
-            return Err(classify_rars_error(err, |err| {
-                if archives.len() == 1 {
-                    format!(
-                        "failed to write extracted entry to '{}': {err}{}",
-                        out_dir.display(),
-                        retry_hint(err)
-                    )
-                } else {
-                    format!(
-                        "failed to extract volume set '{}': {err}{}",
-                        display_paths(paths),
-                        retry_hint(err)
-                    )
-                }
-            }));
-        }
-    }
-    let skipped_links = engine.skipped_links();
-    let skipped_unnamed = engine.skipped_unnamed();
-    // Publishing the last members writes them where they belong, and can
-    // fail as writing any member can.
-    let outputs = engine.publish().map_err(|err| {
-        classify_rars_error(err, |err| {
-            format!(
+        })
+        .extract_all_with_options(&out_dir, options);
+    let extracted = extracted.map_err(|failed| {
+        classify_rars_error(failed.error, |err| match &paths[..] {
+            [_] => format!(
                 "failed to write extracted entry to '{}': {err}{}",
                 out_dir.display(),
                 retry_hint(err)
-            )
+            ),
+            paths => format!(
+                "failed to extract volume set '{}': {err}{}",
+                display_paths(paths),
+                retry_hint(err)
+            ),
         })
     })?;
-    let refused = restore_output_metadata(&outputs);
     drop(held);
-    progress.finish();
-    output::print_refused_metadata(&refused);
+    output::print_refused_metadata(&extracted.refused_metadata);
     // Buffered, so the listing is a few writes rather than one per entry.
     let list = || -> std::io::Result<()> {
         let mut listing = std::io::BufWriter::new(std::io::stdout().lock());
-        for output in &outputs {
+        for output in &extracted.outputs {
             match output.path.strip_prefix(&out_dir) {
                 Ok(relative) if relative != output.stored => writeln!(
                     listing,
@@ -1183,90 +1039,25 @@ fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult
             )));
         }
     }
+    let mut passed_over = damaged.passed_over();
     passed_over.password_result(&paths)?;
+    let skipped_links = extracted.skipped_links.len();
     if skipped_links > 0 {
         return Err(CliError::general(format!(
             "skipped {skipped_links} link(s) that would point outside '{}'",
             out_dir.display()
         )));
     }
+    let skipped_unnamed = unnamed.into_inner();
     if skipped_unnamed > 0 {
         return Err(CliError::general(format!(
             "skipped {skipped_unnamed} member(s) with no name"
         )));
     }
-    passed_over.headers = archives
-        .iter()
-        .map(|archive| archive.header_damage().len())
-        .sum();
+    passed_over.headers = archive.header_damage().unwrap_or_default().len();
     incomplete_set_result(gaps.len(), skipped)?;
     passed_over.result(&paths)?;
     truncated_result(&truncated)
-}
-
-/// One run of `x` over the engine, as [`DamagedMembers`] sees its callbacks.
-struct RunOutputs<'r, 'e, 'p> {
-    engine: &'r mut ExtractEngine<'e>,
-    damaged: &'r DamagedMembers<'p>,
-}
-
-impl rars::extract_engine::Outputs for RunOutputs<'_, '_, '_> {
-    fn open(&mut self, meta: &rars::ExtractedEntryMeta) -> rars::Result<Box<dyn Write + Send>> {
-        let opened = match self.damaged.keep_broken {
-            Some(kept) => kept.open(self.engine, meta),
-            None => self.engine.open_settled(meta),
-        };
-        let progress = self.damaged.progress;
-        let counted = opened.map(|writer| progress.counted(&meta.name, writer));
-        self.damaged.callback(counted)
-    }
-
-    fn settle(&mut self, outcome: Settled) -> rars::Result<()> {
-        if let Some(kept) = self.damaged.keep_broken {
-            kept.close();
-        }
-        // `--keep-broken` is what turns salvage on, so a member kept broken is kept.
-        let verified = outcome != Settled::Failed;
-        // A failed open ends the run once the members before it settle.
-        if self.damaged.callback(self.engine.settle(verified))? {
-            self.damaged.callback_failed.store(true, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    fn link(
-        &mut self,
-        meta: &rars::ExtractedEntryMeta,
-        link: rars::ExtractedLink<'_>,
-    ) -> rars::Result<()> {
-        self.damaged.callback(self.engine.create_link(meta, link))
-    }
-
-    fn can_open_ahead(&self) -> bool {
-        self.engine.can_open_ahead()
-    }
-
-    fn written_elsewhere(&mut self, elsewhere: bool) {
-        self.engine.written_elsewhere(elsewhere);
-    }
-
-    fn opens_in_parallel(&mut self, parallel: bool) {
-        self.engine.opens_in_parallel(parallel);
-    }
-}
-
-fn extract_archives(
-    archives: &[DetectedArchive],
-    options: ArchiveReadOptions<'_>,
-    engine: &mut ExtractEngine<'_>,
-    damaged: &DamagedMembers<'_>,
-) -> rars::Result<()> {
-    engine.legacy_name_encoding(options.legacy_name_encoding);
-    let outputs = Mutex::new(RunOutputs { engine, damaged });
-    match archives {
-        [archive] => rars::extract_engine::extract_archive(archive, options, None, &outputs),
-        volumes => rars::extract_engine::extract_volumes(volumes, options, &outputs),
-    }
 }
 
 fn validate_extract_destination(out_dir: &Path) -> CliResult<()> {
@@ -1331,7 +1122,7 @@ fn looks_like_archive_path(path: &Path) -> CliResult<bool> {
                 path.display()
             ))
         })?;
-    Ok(ArchiveReader::detect(&bytes).is_ok())
+    Ok(rars::detect_archive_family(&bytes).is_some())
 }
 
 struct AddCommand {
@@ -1895,11 +1686,13 @@ pub(crate) fn resolve_password_args(args: &PasswordArgs) -> CliResult<Option<Pas
     resolve_password(args.password.as_deref(), args.password_file.as_deref())
 }
 
+fn password_cell(args: &PasswordArgs) -> CliResult<PasswordCell> {
+    let given = resolve_password_args(args)?;
+    Ok(given.map_or_else(PasswordCell::new, PasswordCell::from))
+}
+
 #[cfg(test)]
 mod tests {
-    fn hidden_progress() -> std::sync::Arc<super::ReadProgress> {
-        super::ReadProgress::new(super::cli::ProgressMode::Never)
-    }
 
     #[test]
     fn single_thread_workers_run_on_the_caller_and_drain_panicking_jobs() {
@@ -1969,46 +1762,33 @@ mod tests {
         append_rar50_test_header(&mut bytes, b"\x03\0\0\0\0\0\0\x05OTHER");
         append_rar50_test_header(&mut bytes, b"\x03\0\0\0\0\0\0\x03CMT");
         append_rar50_test_header(&mut bytes, &[5, 0, 0]);
-        let archive =
-            rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
-                .unwrap();
-        assert_eq!(archive.services().count(), 2);
-        assert_eq!(archive.archive_comment().unwrap(), Some(Vec::new()));
-        super::info_rar50_verbose(&archive, Some(b"")).unwrap();
-        super::info_terse(
-            &rars::ParsedFile::Rar50Plus(archive),
-            Some(b""),
-            super::ArchiveReadOptions::new(),
-        )
-        .unwrap();
+        let archive = super::Archive::open(bytes).unwrap();
+        let rar50 = archive.as_rar50().unwrap();
+        assert_eq!(rar50.services().count(), 2);
+        assert_eq!(archive.comment().unwrap(), Some(Vec::new()));
+        super::info_rar50_verbose(rar50, Some(b"")).unwrap();
+        super::info_terse(&archive, Some(b""), None).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn collection_extraction_preserves_fixture_redirections_and_unicode_names() {
+    fn extraction_preserves_fixture_redirections_and_unicode_names() {
+        use clap::Parser;
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures");
+        let extract = |options: &[&str], fixture: &str, out: &std::path::Path| {
+            let paths =
+                [&fixtures.join(fixture), out].map(|path| path.to_str().unwrap().to_owned());
+            let args = ["rars", "x"].iter().chain(options);
+            let args = args.map(|arg| arg.to_string()).chain(paths);
+            let super::Command::Extract(args) = super::cli::Cli::parse_from(args).command else {
+                panic!("expected the extract command")
+            };
+            let progress = super::ReadProgress::new(super::cli::ProgressMode::Never, "Extracting");
+            super::cmd_extract(args, &progress)
+        };
         let root = crate::scratch::case("collection-extract-redirections");
-        let archive = rars::rar50::Archive::parse_path_with_options(
-            fixtures.join("rar50/wild/symlink.rar"),
-            rars::ArchiveReadOptions::default(),
-        )
-        .unwrap();
-        let mut engine = super::ExtractEngine::new(
-            &root,
-            super::OverwritePolicy::Never,
-            false,
-            false,
-            rars::ArchiveFamily::Rar50Plus,
-        );
-        super::extract_archives(
-            &[super::DetectedArchive::Rar50Plus(archive)],
-            super::ArchiveReadOptions::new(),
-            &mut engine,
-            &super::DamagedMembers::new(&root, &hidden_progress()),
-        )
-        .unwrap();
-        engine.publish().unwrap();
+        extract(&[], "rar50/wild/symlink.rar", &root).unwrap();
         assert_eq!(
             std::fs::read_link(root.join("symlink.txt")).unwrap(),
             std::path::PathBuf::from("file.txt")
@@ -2021,53 +1801,19 @@ mod tests {
 
         let root = crate::scratch::case("collection-redirection-refusal");
         std::fs::write(root.join("symlink.txt"), b"existing destination").unwrap();
-        let archive = rars::rar50::Archive::parse_path_with_options(
-            fixtures.join("rar50/wild/symlink.rar"),
-            rars::ArchiveReadOptions::default(),
-        )
-        .unwrap();
-        let mut engine = super::ExtractEngine::new(
-            &root,
-            super::OverwritePolicy::Never,
-            false,
-            false,
-            rars::ArchiveFamily::Rar50Plus,
-        );
-        assert!(super::extract_archives(
-            &[super::DetectedArchive::Rar50Plus(archive)],
-            super::ArchiveReadOptions::new(),
-            &mut engine,
-            &super::DamagedMembers::new(&root, &hidden_progress()),
-        )
-        .is_err());
+        assert!(extract(&[], "rar50/wild/symlink.rar", &root).is_err());
         assert_eq!(
             std::fs::read(root.join("symlink.txt")).unwrap(),
             b"existing destination"
         );
 
         let root = crate::scratch::case("collection-extract-unicode");
-        let archive = rars::rar15_40::Archive::parse_path_with_options(
-            fixtures.join("rar15_40/encrypted/rar4_unicode_name_encrypted.rar"),
-            rars::ArchiveReadOptions::default(),
-        )
-        .unwrap();
-        let mut engine = super::ExtractEngine::new(
+        extract(
+            &["--password", "test", "--legacy-name-encoding", "cp850"],
+            "rar15_40/encrypted/rar4_unicode_name_encrypted.rar",
             &root,
-            super::OverwritePolicy::Never,
-            false,
-            false,
-            rars::ArchiveFamily::Rar15To40,
-        );
-        let mut options = super::ArchiveReadOptions::with_optional_password(Some(b"test"));
-        options.legacy_name_encoding = Some(rars::filename::LegacyNameEncoding::Cp850);
-        super::extract_archives(
-            &[super::DetectedArchive::Rar15To40(archive)],
-            options,
-            &mut engine,
-            &super::DamagedMembers::new(&root, &hidden_progress()),
         )
         .unwrap();
-        engine.publish().unwrap();
         assert_eq!(
             std::fs::read(root.join("新建文本文档.txt")).unwrap(),
             b"aaaaaaaaaa"
@@ -2128,24 +1874,16 @@ mod tests {
             let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
             append_rar50_test_header(&mut bytes, &main);
             append_rar50_test_header(&mut bytes, &[5, 0, 0]); // end header with no flags
-            let archive = rars::rar50::Archive::parse_with_options(
-                &bytes,
-                rars::ArchiveReadOptions::default(),
-            )
-            .unwrap();
-            let metadata = archive.main.archive_metadata().unwrap();
+            let archive = super::Archive::open(bytes).unwrap();
+            let rar50 = archive.as_rar50().unwrap();
+            let metadata = rar50.main.archive_metadata().unwrap();
             assert_eq!(
                 metadata.name.as_deref(),
                 (flags & 1 != 0).then_some(b"name.rar".as_slice())
             );
             assert_eq!(metadata.creation_time.is_some(), flags & 2 != 0);
-            super::info_rar50_verbose(&archive, None).unwrap();
-            super::info_terse(
-                &rars::ParsedFile::Rar50Plus(archive),
-                None,
-                super::ArchiveReadOptions::new(),
-            )
-            .unwrap();
+            super::info_rar50_verbose(rar50, None).unwrap();
+            super::info_terse(&archive, None, None).unwrap();
         }
     }
 
@@ -2163,14 +1901,9 @@ mod tests {
             .find(|entry| entry.has_file_comment())
             .unwrap();
         entry.extra.clear();
-        let error = super::info_rar13_verbose(
-            "broken13.rar",
-            &legacy,
-            None,
-            super::ArchiveReadOptions::new(),
-        )
-        .unwrap_err()
-        .to_string();
+        let error = super::info_rar13_verbose("broken13.rar", &legacy, None, None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("failed to decode file comment"));
         assert!(error.contains("broken13.rar"));
 
@@ -2180,14 +1913,9 @@ mod tests {
         )
         .unwrap();
         authenticity.main.extra.clear();
-        let error = super::info_rar13_verbose(
-            "broken-av.rar",
-            &authenticity,
-            None,
-            super::ArchiveReadOptions::new(),
-        )
-        .unwrap_err()
-        .to_string();
+        let error = super::info_rar13_verbose("broken-av.rar", &authenticity, None, None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("failed to parse authenticity verification"));
         assert!(error.contains("broken-av.rar"));
 
@@ -2205,14 +1933,9 @@ mod tests {
             })
             .unwrap();
         file.file_comment.truncate(1);
-        let error = super::info_rar15_40_verbose(
-            "broken15.rar",
-            &legacy15,
-            None,
-            super::ArchiveReadOptions::new(),
-        )
-        .unwrap_err()
-        .to_string();
+        let error = super::info_rar15_40_verbose("broken15.rar", &legacy15, None, None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("failed to decode file comment"));
         assert!(error.contains("broken15.rar"));
 

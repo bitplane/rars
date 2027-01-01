@@ -1,37 +1,65 @@
 use crate::progress::ReadProgress;
 use crate::stdout::say;
-use rars::{ExtractedEntryMeta, ParsedFile as DetectedArchive};
-use std::path::Path;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-pub(crate) use rars::extract_engine::{restore_output_metadata, ExtractedOutput};
 pub(crate) use rars::output_staging::OverwritePolicy;
 
-pub(crate) fn print_ok_entry(entry: &ExtractedEntryMeta) {
-    print_ok_name(&entry.name, entry.is_directory);
+/// The lines of the members that `test` verifies. Off a terminal they wait a
+/// moment to be written together, as decoding waits for each to be reported.
+pub(crate) struct PassedLines<'p> {
+    progress: &'p ReadProgress,
+    to_terminal: bool,
+    waiting: Mutex<(String, Instant)>,
 }
 
-pub(crate) fn print_ok_name(name: &[u8], is_directory: bool) {
-    say!(
-        "OK {}{}",
-        display_archive_bytes(name),
-        if is_directory { "/" } else { "" }
-    );
+impl<'p> PassedLines<'p> {
+    const LONGEST_WAIT: Duration = Duration::from_millis(100);
+
+    pub(crate) fn new(progress: &'p ReadProgress) -> Self {
+        Self {
+            progress,
+            to_terminal: std::io::stdout().is_terminal(),
+            waiting: Mutex::new((String::new(), Instant::now())),
+        }
+    }
+
+    pub(crate) fn print(&self, name: &[u8], is_directory: bool) {
+        let name = display_archive_bytes(name);
+        let end = if is_directory { "/" } else { "" };
+        if self.to_terminal {
+            self.progress.suspend(|| say!("OK {name}{end}"));
+        } else {
+            let (lines, _) = &mut *crate::lock(&self.waiting);
+            lines.extend(["OK ", &name, end, "\n"]);
+        }
+    }
+
+    pub(crate) fn write_if_due(&self) {
+        let waited = crate::lock(&self.waiting).1.elapsed();
+        if waited >= Self::LONGEST_WAIT {
+            self.write();
+        }
+    }
+
+    /// Before anything goes to stderr, so that the two stay in order.
+    pub(crate) fn write(&self) {
+        let (lines, written) = &mut *crate::lock(&self.waiting);
+        if !lines.is_empty() {
+            crate::stdout::write(format_args!("{lines}"));
+            lines.clear();
+        }
+        *written = Instant::now();
+    }
 }
 
-pub(crate) fn print_engine_warnings<'a>(
-    engine: &mut rars::extract_engine::ExtractEngine<'a>,
-    progress: &'a ReadProgress,
-) {
-    engine.warn_to(Box::new(move |warning| {
-        progress.suspend(|| match warning {
-            rars::extract_engine::Warning::Unnamed => {
-                eprintln!("warning: skipping a member with no name");
-            }
-            rars::extract_engine::Warning::SkippedLink { name, target, .. } => {
-                eprintln!("{}", skipped_link_warning(name, target));
-            }
-        })
-    }));
+pub(crate) fn warn_left_out(name: &[u8], target: Option<&[u8]>) {
+    match target {
+        Some(target) => eprintln!("{}", skipped_link_warning(name, target)),
+        None => eprintln!("warning: skipping a member with no name"),
+    }
 }
 
 /// A drive that refuses one time or mode mostly refuses them all, so each kind gets one line.
@@ -99,18 +127,33 @@ pub(crate) fn truncation_warning(path: &Path, truncation: &rars::Truncation) -> 
     format!("warning: {}: archive is {truncation}", path.display())
 }
 
-/// Warns that an archive ends early, about each malformed block its reader
-/// passed over, and about each damaged header a salvaging read went past.
-pub(crate) fn warn_archive_structure(path: &Path, archive: &DetectedArchive) {
-    for damage in archive.header_damage() {
-        eprintln!("warning: {}: {damage}", path.display());
+/// Warns about each volume that ends early, each malformed block passed over,
+/// and each damaged header a salvaging read went past. Returns the volumes
+/// whose cut may have lost members.
+pub(crate) fn warn_archive_structure(
+    paths: &[PathBuf],
+    archive: &rars::Archive<'_>,
+) -> Vec<PathBuf> {
+    // A set whose volumes don't follow on fails as it is read.
+    let damage = archive.header_damage().unwrap_or_default();
+    let skipped = archive.skipped_blocks().unwrap_or_default();
+    let truncations = archive.truncations().unwrap_or_default();
+    let mut truncated = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        for (_, damage) in damage.iter().filter(|(volume, _)| *volume == index) {
+            eprintln!("warning: {}: {damage}", path.display());
+        }
+        for (_, skipped) in skipped.iter().filter(|(volume, _)| *volume == index) {
+            eprintln!("warning: {}: {skipped}", path.display());
+        }
+        for (_, truncation) in truncations.iter().filter(|(volume, _)| *volume == index) {
+            eprintln!("{}", truncation_warning(path, truncation));
+            if !truncation.members_complete {
+                truncated.push(path.clone());
+            }
+        }
     }
-    for skipped in archive.skipped_blocks() {
-        eprintln!("warning: {}: {skipped}", path.display());
-    }
-    if let Some(truncation) = archive.truncation() {
-        eprintln!("{}", truncation_warning(path, truncation));
-    }
+    truncated
 }
 
 pub(crate) fn skipped_link_warning(name: &[u8], target: &[u8]) -> String {

@@ -9,14 +9,6 @@ pub struct ReadSession<'a> {
 }
 
 impl<'a> ReadSession<'a> {
-    /// Starts a session that parses every volume with `options`.
-    pub fn new(options: ArchiveReadOptions<'a>) -> Self {
-        Self {
-            options,
-            key_cache: Arc::default(),
-        }
-    }
-
     /// Parses with the keys derived by others that share `key_cache`.
     pub(crate) fn sharing(key_cache: Arc<KeyCache>, options: ArchiveReadOptions<'a>) -> Self {
         Self { options, key_cache }
