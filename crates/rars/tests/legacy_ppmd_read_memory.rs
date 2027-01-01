@@ -1,5 +1,3 @@
-// Tests still build archives with the deprecated per-family writers and parsers.
-#![allow(deprecated)]
 #![cfg(all(feature = "write", feature = "parallel", target_os = "linux"))]
 
 //! Testing an archive of small RAR 3 PPMd members must not hold the whole
@@ -11,11 +9,14 @@
 //! Real use is resident memory, read from `/proc`. The test is the only one
 //! in its binary, so nothing else runs in the process.
 
+#[path = "support/family_writers.rs"]
+mod family_writers;
 #[path = "support/proc_status.rs"]
 mod proc_status;
 use proc_status::status;
 
-use rars::rar15_40::{self, FileEntry, FilterPolicy, Rar29Method, WriterOptions};
+use family_writers::rar15_40::{FileEntry, WriterOptions};
+use rars::rar15_40::{FilterPolicy, Rar29Method};
 use rars::{ArchiveReader, ArchiveVersion, FeatureSet};
 
 const MIB: u64 = 1024 * 1024;
@@ -43,7 +44,7 @@ fn small_ppmd_members_hold_only_what_their_models_reach() {
             file_comment: None,
         })
         .collect();
-    let bytes = rar15_40::write_rar29_compressed_archive_with_filter_policy(
+    let bytes = family_writers::rar15_40::write_rar29_compressed_archive_with_filter_policy(
         &entries,
         WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
             .with_method(Rar29Method::Ppmd),

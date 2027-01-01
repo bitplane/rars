@@ -1,10 +1,10 @@
 #![cfg(feature = "write")]
 
-use rars::crc32::Crc32;
-use rars::rar15_40::{
-    write_stored_volumes_to, write_volumes_to, Archive, Block, EntrySource, StreamingEntry,
-    VolumeOutput, VolumeSink, WriterOptions,
+use crate::family_writers::rar15_40::{
+    write_stored_volumes_to, write_volumes_to, StreamingEntry, WriterOptions,
 };
+use rars::crc32::Crc32;
+use rars::rar15_40::{Archive, Block, EntrySource, VolumeOutput, VolumeSink};
 use rars::{
     ArchiveReadOptions, ArchiveReader, ArchiveVersion, FeatureSet, MemberCoding, WriterResources,
 };

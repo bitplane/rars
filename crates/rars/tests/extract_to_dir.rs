@@ -960,9 +960,11 @@ fn dos_read_only_files_become_0444_and_others_keep_the_defaults() {
 #[cfg(unix)]
 #[test]
 fn a_unix_value_without_file_type_bits_is_applied() {
-    use rars::rar15_40::{write_stored_archive, StoredEntry, WriterOptions};
+    use crate::family_writers::rar15_40::{
+        set_host, write_stored_archive, StoredEntry, WriterOptions,
+    };
     let root = scratch::case("extract-to-dir-untyped-mode");
-    let archive = write_stored_archive(
+    let mut archive = write_stored_archive(
         &[StoredEntry {
             name: b"untyped",
             data: b"x",
@@ -975,6 +977,7 @@ fn a_unix_value_without_file_type_bits_is_applied() {
         WriterOptions::new(ArchiveVersion::Rar40, rars::FeatureSet::store_only()),
     )
     .unwrap();
+    set_host(&mut archive, b"untyped", 3, 0o600);
     let out = root.join("out");
 
     read(archive)
@@ -1092,7 +1095,8 @@ fn rar5_links(links: &[(&str, u64, &str)]) -> Vec<u8> {
 /// [`rar5_links`] as stored by a Unix (1) or Windows (0) host.
 fn rar5_links_from(host: u64, links: &[(&str, u64, &str)]) -> Vec<u8> {
     // The RAR 5 writer, unlike Builder, takes a link whose target is a symlink.
-    use rars::rar50::{self, ArchiveEntry, ArchiveExtras, Block, WriterOptions};
+    use crate::family_writers::rar50::ArchiveExtras;
+    use rars::rar50::{ArchiveEntry, Block, WriterOptions};
     use rars::EntrySource;
     let payload = b"payload".to_vec();
     // A redirection can't be built outside the crate, so one is read back.
@@ -1159,7 +1163,7 @@ fn rar5_links_from(host: u64, links: &[(&str, u64, &str)]) -> Vec<u8> {
         });
     }
     let mut out = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         &entries,
         WriterOptions::default(),
         ArchiveExtras::default(),

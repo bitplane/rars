@@ -29,7 +29,15 @@ use std::sync::Arc;
 
 pub use crate::filter::{FilterKind, FilterPolicy, FilterSpec};
 #[cfg(feature = "write")]
-pub use write::{FileEntry, Rar29Method, StoredEntry, StreamingEntry, WriterOptions};
+pub use write::Rar29Method;
+#[cfg(all(test, feature = "write"))]
+pub(crate) use write::{
+    write_compressed_archive, write_compressed_archive_with_comment, write_compressed_volumes,
+    write_rar29_compressed_archive_with_filter_policy, write_stored_archive, write_stored_volumes,
+    write_streaming_archive_to, write_volumes_to, StoredEntry, StreamingEntry,
+};
+#[cfg(feature = "write")]
+pub(crate) use write::{FileEntry, WriterOptions};
 
 mod extract;
 #[cfg(feature = "write")]
@@ -56,18 +64,6 @@ pub(crate) use write::{validate_dictionary_size, write_retained_volumes_to};
 #[cfg(feature = "write")]
 pub(crate) use write::{
     write_archive_with_retained_metadata, CopiedMember, RetainedFileEntry, RetainedMemberMetadata,
-};
-#[cfg(feature = "write")]
-#[allow(deprecated)]
-pub use write::{
-    write_compressed_archive, write_compressed_archive_with_comment,
-    write_compressed_archive_with_comment_and_progress, write_compressed_volumes,
-    write_compressed_volumes_to, write_compressed_volumes_with_progress,
-    write_rar29_compressed_archive_with_filter_policy,
-    write_rar29_compressed_archive_with_filter_policy_and_progress, write_seekable_archive_to,
-    write_stored_archive, write_stored_archive_with_comment, write_stored_volumes,
-    write_stored_volumes_to, write_streaming_archive_to, write_volumes_to,
-    write_volumes_with_comment_to,
 };
 
 const MARK_HEAD: u8 = 0x72;

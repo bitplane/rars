@@ -1,5 +1,3 @@
-// Tests still build archives with the deprecated per-family writers and parsers.
-#![allow(deprecated)]
 #![cfg(all(feature = "write", feature = "parallel", target_os = "linux"))]
 
 //! Block jobs are admitted for what they hold rather than their planning
@@ -12,13 +10,16 @@
 //! what glibc keeps after a free count against the budget as well. The test
 //! is the only one in its binary, so nothing else runs in the process.
 
+#[path = "support/family_writers.rs"]
+mod family_writers;
 #[path = "support/proc_status.rs"]
 mod proc_status;
 #[path = "support/scratch.rs"]
 mod scratch;
 use proc_status::status;
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
+use family_writers::rar50::ArchiveExtras;
+use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 
 const MIB: u64 = 1024 * 1024;
@@ -65,7 +66,7 @@ fn admitted_block_jobs_stay_inside_the_budget_on_noise() {
     let _ = std::fs::write("/proc/self/clear_refs", "5");
     let before = status("VmRSS:");
     pool.install(|| {
-        rar50::write_streaming_archive_with_progress(
+        family_writers::rar50::write_streaming_archive_with_progress(
             &entries,
             WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
                 .with_compression_level(3)

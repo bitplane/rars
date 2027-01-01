@@ -4,7 +4,8 @@
 //! walk chains a match index (#276). At one thread a wave holds one run, so nothing is shared; at
 //! several, runs of the same member share. The archive must not change.
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
+use crate::family_writers::rar50::ArchiveExtras;
+use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
     ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, FilterKind, FilterSpec, WriterResources,
 };
@@ -100,7 +101,7 @@ fn write(
     features.solid = solid;
     let mut bytes = Vec::new();
     pool.install(|| {
-        rar50::write_streaming_archive_with_progress(
+        crate::family_writers::rar50::write_streaming_archive_with_progress(
             &entries,
             WriterOptions::new(ArchiveVersion::Rar50, features)
                 .with_compression_level(2)

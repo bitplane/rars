@@ -1,32 +1,31 @@
 #![cfg(feature = "write")]
 
 use crate::data;
+use crate::family_writers::rar50::ArchiveExtras;
 use crate::sources;
 use data::bytes;
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, WriterOptions};
+use rars::rar50::{self, ArchiveEntry, WriterOptions};
 use rars::{ArchiveVersion, EntrySource, ErrorKind, FeatureSet, WriterResources};
 use sources::counted;
-use std::io::Cursor;
 use std::sync::atomic::Ordering;
 
 fn stored(features: FeatureSet) -> WriterOptions {
     WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(0)
 }
 
-fn seekable(
+fn to_path(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
 ) -> rars::Result<Vec<u8>> {
-    let mut output = Cursor::new(Vec::new());
-    rar50::write_seekable_archive_to(
+    let root = crate::scratch::case("stored-to-path");
+    crate::family_writers::rar50::write_archive_to_path(
         entries,
         options,
         extras,
         &WriterResources::default(),
-        &mut output,
-    )?;
-    Ok(output.into_inner())
+        &root.join("stored.rar"),
+    )
 }
 
 fn streamed(
@@ -35,7 +34,7 @@ fn streamed(
     extras: ArchiveExtras<'_>,
 ) -> Vec<u8> {
     let mut output = Vec::new();
-    rar50::write_streaming_archive_to(
+    crate::family_writers::rar50::write_streaming_archive_to(
         entries,
         options,
         extras,
@@ -61,7 +60,7 @@ fn a_stored_member_is_read_once_and_the_archive_matches_the_streamed_one() {
     }
     let options = stored(FeatureSet::store_only());
 
-    let archive = seekable(&entries, options, ArchiveExtras::default()).unwrap();
+    let archive = to_path(&entries, options, ArchiveExtras::default()).unwrap();
     for (served, size) in counters.iter().zip(sizes) {
         assert_eq!(served.swap(0, Ordering::Relaxed), size as u64);
     }
@@ -94,7 +93,7 @@ fn a_source_of_another_length_than_it_declared_fails_as_changed() {
             } else {
                 entry
             };
-            let error = seekable(
+            let error = to_path(
                 &[entry],
                 stored(FeatureSet::store_only()),
                 ArchiveExtras::default(),
@@ -115,7 +114,7 @@ fn a_source_of_another_length_than_it_declared_fails_as_changed() {
 fn the_recovery_record_covers_patched_headers() {
     let data = bytes(300 * 1024, 3);
     let entry = ArchiveEntry::new(b"patched.bin".to_vec(), EntrySource::from_bytes(data));
-    let original = seekable(
+    let original = to_path(
         &[entry],
         stored(FeatureSet::store_only()),
         ArchiveExtras::default().with_recovery_percent(Some(10)),
@@ -160,7 +159,7 @@ fn quick_open_repeats_the_patched_headers() {
     let mut features = FeatureSet::store_only();
     features.quick_open = true;
     let extras = || ArchiveExtras::default().with_comment(b"archive comment");
-    let archive = seekable(&entries, stored(features), extras()).unwrap();
+    let archive = to_path(&entries, stored(features), extras()).unwrap();
     assert_eq!(archive, streamed(&entries, stored(features), extras()));
     rars::ArchiveReader::read(&archive)
         .unwrap()

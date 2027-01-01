@@ -39,15 +39,17 @@ pub(crate) mod write;
 pub(crate) use block_log::{BlockLog, LoggedMember};
 pub use extract::{extract_volumes_to, extract_volumes_to_with_redirections};
 pub(crate) use extract::{packed_bytes, CommentChecksum};
+#[cfg(all(test, feature = "write"))]
+pub(crate) use write::write_streaming_volumes_to;
 #[cfg(feature = "write")]
-#[allow(deprecated)]
+pub(crate) use write::{
+    write_readable_archive_with_progress, write_streaming_archive_with_progress,
+    write_streaming_volumes_with_progress, ArchiveExtras,
+};
+#[cfg(feature = "write")]
 pub use write::{
-    write_readable_archive_to, write_readable_archive_with_progress, write_seekable_archive_to,
-    write_seekable_archive_with_progress, write_streaming_archive_to,
-    write_streaming_archive_with_progress, write_streaming_volumes_to,
-    write_streaming_volumes_with_progress, ArchiveEntry, ArchiveExtras, ArchiveMetadataEntry,
-    CollectedVolumes, Rar50Writer, ReadableVolumeOutput, ServiceEntry, VolumeOutput, VolumeSink,
-    WriterOptions,
+    ArchiveEntry, ArchiveMetadataEntry, CollectedVolumes, Rar50Writer, ReadableVolumeOutput,
+    ServiceEntry, VolumeOutput, VolumeSink, WriterOptions,
 };
 
 const HEAD_MAIN: u64 = 1;

@@ -23,12 +23,14 @@ fn fixture(version: ArchiveVersion, store: bool, solid: bool) -> ParsedFile {
     ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
 }
 fn raw_link(target: &[u8], split: bool) -> Vec<ParsedFile> {
-    use rars::rar15_40::{write_stored_archive, write_stored_volumes, StoredEntry, WriterOptions};
+    use crate::family_writers::rar15_40::{
+        set_host, write_stored_archive, write_stored_volumes, StoredEntry, WriterOptions,
+    };
     let entry = StoredEntry {
         name: b"link",
         data: target,
         file_time: 0,
-        file_attr: 0o120777,
+        file_attr: 0o100777,
         host_os: 3,
         password: None,
         file_comment: None,
@@ -50,7 +52,10 @@ fn raw_link(target: &[u8], split: bool) -> Vec<ParsedFile> {
     };
     parts
         .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+        .map(|mut bytes| {
+            set_host(&mut bytes, b"link", 3, 0o120777);
+            ArchiveReader::read_owned(bytes).unwrap()
+        })
         .collect()
 }
 
@@ -581,23 +586,26 @@ fn legacy_target_bytes_and_beos_inspection_compatibility() {
 
 #[test]
 fn compressed_legacy_link_uses_the_shared_decoder() {
-    use rars::rar15_40::{write_compressed_archive, FileEntry, WriterOptions};
+    use crate::family_writers::rar15_40::{
+        set_host, write_compressed_archive, FileEntry, WriterOptions,
+    };
     let target = b"target/".repeat(30);
     for version in [ArchiveVersion::Rar20, ArchiveVersion::Rar40] {
         let entry = FileEntry {
             name: b"link",
             data: &target,
             file_time: 0,
-            file_attr: 0o120777,
+            file_attr: 0o100777,
             host_os: 3,
             password: None,
             file_comment: None,
         };
-        let bytes = write_compressed_archive(
+        let mut bytes = write_compressed_archive(
             &[entry],
             WriterOptions::new(version, rars::FeatureSet::default()),
         )
         .unwrap();
+        set_host(&mut bytes, b"link", 3, 0o120777);
         let archive = ArchiveReader::read_owned(bytes).unwrap();
         assert!(!archive.members().next().unwrap().meta.is_stored);
         for volumes in [false, true] {

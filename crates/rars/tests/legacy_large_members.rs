@@ -1,10 +1,6 @@
 #![cfg(feature = "write")]
 
-use rars::rar15_40::{
-    write_seekable_archive_to, write_streaming_archive_to, EntrySource, StreamingEntry,
-    WriterOptions,
-};
-use rars::{ArchiveReader, ArchiveVersion, FeatureSet, MemberCoding, WriterResources};
+use rars::{ArchiveReader, ArchiveVersion, Builder, EntrySource, MemberCoding, WriterResources};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom};
 
 use crate::scratch;
@@ -66,54 +62,37 @@ fn round_trip(target: ArchiveVersion, coding: MemberCoding, password: Option<&[u
     sized_round_trip(target, coding, password, SIZE, false, false);
 }
 
-/// `seekable` patches a streamed member's header in place rather than spooling it.
+/// `to_path` patches a streamed member's header in place rather than spooling it.
 fn sized_round_trip(
     target: ArchiveVersion,
     coding: MemberCoding,
     password: Option<&[u8]>,
     size: u64,
     noise: bool,
-    seekable: bool,
+    to_path: bool,
 ) {
     let dir = scratch::case("legacy-large-member");
     let path = dir.join("big.rar");
-    let mut entry = StreamingEntry::new(b"big.bin".to_vec(), Pattern::source(size, noise));
-    entry.password = password.map(<[u8]>::to_vec);
-    let features = if coding == MemberCoding::Stored {
-        FeatureSet::store_only()
-    } else {
-        FeatureSet::default()
-    };
-    let mut options = WriterOptions::new(target, features);
-    if noise {
+    let mut builder = Builder::new(target)
+        .store(coding == MemberCoding::Stored)
         // Noise packs to nothing at any level, and the fastest gets there soonest.
-        options = options.with_compression_level(1);
-    }
-    let resources = WriterResources::default();
-    let mut output = BufWriter::new(std::fs::File::create(&path).unwrap());
-    if seekable {
-        write_seekable_archive_to(
-            &[entry],
-            options,
-            coding.clone(),
+        .compression_level(noise.then_some(1))
+        .password(password.map(<[u8]>::to_vec));
+    builder
+        .add_source(
+            b"big.bin".to_vec(),
+            Pattern::source(size, noise),
             None,
-            &resources,
             None,
-            &mut output,
         )
+        .unwrap();
+    if to_path {
+        builder.write_to_path(&path, None)
     } else {
-        write_streaming_archive_to(
-            &[entry],
-            options,
-            coding.clone(),
-            None,
-            &resources,
-            None,
-            &mut output,
-        )
+        let mut output = BufWriter::new(std::fs::File::create(&path).unwrap());
+        builder.write_to(&mut output, &WriterResources::default(), None)
     }
     .unwrap_or_else(|error| panic!("{target} {coding:?} of {size} bytes: {error}"));
-    drop(output);
 
     let archive = ArchiveReader::read_path(&path).unwrap();
     let sizes: Vec<_> = archive

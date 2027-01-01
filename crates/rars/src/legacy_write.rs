@@ -444,7 +444,6 @@ mod tests {
                 let options = crate::rar15_40::WriterOptions::new(target, features);
                 if volumes {
                     let mut sink = crate::volume_sink::CollectedVolumes::new();
-                    #[allow(deprecated)]
                     crate::rar15_40::write_volumes_to(
                         &entries,
                         options,

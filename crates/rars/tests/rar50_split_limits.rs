@@ -85,10 +85,10 @@ fn oversized_filtered_split_member_streams_like_unsplit() {
     let root = scratch::case("filtered-split-limit");
     let volumes = volume_size::sized_for_payload(32, |volume_size| {
         let mut sink = rar50::CollectedVolumes::new();
-        rar50::write_streaming_volumes_to(
+        crate::family_writers::rar50::write_streaming_volumes_to(
             std::slice::from_ref(&entry),
             rar50::WriterOptions::new(rars::ArchiveVersion::Rar50, rars::FeatureSet::store_only()),
-            rar50::ArchiveExtras::default()
+            crate::family_writers::rar50::ArchiveExtras::default()
                 .with_filter_policy(rar50::FilterPolicy::explicit(rar50::FilterKind::E8)),
             volume_size as u64,
             &mut sink,
@@ -197,11 +197,11 @@ fn stored_split_member_reads_its_source_at_most_twice() {
     };
     let root = scratch::case("stored-split-reads");
     let mut sink = rar50::CollectedVolumes::new();
-    rar50::write_streaming_volumes_to(
+    crate::family_writers::rar50::write_streaming_volumes_to(
         &[rar50::ArchiveEntry::new(b"stored".to_vec(), source)],
         rar50::WriterOptions::new(rars::ArchiveVersion::Rar50, rars::FeatureSet::store_only())
             .with_compression_level(0),
-        rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         4096,
         &mut sink,
         &rars::WriterResources::default().with_temp_dir(root.to_path_buf()),

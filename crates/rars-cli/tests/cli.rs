@@ -1,9 +1,11 @@
-// Tests still build archives with the deprecated per-family writers and parsers.
+// Tests still use the deprecated per-family parsers.
 #![allow(deprecated)]
 
 #[cfg(unix)]
 #[path = "support/closed_pipe.rs"]
 mod closed_pipe;
+#[path = "../../rars/tests/support/family_writers.rs"]
+mod family_writers;
 #[path = "support/process.rs"]
 mod process;
 #[path = "support/scratch.rs"]
@@ -11,9 +13,9 @@ mod scratch;
 #[path = "support/unrar.rs"]
 mod unrar;
 
+use family_writers::rar13::{rename_member, write_stored_archive, StoredEntry, WriterOptions};
 use process::{run, succeeded};
 use rars::crc32::crc32;
-use rars::rar13::{write_stored_archive, StoredEntry, WriterOptions};
 use rars::rar15_40;
 use std::fs;
 use std::io::{self, Write};
@@ -1498,17 +1500,22 @@ fn info_lists_past_an_encrypted_comment() {
         ),
         (b"plain.txt", b"hello", None),
     ];
-    let mut bytes = rar15_40::write_stored_archive(
-        &entries.map(|(name, data, password)| rar15_40::StoredEntry {
-            name,
-            data,
-            file_time: 0,
-            file_attr: 0,
-            host_os: 3,
-            password,
-            file_comment: None,
-        }),
-        rar15_40::WriterOptions::new(rars::ArchiveVersion::Rar29, rars::FeatureSet::store_only()),
+    let mut bytes = family_writers::rar15_40::write_stored_archive(
+        &entries.map(
+            |(name, data, password)| family_writers::rar15_40::StoredEntry {
+                name,
+                data,
+                file_time: 0,
+                file_attr: 0,
+                host_os: 3,
+                password,
+                file_comment: None,
+            },
+        ),
+        family_writers::rar15_40::WriterOptions::new(
+            rars::ArchiveVersion::Rar29,
+            rars::FeatureSet::store_only(),
+        ),
     )
     .unwrap();
     // A comment's service block has the layout of a file block.
@@ -1736,8 +1743,8 @@ fn explicit_utf8_legacy_decoding_refuses_invalid_names_without_outputs() {
         WriterOptions::default(),
     )
     .unwrap();
-    let legacy15 = rar15_40::write_stored_archive(
-        &[rar15_40::StoredEntry {
+    let legacy15 = family_writers::rar15_40::write_stored_archive(
+        &[family_writers::rar15_40::StoredEntry {
             name: b"\xff.txt",
             data: b"payload",
             file_time: 0,
@@ -1746,7 +1753,10 @@ fn explicit_utf8_legacy_decoding_refuses_invalid_names_without_outputs() {
             password: None,
             file_comment: None,
         }],
-        rar15_40::WriterOptions::new(rars::ArchiveVersion::Rar15, rars::FeatureSet::store_only()),
+        family_writers::rar15_40::WriterOptions::new(
+            rars::ArchiveVersion::Rar15,
+            rars::FeatureSet::store_only(),
+        ),
     )
     .unwrap();
     for (index, bytes) in [legacy13, legacy15].into_iter().enumerate() {
@@ -1779,7 +1789,7 @@ fn explicit_utf8_legacy_decoding_refuses_invalid_names_without_outputs() {
 fn split_legacy_name_decoding_errors_do_not_create_output() {
     let root = scratch("split-legacy-name-decoding-error");
     let payload = [b'x'; 512];
-    let parts = rars::rar13::write_stored_volumes(
+    let parts = family_writers::rar13::write_stored_volumes(
         StoredEntry {
             name: b"\xff.txt",
             data: &payload,
@@ -2113,14 +2123,14 @@ fn duplicate_archive_entries_go_by_the_overwrite_policy() {
         })
         .collect();
     let mut modern = Vec::new();
-    rars::rar50::write_streaming_archive_to(
+    family_writers::rar50::write_streaming_archive_to(
         &modern_entries,
         rars::rar50::WriterOptions::new(
             rars::ArchiveVersion::Rar50,
             rars::FeatureSet::store_only(),
         )
         .with_compression_level(0),
-        rars::rar50::ArchiveExtras::default(),
+        family_writers::rar50::ArchiveExtras::default(),
         &rars::WriterResources::new(64 * 1024 * 1024),
         &mut modern,
     )
@@ -2789,9 +2799,9 @@ fn a_climbing_name_is_extracted_inside_as_unrar_does() {
     let dir = scratch("unsafe-extract");
     let archive = dir.join("unsafe.rar");
     let out_dir = dir.join("out");
-    let bytes = write_stored_archive(
+    let mut bytes = write_stored_archive(
         &[StoredEntry {
-            name: b"../evil.txt",
+            name: b"xx/evil.txt",
             data: b"unsafe path fixture\n",
             file_time: 0,
             file_attr: 0x20,
@@ -2801,6 +2811,7 @@ fn a_climbing_name_is_extracted_inside_as_unrar_does() {
         WriterOptions::default(),
     )
     .unwrap();
+    rename_member(&mut bytes, b"xx/evil.txt", b"../evil.txt");
     fs::write(&archive, bytes).unwrap();
 
     run(rars().arg("x").arg(&archive).arg(&out_dir));

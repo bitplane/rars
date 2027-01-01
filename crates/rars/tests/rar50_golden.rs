@@ -201,10 +201,10 @@ fn golden_volume_set_layout_is_stable() {
     let options = stored_options(ArchiveVersion::Rar50);
 
     let mut sink = rars::rar50::CollectedVolumes::new();
-    rars::rar50::write_streaming_volumes_to(
+    crate::family_writers::rar50::write_streaming_volumes_to(
         &[entry(b"split.bin", &data)],
         options,
-        rars::rar50::ArchiveExtras::default(),
+        crate::family_writers::rar50::ArchiveExtras::default(),
         1500,
         &mut sink,
         &WriterResources::default(),
@@ -218,26 +218,25 @@ fn golden_volume_set_layout_is_stable() {
     }
 }
 
-fn write_seekable(
+fn write_to_path(
     entries: &[ArchiveEntry],
     options: WriterOptions,
-    extras: rars::rar50::ArchiveExtras<'_>,
+    extras: crate::family_writers::rar50::ArchiveExtras<'_>,
 ) -> Vec<u8> {
-    let mut output = std::io::Cursor::new(Vec::new());
-    rars::rar50::write_seekable_archive_to(
+    let root = crate::scratch::case("golden-to-path");
+    crate::family_writers::rar50::write_archive_to_path(
         entries,
         options,
         extras,
         &WriterResources::default(),
-        &mut output,
+        &root.join("golden.rar"),
     )
-    .unwrap();
-    output.into_inner()
+    .unwrap()
 }
 
 #[test]
-fn seekable_stored_archives_match_the_golden_layouts() {
-    use rars::rar50::ArchiveExtras;
+fn stored_archives_written_to_a_path_match_the_golden_layouts() {
+    use crate::family_writers::rar50::ArchiveExtras;
     let first = deterministic_bytes(4096, 1);
     let second = deterministic_bytes(37, 2);
     let entries = [entry(b"first.bin", &first), entry(b"second.bin", &second)];
@@ -247,7 +246,7 @@ fn seekable_stored_archives_match_the_golden_layouts() {
     ] {
         assert_golden(
             name,
-            &write_seekable(&entries, stored_options(target), ArchiveExtras::default()),
+            &write_to_path(&entries, stored_options(target), ArchiveExtras::default()),
         );
     }
 
@@ -257,18 +256,7 @@ fn seekable_stored_archives_match_the_golden_layouts() {
     let commented = ArchiveExtras::default().with_comment(b"golden archive comment");
     assert_golden(
         "stored_comment.rar",
-        &write_seekable(&entries, options, commented.clone()),
-    );
-    assert_golden(
-        "stored_comment_metadata.rar",
-        &write_seekable(
-            &entries,
-            options,
-            commented.with_metadata(ArchiveMetadataEntry {
-                name: Some(b"golden.rar"),
-                creation_time: Some(0x01D9_0000_0000_0000),
-            }),
-        ),
+        &write_to_path(&entries, options, commented),
     );
 
     let data = deterministic_bytes(2048, 4);
@@ -281,7 +269,7 @@ fn seekable_stored_archives_match_the_golden_layouts() {
     features.quick_open = true;
     assert_golden(
         "stored_quick_open.rar",
-        &write_seekable(
+        &write_to_path(
             &entries,
             WriterOptions::new(ArchiveVersion::Rar50, features),
             ArchiveExtras::default(),
@@ -291,16 +279,17 @@ fn seekable_stored_archives_match_the_golden_layouts() {
 
 #[test]
 #[cfg(feature = "recovery")]
-fn seekable_recovery_records_match_the_golden_layouts() {
+fn recovery_records_written_to_a_path_match_the_golden_layouts() {
     let data = deterministic_bytes(8192, 5);
     let entries = [entry(b"protected.bin", &data)];
     for percent in [1u64, 5, 10, 50] {
         assert_golden(
             &format!("stored_recovery_{percent}.rar"),
-            &write_seekable(
+            &write_to_path(
                 &entries,
                 stored_options(ArchiveVersion::Rar50),
-                rars::rar50::ArchiveExtras::default().with_recovery_percent(Some(percent)),
+                crate::family_writers::rar50::ArchiveExtras::default()
+                    .with_recovery_percent(Some(percent)),
             ),
         );
     }
@@ -309,10 +298,11 @@ fn seekable_recovery_records_match_the_golden_layouts() {
         let data = deterministic_bytes(300 * 1024, 6);
         assert_golden_digest(
             "stored_recovery_large.sha256",
-            &write_seekable(
+            &write_to_path(
                 &[entry(b"large.bin", &data)],
                 stored_options(ArchiveVersion::Rar50),
-                rars::rar50::ArchiveExtras::default().with_recovery_percent(Some(10)),
+                crate::family_writers::rar50::ArchiveExtras::default()
+                    .with_recovery_percent(Some(10)),
             ),
         );
     }

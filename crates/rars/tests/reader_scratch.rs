@@ -168,10 +168,10 @@ fn split_filtered_members_use_scratch_and_keep_limit_errors() {
         let member = entry(&payload(), encrypted);
         // Past any volume's headers, yet still splits the member.
         let mut sink = rars::rar50::CollectedVolumes::new();
-        rars::rar50::write_streaming_volumes_to(
+        crate::family_writers::rar50::write_streaming_volumes_to(
             std::slice::from_ref(&member),
             options(ArchiveVersion::Rar50),
-            rars::rar50::ArchiveExtras::default()
+            crate::family_writers::rar50::ArchiveExtras::default()
                 .with_filter_policy(FilterPolicy::explicit(FilterKind::E8)),
             4096,
             &mut sink,

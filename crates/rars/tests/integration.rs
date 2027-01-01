@@ -1,11 +1,14 @@
 //! Every integration test that can share a process, in one binary, so the
 //! library is linked once rather than once per file.
 
-// Tests still build archives with the deprecated per-family writers and parsers.
+// Tests still use the deprecated per-family parsers.
 #![allow(deprecated)]
 
 #[path = "support/data.rs"]
 mod data;
+#[cfg(feature = "write")]
+#[path = "support/family_writers.rs"]
+mod family_writers;
 #[path = "support/fixtures.rs"]
 mod fixtures;
 #[cfg(feature = "write")]

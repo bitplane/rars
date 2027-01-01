@@ -10,7 +10,8 @@ use crate::vint;
 use sinks::SyncCapture;
 use vint::{read_vint, vint};
 
-use rars::rar15_40::{write_compressed_archive, FileEntry, Rar29Method, WriterOptions};
+use crate::family_writers::rar15_40::{write_compressed_archive, FileEntry, WriterOptions};
+use rars::rar15_40::Rar29Method;
 use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions as Rar50WriterOptions};
 use rars::{
     ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, EntrySource, Error,

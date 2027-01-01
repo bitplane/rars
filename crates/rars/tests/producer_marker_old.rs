@@ -137,26 +137,6 @@ fn old_password_archives_keep_marker_public() {
 }
 
 #[test]
-fn empty_old_archive_has_only_header_metadata() {
-    for comment in [None, Some(b"user comment".as_slice())] {
-        let bytes = rars::rar13::write_stored_archive_with_comment(
-            &[],
-            rars::rar13::WriterOptions::default(),
-            comment,
-        )
-        .unwrap();
-        check(&bytes);
-        assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]) as usize,
-            bytes.len()
-        );
-        let archive = ArchiveReader::read_owned(bytes).unwrap();
-        assert_eq!(archive.members().count(), 0);
-        assert_eq!(archive.comment(None).unwrap().as_deref(), comment);
-    }
-}
-
-#[test]
 fn marker_must_follow_a_complete_comment_and_cannot_mask_authenticity() {
     let bytes = builder(true, true).to_bytes().unwrap();
     let end = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;

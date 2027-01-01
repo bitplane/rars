@@ -31,6 +31,7 @@ const WALK_CHUNK: usize = 256 * 1024;
 /// closed again straight after. Everything downstream is the same either way.
 pub(crate) enum MemberBytes<'a> {
     Borrowed(&'a [u8]),
+    #[cfg_attr(not(test), allow(dead_code))]
     Source(&'a EntrySource),
     /// Builder inputs retain their source-read context even when loading is
     /// deferred into a writer's preparation phase.
@@ -215,6 +216,7 @@ impl<T: Read + Write + Seek + ?Sized> ReadSeekWrite for T {}
 
 /// A file can be read back, so a writer need not keep its own copy of what it wrote.
 pub(crate) enum SeekableOutput<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     WriteOnly(&'a mut dyn SeekWrite),
     Readable(&'a mut dyn ReadSeekWrite),
 }
@@ -308,6 +310,7 @@ pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
     CallerOutput::stream(output).streaming_above(stream_members_above())
 }
 
+#[cfg(test)]
 pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
     CallerOutput::seekable(output).streaming_above(stream_members_above())
 }
@@ -331,6 +334,7 @@ impl<'a> CallerOutput<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn seekable(output: &'a mut dyn SeekWrite) -> Self {
         Self {
             to: Output::Seekable(SeekableOutput::WriteOnly(output)),

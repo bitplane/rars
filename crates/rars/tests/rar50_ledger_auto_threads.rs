@@ -7,7 +7,8 @@
 
 use crate::scratch;
 
-use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
+use crate::family_writers::rar50::ArchiveExtras;
+use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 
 const MIB: usize = 1024 * 1024;
@@ -38,7 +39,7 @@ fn write(entries: &[ArchiveEntry], threads: usize) -> Vec<u8> {
         .build()
         .unwrap()
         .install(|| {
-            rar50::write_streaming_archive_with_progress(
+            crate::family_writers::rar50::write_streaming_archive_with_progress(
                 entries,
                 WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
                     .with_compression_level(3)
