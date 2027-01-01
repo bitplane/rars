@@ -5,6 +5,22 @@ pub(crate) fn encryption_cases() -> impl Iterator<Item = bool> {
     std::iter::once(false).chain(cfg!(feature = "encryption").then_some(true))
 }
 
+#[cfg(all(feature = "write", feature = "encryption"))]
+pub(crate) fn edit_encrypted_header(
+    bytes: &mut [u8],
+    at: usize,
+    password: &[u8],
+    edit: impl FnOnce(&mut [u8]),
+) {
+    let (salt, rest) = bytes[at..].split_at_mut(8);
+    let salt = Some(<[u8; 8]>::try_from(&*salt).unwrap());
+    let cipher = || crate::crypto::rar30::Rar30Cipher::new(password, salt).unwrap();
+    let block = &mut rest[..16];
+    cipher().decrypt_in_place(block).unwrap();
+    edit(block);
+    cipher().encrypt_in_place(block).unwrap();
+}
+
 #[test]
 fn plain_readers_and_fixed_key_comments_remain_available() {
     use crate::ArchiveReader;

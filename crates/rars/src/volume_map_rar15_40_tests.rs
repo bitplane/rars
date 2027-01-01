@@ -537,6 +537,50 @@ fn a_damaged_legacy_header_resumes_once_its_bytes_pass() {
     );
 }
 
+#[cfg(feature = "encryption")]
+#[test]
+fn a_damaged_encrypted_legacy_header_resumes_whatever_type_it_decrypts_to() {
+    let mut builder = Builder::new(ArchiveVersion::Rar40)
+        .store(true)
+        .password(Some(b"pw".to_vec()))
+        .header_encryption(true);
+    for (name, data) in three_members() {
+        builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+    }
+    let whole = builder.to_bytes().unwrap();
+    let options = crate::ArchiveReadOptions::with_password(b"pw");
+    let archive = crate::ArchiveReader::read_with_options(&whole, options).unwrap();
+    let mut files = archive.as_rar15_40().unwrap().files();
+    let at = files.nth(1).unwrap().block.offset;
+    for head_type in [0x72, 0x76, 0x79] {
+        let mut damaged = whole.clone();
+        crate::test_features::edit_encrypted_header(&mut damaged, at, b"pw", |block| {
+            block[2] = head_type;
+        });
+        let mut map = VolumeMap::default();
+        let id = map.add_volume(None);
+        let keys = crate::key_cache::KeyCache::default();
+        let mut offer = |bytes: &[u8]| {
+            map.offer(id, 0, bytes);
+            while let Some(need) = map.header_keys_needed().first().copied() {
+                map.add_header_key(need.derive(b"pw", &keys).unwrap());
+                map.offer(id, 0, bytes);
+            }
+            (map.stop(), map.members().len())
+        };
+
+        let stopped = offer(&damaged);
+        let resumed = offer(&whole);
+
+        let damage = StopReason::HeaderChecksum {
+            volume: id,
+            offset: at as u64,
+        };
+        assert_eq!(stopped, (Some(damage), 1), "{head_type:#x}");
+        assert_eq!(resumed, (None, 3), "{head_type:#x}");
+    }
+}
+
 #[test]
 fn unnumbered_end_blocks_neither_order_nor_end_a_volume_set() {
     let members = three_members();
