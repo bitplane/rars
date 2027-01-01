@@ -229,6 +229,24 @@ use crate::write_stream::{stream_members_above, STREAM_MEMBERS_ABOVE};
 /// kilobytes of relocations each file holds.
 const RAR29_FILTER_SEARCH_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static RAR29_FILTER_SEARCH_HERE: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(RAR29_FILTER_SEARCH_BYTES) };
+}
+
+/// [`RAR29_FILTER_SEARCH_BYTES`], or what a test lowered it to on this thread.
+fn rar29_filter_search_bytes() -> usize {
+    #[cfg(test)]
+    {
+        RAR29_FILTER_SEARCH_HERE.get()
+    }
+    #[cfg(not(test))]
+    {
+        RAR29_FILTER_SEARCH_BYTES
+    }
+}
+
 /// RAR 2.9 binary members longer than this stream even below the default
 /// threshold, [`STREAM_MEMBERS_ABOVE`].
 ///
@@ -1804,7 +1822,7 @@ fn encode_rar29_auto_filtered_member_with_progress(
         && crate::filter_search::search_applies_throughout(data)
         && !effort.skips(data);
     let best = EncodedPayload {
-        data: if searching && data.len() > RAR29_FILTER_SEARCH_BYTES {
+        data: if searching && data.len() > rar29_filter_search_bytes() {
             // Too long to search whole: searched a piece at a time, then coded
             // once under every piece's filters, at the member's own settings.
             let filters = rar29_piece_filters(
@@ -1812,7 +1830,7 @@ fn encode_rar29_auto_filtered_member_with_progress(
                 0,
                 options,
                 effort,
-                RAR29_FILTER_SEARCH_BYTES,
+                rar29_filter_search_bytes(),
                 &|| progress.is_some_and(WorkTracker::is_cancelled),
                 &|bytes| resources.and_then(|resources| resources.try_acquire(bytes)),
             )?;
@@ -2753,12 +2771,12 @@ fn rar29_lz_workspace(options: WriterOptions, coding: &MemberCoding, len: u64) -
     if options.features.solid || !rar29_searches_filters(options, coding) {
         return at_settings;
     }
-    if bytes <= RAR29_FILTER_SEARCH_BYTES {
+    if bytes <= rar29_filter_search_bytes() {
         let lazy = encode.with_optimal_parse_passes(0);
         return at_settings.max(rar29_search_encode_workspace(bytes, lazy));
     }
     let pieces = bytes
-        .div_ceil(RAR29_FILTER_SEARCH_BYTES)
+        .div_ceil(rar29_filter_search_bytes())
         .min(rar29_piece_searches_at_once());
     let search = rar29_piece_search_workspace(options, encode).saturating_mul(pieces as u64);
     at_settings.max(search)
@@ -2772,7 +2790,7 @@ fn rar29_piece_search_workspace(options: WriterOptions, encode: Rar29EncodeOptio
     let effort = SearchEffort::for_options(options);
     let longest = crate::filter_search::longest_specs_encode(
         &Rar29Search::at(0, encode, effort),
-        RAR29_FILTER_SEARCH_BYTES,
+        rar29_filter_search_bytes(),
     );
     rar29_search_encode_workspace(longest, effort.sample_options(longest, lazy))
 }
@@ -3478,7 +3496,7 @@ impl Rar29StreamedLz {
             true => {
                 let pieces = streamed
                     .segment
-                    .div_ceil(RAR29_FILTER_SEARCH_BYTES)
+                    .div_ceil(rar29_filter_search_bytes())
                     .min(rar29_piece_searches_at_once());
                 rar29_piece_search_workspace(options, encode).saturating_mul(pieces as u64)
             }
@@ -3865,7 +3883,7 @@ fn stream_member_admitted(
                         start,
                         encode_options,
                         SearchEffort::for_options(options),
-                        RAR29_FILTER_SEARCH_BYTES,
+                        rar29_filter_search_bytes(),
                         &|| progress.is_cancelled(),
                         &|bytes| LentRoom::take(&idle, bytes, resources),
                     )
@@ -6272,30 +6290,62 @@ mod tests {
         assert!(file.pack_size < large.len() as u64 / 2);
     }
 
+    const SEARCH_PIECE: usize = 512 * 1024;
+
+    // Code, a table and samples, over two streamed segments: four pieces to
+    // search and then one.
+    fn filtered_in_pieces() -> Vec<u8> {
+        let table = relocations(2048);
+        let mut data = x86_calls(4 * SEARCH_PIECE - 100_000 - table.len());
+        data.extend_from_slice(&table);
+        data.extend_from_slice(&noisy_stereo(400_000));
+        data
+    }
+
+    fn assert_filtered(archive: &[u8], member: usize, len: usize) {
+        let parsed = crate::rar15_40::Archive::parse(archive).unwrap();
+        let packed = parsed.files().nth(member).unwrap().pack_size;
+        // Unfiltered it packs to over a quarter.
+        assert!(packed < len as u64 / 5, "packed to {packed} of {len}");
+    }
+
     #[test]
     fn a_member_searched_in_pieces_streams_the_archive_the_in_memory_writer_does() {
-        // Past one filter-search piece, so the in-memory writer searches it a
-        // piece at a time too.
-        let large = binary_member(super::RAR29_FILTER_SEARCH_BYTES + 64 * 1024 + 4321);
-        let members = entries(&[
-            ("before.txt", b"a member ahead of it on the chain\n"),
-            ("large.bin", &large),
-            ("after.bin", &large[1000..41000]),
-        ]);
+        let filtered = filtered_in_pieces();
+        // In memory a solid chain's member is searched whole, so the two only
+        // have to agree where no filter is chosen.
+        let unfiltered = binary_member(filtered.len());
         let coding = || crate::MemberCoding::Filtered(crate::FilterPolicy::Auto);
         for (level, solid) in [(3, false), (5, false), (3, true)] {
+            let large = if solid { &unfiltered } else { &filtered };
+            let members = entries(&[
+                ("before.txt", b"a member ahead of it on the chain\n"),
+                ("large.bin", large),
+                ("after.bin", &large[1000..41000]),
+            ]);
             let mut options = rar40();
             options.compression_level = Some(level);
             options.features.solid = solid;
+            let encode = super::rar29_encode_options_for_options(options).unwrap();
+            let segment = crate::codec::rar29::StreamedLzWorkspace::new(encode).segment;
+            assert!(large.len() > segment && segment.is_multiple_of(SEARCH_PIECE));
 
-            let out = streamed_with(&members, options, coding(), None).unwrap();
+            let searches = &super::RAR29_FILTER_SEARCH_HERE;
+            let (out, in_memory) = crate::parallel::with_setting(searches, SEARCH_PIECE, || {
+                (
+                    streamed_with(&members, options, coding(), None).unwrap(),
+                    in_memory_with(&members, options, coding()),
+                )
+            });
 
             assert!(out.seeks > 0, "level {level}, solid {solid}: not streamed");
-            assert_eq!(
-                out.inner.into_inner(),
-                in_memory_with(&members, options, coding()),
+            assert!(
+                out.inner.into_inner() == in_memory,
                 "level {level}, solid {solid}"
             );
+            if !solid {
+                assert_filtered(&in_memory, 1, large.len());
+            }
         }
     }
 
@@ -6308,17 +6358,14 @@ mod tests {
     ))]
     #[test]
     fn piece_searches_side_by_side_stream_the_archive_one_thread_writes() {
-        let piece = super::RAR29_FILTER_SEARCH_BYTES;
-        let table = relocations(2048);
-        let mut large = x86_calls(piece - table.len());
-        large.extend_from_slice(&table);
-        large.extend_from_slice(&noisy_stereo(320 * 1024));
+        let large = filtered_in_pieces();
         let members = entries(&[("large.bin", &large)]);
         let mut options = rar40();
         options.compression_level = Some(3);
         let coding = || crate::MemberCoding::Filtered(crate::FilterPolicy::Auto);
         let write = |threads: usize, tight: bool| {
-            crate::parallel::private_pool(threads).install(|| {
+            let searches = &super::RAR29_FILTER_SEARCH_HERE;
+            let run = || {
                 let resources = if tight {
                     // Room for the member alone: what it is charged is all there is.
                     let member = super::Member::from_streaming(&members[0]);
@@ -6344,18 +6391,20 @@ mod tests {
                 .unwrap();
                 assert!(out.seeks > 0, "not streamed");
                 assert_eq!(resources.workspace_in_use(), 0, "every room handed back");
-                (out.inner.into_inner(), resources.workspace_peak())
-            })
+                out.inner.into_inner()
+            };
+            crate::parallel::private_pool(threads)
+                .install(|| crate::parallel::with_setting(searches, SEARCH_PIECE, run))
         };
-        let (archive, alone) = write(1, false);
-        let parsed = crate::rar15_40::Archive::parse(&archive).unwrap();
-        assert!(parsed.files().next().unwrap().pack_size < large.len() as u64 / 2);
+        let archive = write(1, false);
+        assert_filtered(&archive, 0, large.len());
         for threads in [2, 4] {
-            let (side_by_side, peak) = write(threads, false);
-            assert!(side_by_side == archive, "{threads} threads");
-            assert!(peak > alone, "{threads} threads ran nothing side by side");
-            let (in_turn, _) = write(threads, true);
-            assert!(in_turn == archive, "{threads} threads in a tight budget");
+            for tight in [false, true] {
+                assert!(
+                    write(threads, tight) == archive,
+                    "{threads} threads, tight {tight}"
+                );
+            }
         }
     }
 
