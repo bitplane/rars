@@ -34,7 +34,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// use rars::{Archive, ReadOptions};
 ///
 /// # fn main() -> rars::Result<()> {
-/// let archive = Archive::open("game.part1.rar", ReadOptions::new().password(&b"secret"[..]))?;
+/// let options = ReadOptions::new().password(&b"secret"[..]);
+/// let archive = Archive::open_with_options("game.part1.rar", options)?;
 /// for member in archive.members()? {
 ///     if member.meta.has_payload() {
 ///         println!("{}: {} bytes", member.meta.name_lossy(), archive.read(member)?.len());
@@ -100,7 +101,12 @@ impl<'a> Archive<'a> {
     ///
     /// Two or more volumes are read as given, with nothing looked for by name.
     /// A list of one is the same as that input alone.
-    pub fn open(source: impl Into<Source>, options: ReadOptions<'a>) -> Result<Self> {
+    pub fn open(source: impl Into<Source>) -> Result<Self> {
+        Self::open_with_options(source, ReadOptions::new())
+    }
+
+    /// Opens as [`Self::open`] does, with settings such as a password.
+    pub fn open_with_options(source: impl Into<Source>, options: ReadOptions<'a>) -> Result<Self> {
         Ok(Self {
             set: Arc::new(VolumeSet::open(source.into(), &options)?),
             arriving: None,

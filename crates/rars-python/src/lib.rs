@@ -2286,8 +2286,8 @@ impl RarFile {
             "; pass overwrite=True to replace it or overwrite=\"rename\" to keep both",
         );
         let extracted = call.run(py, errors.as_ref(), |archive| match selected {
-            Some(selected) => archive.extract_all(&dir, write.members(selected)),
-            None => archive.extract_all(&dir, write),
+            Some(selected) => archive.extract_all_with_options(&dir, write.members(selected)),
+            None => archive.extract_all_with_options(&dir, write),
         });
         // Whatever fails from here on, what is on disk goes with the exception.
         let (extracted, written) = match extracted {
@@ -2558,7 +2558,7 @@ fn open_archive(
         ArchiveInput::Path(path) => Some(path.clone()),
         _ => None,
     };
-    py.detach(|| Archive::open(Input::from(source), options))
+    py.detach(|| Archive::open_with_options(Input::from(source), options))
         .map_err(|error| raise_unopened(py, error, path.as_deref()))
 }
 
@@ -4927,7 +4927,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let archive = Archive::open(builder.to_bytes().unwrap(), options).unwrap();
+            let archive = Archive::open_with_options(builder.to_bytes().unwrap(), options).unwrap();
             let error = map_error(archive.test().unwrap_err());
             assert!(error.is_instance_of::<LimitExceeded>(py));
         });
@@ -4981,7 +4981,7 @@ mod tests {
                     started,
                     resume: resumed,
                 });
-                let archive = Archive::open(input, rars_rs::ReadOptions::new()).unwrap();
+                let archive = Archive::open(input).unwrap();
                 let file = opened(py, archive, None, None);
                 let token = CancellationToken::new();
                 let options =
@@ -5039,7 +5039,7 @@ mod tests {
                 .set_entry_encryption(b"secret", Some(b"password".to_vec()), None)
                 .unwrap();
             let archive = builder.to_bytes().unwrap();
-            let archive = Archive::open(archive, rars_rs::ReadOptions::new()).unwrap();
+            let archive = Archive::open(archive).unwrap();
             let directory = root.join(format.to_string());
             Python::attach(|py| {
                 let file = opened(py, archive, None, None);
@@ -5129,7 +5129,7 @@ mod tests {
                         input: Cursor::new(input.to_bytes().unwrap()),
                         bytes: bytes.clone(),
                     });
-                    let opened_archive = Archive::open(input, rars_rs::ReadOptions::new()).unwrap();
+                    let opened_archive = Archive::open(input).unwrap();
                     let archive = opened_archive.start_volume();
                     bytes.store(0, Ordering::Relaxed);
                     archive

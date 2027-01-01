@@ -17,16 +17,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 impl Archive<'_> {
-    /// Extracts every member into `dir`, creating it if it is missing, or
-    /// those that [`ExtractOptions::members`] chooses.
+    /// Extracts every member into `dir`, creating it if it is missing.
     ///
     /// ```no_run
-    /// use rars::{Archive, ExtractOptions, OverwritePolicy, ReadOptions};
+    /// use rars::Archive;
     ///
     /// # fn main() -> rars::Result<()> {
-    /// let archive = Archive::open("game.part1.rar", ReadOptions::new())?;
-    /// let options = ExtractOptions::new().overwrite(OverwritePolicy::Rename);
-    /// for path in archive.extract_all("game", options)?.paths {
+    /// let archive = Archive::open("game.part1.rar")?;
+    /// for path in archive.extract_all("game")?.paths {
     ///     println!("{}", path.display());
     /// }
     /// # Ok(())
@@ -38,16 +36,12 @@ impl Archive<'_> {
     /// `../a/b` and `/a/b` go to `a/b`. One with nothing left, such as `a/..`,
     /// is passed over. A bare `..`, and one whose path crosses a symbolic link
     /// that was already there, are refused with [`Error::UnsafePath`]. A
-    /// symbolic link at a destination is never followed:
-    /// [`OverwritePolicy::Always`](crate::OverwritePolicy::Always) replaces it,
-    /// and leaves its target alone.
+    /// symbolic link at a destination is never followed.
     ///
     /// Each file is written to private storage in `dir` and moved to its
-    /// destination once it verifies, unless it is to be written
-    /// [in place](ExtractOptions::in_place). So a member that fails leaves
-    /// nothing at its destination. When volumes are
-    /// [arriving](Self::arriving), every member before the next one is in place
-    /// when it is asked for.
+    /// destination once it verifies. So a member that fails leaves nothing at
+    /// its destination. When volumes are [arriving](Self::arriving), every
+    /// member before the next one is in place when it is asked for.
     ///
     /// Symbolic links and junctions are made as [`ExtractOptions::symlinks`]
     /// says. A hard link or file copy whose target was not extracted earlier
@@ -58,9 +52,29 @@ impl Archive<'_> {
     /// A member that fails ends the call, leaving those before it in place,
     /// unless an [error handler](crate::ReadOptions::on_member_error) carries on
     /// past it. An error that [ends the extraction](Error::ends_extraction),
-    /// such as an existing file that may not be replaced, never reaches the
-    /// handler.
-    pub fn extract_all(
+    /// such as a file already at a destination, never reaches the handler.
+    pub fn extract_all(&self, dir: impl AsRef<Path>) -> Result<ExtractedDir, ExtractError> {
+        self.extract_all_with_options(dir, ExtractOptions::new())
+    }
+
+    /// Extracts as [`Self::extract_all`] does, with settings: every member, or
+    /// those that [`ExtractOptions::members`] chooses.
+    ///
+    /// [`OverwritePolicy::Always`](crate::OverwritePolicy::Always) replaces a
+    /// symbolic link at a destination, and leaves its target alone. Files
+    /// written [in place](ExtractOptions::in_place) skip the private storage.
+    ///
+    /// ```no_run
+    /// use rars::{Archive, ExtractOptions, OverwritePolicy};
+    ///
+    /// # fn main() -> rars::Result<()> {
+    /// let archive = Archive::open("game.part1.rar")?;
+    /// let options = ExtractOptions::new().overwrite(OverwritePolicy::Rename);
+    /// archive.extract_all_with_options("game", options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn extract_all_with_options(
         &self,
         dir: impl AsRef<Path>,
         options: ExtractOptions<'_>,
@@ -71,16 +85,26 @@ impl Archive<'_> {
     }
 
     /// Extracts one member into `dir` as [`Self::extract_all`] does, and
-    /// returns where it was written. [`ExtractOptions::members`] is ignored.
+    /// returns where it was written.
     ///
     /// In a solid archive this decodes every member before it too, so extract
-    /// several with [`Self::extract_all`].
+    /// several with [`Self::extract_all_with_options`].
     ///
     /// Fails when nothing is written, even if an
     /// [error handler](crate::ReadOptions::on_member_error) carried on past the
-    /// member. A link that `options` leaves out, or a member with no name to
-    /// write it under, fails with [`Error::InvalidArgument`].
+    /// member. A link that is left out, or a member with no name to write it
+    /// under, fails with [`Error::InvalidArgument`].
     pub fn extract(
+        &self,
+        member: &ArchiveMember,
+        dir: impl AsRef<Path>,
+    ) -> Result<PathBuf, ExtractError> {
+        self.extract_with_options(member, dir, ExtractOptions::new())
+    }
+
+    /// Extracts one member as [`Self::extract`] does, with settings.
+    /// [`ExtractOptions::members`] is ignored.
+    pub fn extract_with_options(
         &self,
         member: &ArchiveMember,
         dir: impl AsRef<Path>,

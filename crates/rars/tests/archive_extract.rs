@@ -58,17 +58,17 @@ fn a_set_extracts_whole_at_any_thread_count() {
         for threads in THREADS {
             let case = format!("{} on {threads}", set.label);
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(set.volumes.clone(), options.clone()).unwrap();
+            let archive = Archive::open_with_options(set.volumes.clone(), options.clone()).unwrap();
             let out = dir.join(format!("{number}-{threads}"));
-            let extracted = archive.extract_all(&out, ExtractOptions::new()).unwrap();
+            let extracted = archive.extract_all(&out).unwrap();
             assert_eq!(extracted.paths, destinations(&out, &set.members), "{case}");
             assert!(files(&out) == sorted(&set.members), "{case}");
 
             let out = dir.join(format!("{number}-{threads}-arriving"));
-            let first = Archive::open(set.volumes[0].clone(), options).unwrap();
+            let first = Archive::open_with_options(set.volumes[0].clone(), options).unwrap();
             let extracted = first
                 .arriving(later(&set.volumes))
-                .extract_all(&out, ExtractOptions::new())
+                .extract_all(&out)
                 .unwrap();
             assert_eq!(extracted.paths, destinations(&out, &set.members), "{case}");
             assert!(files(&out) == sorted(&set.members), "{case}");
@@ -122,7 +122,7 @@ fn a_member_that_fails_in_a_set_is_reported_as_the_sets_own() {
         for threads in THREADS {
             let case = format!("{} on {threads}", set.label);
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(set.volumes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(set.volumes.clone(), options).unwrap();
             let failed = Mutex::new(Vec::new());
             let handler = |member: &ArchiveMember, _: &Error| {
                 assert_eq!(member.volume_index(), set.spans[member.index()].start);
@@ -133,7 +133,7 @@ fn a_member_that_fails_in_a_set_is_reported_as_the_sets_own() {
             let out = dir.join(format!("{version:?}-{threads}"));
             let extracted = archive
                 .with(|options| options.on_member_error(&handler))
-                .extract_all(&out, ExtractOptions::new())
+                .extract_all(&out)
                 .unwrap();
             let kept = all_but(&set.members, &damaged);
             assert_eq!(*failed.lock().unwrap(), damaged, "{case}");
@@ -204,11 +204,11 @@ fn gone_past(volumes: &[Vec<u8>], out: &Path, threads: usize) -> [GonePast; 3] {
             } else {
                 &volumes[..1]
             };
-            let mut archive = Archive::open(given.to_vec(), options).unwrap();
+            let mut archive = Archive::open_with_options(given.to_vec(), options).unwrap();
             if how == "arriving" {
                 archive = archive.arriving(later(volumes));
             }
-            archive.extract_all(&out, ExtractOptions::new()).unwrap();
+            archive.extract_all(&out).unwrap();
         }
         (failed.into_inner().unwrap(), files(&out))
     })
@@ -222,7 +222,7 @@ fn a_password_that_opened_one_volumes_member_is_known_in_the_next() {
         let (members, mut volumes) = encrypted_set(version, &[&b"mine"[..]; 9]);
         // The first member of a later volume that starts there.
         let damaged = 3;
-        let place = Archive::open(volumes.clone(), ReadOptions::new()).unwrap();
+        let place = Archive::open(volumes.clone()).unwrap();
         let place = place.members().unwrap()[damaged].volume_index();
         assert!(place > 0);
         let volume = rars::ArchiveReader::read(&volumes[place]).unwrap();
@@ -289,9 +289,9 @@ fn a_password_that_opens_nothing_ends_the_call_wherever_it_is_found_out() {
                 .password(&b"wrong"[..])
                 .threads(threads)
                 .on_member_error(&handler);
-            let archive = Archive::open(volumes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(volumes.clone(), options).unwrap();
             let out = dir.join(format!("{version:?}-{threads}"));
-            let failed = archive.extract_all(&out, ExtractOptions::new());
+            let failed = archive.extract_all(&out);
             let failed = failed.unwrap_err();
             assert_eq!(
                 *failed.error.root_cause(),
@@ -311,9 +311,9 @@ fn a_failure_returns_what_was_written_before_it() {
         for threads in THREADS {
             let case = format!("{} on {threads}", set.label);
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(set.volumes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(set.volumes.clone(), options).unwrap();
             let out = dir.join(format!("{version:?}-{threads}"));
-            let failed = archive.extract_all(&out, ExtractOptions::new());
+            let failed = archive.extract_all(&out);
             let failed = failed.unwrap_err();
             assert_eq!(failed.written, destinations(&out, &set.members[..4]));
             assert!(files(&out) == sorted(&set.members[..4]), "{case}");
@@ -340,9 +340,9 @@ fn a_missing_last_volume_leaves_the_members_before_it() {
         let home = dir.join(number.to_string());
         std::fs::create_dir(&home).unwrap();
         let paths = set.write(&home, 0..volumes);
-        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+        let archive = Archive::open(&paths[0]).unwrap();
         let out = home.join("out");
-        let failed = archive.extract_all(&out, ExtractOptions::new());
+        let failed = archive.extract_all(&out);
         let failed = failed.unwrap_err();
         assert_eq!(*failed.error.root_cause(), Error::MissingVolume, "{case}");
         let members = set.members.iter().zip(&set.spans);
@@ -371,21 +371,21 @@ fn only_the_members_chosen_are_extracted() {
         for threads in THREADS {
             let case = format!("{} on {threads}", set.label);
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(set.volumes.clone(), options.clone()).unwrap();
+            let archive = Archive::open_with_options(set.volumes.clone(), options.clone()).unwrap();
             let out = dir.join(format!("{number}-{threads}"));
             let options = ExtractOptions::new().members(chosen);
-            let extracted = archive.extract_all(&out, options).unwrap();
+            let extracted = archive.extract_all_with_options(&out, options).unwrap();
             assert_eq!(extracted.paths, destinations(&out, &expected), "{case}");
             assert!(files(&out) == sorted(&expected), "{case}");
         }
 
         // No volume past the last one chosen is asked for.
         let last = set.spans[*chosen.iter().max().unwrap()].end;
-        let first = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+        let first = Archive::open(set.volumes[0].clone()).unwrap();
         let out = dir.join(format!("{number}-arriving"));
         first
             .arriving(later(&set.volumes[..last]))
-            .extract_all(&out, ExtractOptions::new().members(chosen))
+            .extract_all_with_options(&out, ExtractOptions::new().members(chosen))
             .unwrap();
         assert!(files(&out) == sorted(&expected), "{}", set.label);
     }
@@ -404,11 +404,11 @@ fn chosen_members_extract_without_the_volumes_after_them() {
         let made = dir.join(format!("{number}-made"));
         std::fs::create_dir(&made).unwrap();
         let paths = set.write(&made, 0..there);
-        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+        let archive = Archive::open(&paths[0]).unwrap();
 
         let out = dir.join(format!("{number}"));
         let options = ExtractOptions::new().members(chosen);
-        let extracted = archive.extract_all(&out, options).unwrap();
+        let extracted = archive.extract_all_with_options(&out, options).unwrap();
         let expected = picked(&set.members, chosen);
         assert_eq!(
             extracted.paths,
@@ -422,7 +422,7 @@ fn chosen_members_extract_without_the_volumes_after_them() {
             // One that needs a volume that isn't there fails once the ones before it are written.
             let out = dir.join(format!("{number}-past"));
             let options = ExtractOptions::new().members(&[0, usize::MAX]);
-            let failed = archive.extract_all(&out, options).unwrap_err();
+            let failed = archive.extract_all_with_options(&out, options).unwrap_err();
             assert_eq!(
                 *failed.error.root_cause(),
                 Error::MissingVolume,
@@ -451,18 +451,18 @@ fn damage_past_the_members_chosen_is_not_met() {
         let made = dir.join(format!("{version:?}-made"));
         std::fs::create_dir(&made).unwrap();
         let paths = set.write(&made, 0..count);
-        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+        let archive = Archive::open(&paths[0]).unwrap();
         archive.members().unwrap_err();
 
         let out = dir.join(format!("{version:?}"));
         let options = ExtractOptions::new().members(&[0, 1]);
-        archive.extract_all(&out, options).unwrap();
+        archive.extract_all_with_options(&out, options).unwrap();
         assert!(files(&out) == sorted(&set.members[..2]), "{version:?}");
 
         let out = dir.join(format!("{version:?}-met"));
         let last = [0, set.members.len() - 1];
         let failed = archive
-            .extract_all(&out, ExtractOptions::new().members(&last))
+            .extract_all_with_options(&out, ExtractOptions::new().members(&last))
             .unwrap_err();
         assert_eq!(failed.error.volume_index(), Some(damaged), "{version:?}");
         assert_eq!(failed.written, destinations(&out, &set.members[..1]));
@@ -473,23 +473,23 @@ fn damage_past_the_members_chosen_is_not_met() {
 fn choosing_no_member_or_one_there_is_not_writes_nothing() {
     let dir = scratch::case("extract-none");
     let set = set(ArchiveVersion::Rar50, true, false);
-    let archive = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(set.volumes.clone()).unwrap();
     let extracted = archive
-        .extract_all(&*dir, ExtractOptions::new().members(&[]))
+        .extract_all_with_options(&*dir, ExtractOptions::new().members(&[]))
         .unwrap();
     assert_eq!(extracted, rars::ExtractedDir::default());
     let past = [0, set.members.len()];
     let failed = archive
-        .extract_all(&*dir, ExtractOptions::new().members(&past))
+        .extract_all_with_options(&*dir, ExtractOptions::new().members(&past))
         .unwrap_err();
     assert_eq!(failed.error.kind(), ErrorKind::InvalidArgument);
     assert_eq!(failed.written, Vec::<PathBuf>::new());
     assert_eq!(files(&dir), []);
 
-    let first = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+    let first = Archive::open(set.volumes[0].clone()).unwrap();
     let failed = first
         .arriving(later(&set.volumes))
-        .extract_all(&*dir, ExtractOptions::new().members(&past))
+        .extract_all_with_options(&*dir, ExtractOptions::new().members(&past))
         .unwrap_err();
     assert_eq!(*failed.error.root_cause(), Error::MissingVolume);
     assert_eq!(failed.written, destinations(&dir, &set.members[..1]));
@@ -509,10 +509,10 @@ fn a_chosen_member_that_fails_can_be_gone_past() {
             Ok(ExtractionErrorAction::Continue)
         };
         let options = ReadOptions::new().on_member_error(&handler);
-        let archive = Archive::open(set.volumes.clone(), options).unwrap();
+        let archive = Archive::open_with_options(set.volumes.clone(), options).unwrap();
         let out = dir.join(format!("{version:?}"));
         archive
-            .extract_all(&out, ExtractOptions::new().members(&[1, 2, 4]))
+            .extract_all_with_options(&out, ExtractOptions::new().members(&[1, 2, 4]))
             .unwrap();
         assert_eq!(*failed.lock().unwrap(), [2], "{version:?}");
         assert!(files(&out) == sorted(&picked(&set.members, &[1, 4])));
@@ -523,13 +523,13 @@ fn a_chosen_member_that_fails_can_be_gone_past() {
 fn one_member_extracts_to_the_path_returned() {
     let dir = scratch::case("extract-one");
     for (number, set) in all_sets().iter().enumerate() {
-        let archive = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
+        let archive = Archive::open(set.volumes.clone()).unwrap();
         for member in archive.members().unwrap() {
             let out = dir.join(format!("{number}-{}", member.index()));
             let one = &set.members[member.index()..][..1];
             // The member given is the one extracted, whatever the options choose.
             let options = ExtractOptions::new().members(&[]);
-            let path = archive.extract(member, &out, options).unwrap();
+            let path = archive.extract_with_options(member, &out, options).unwrap();
             assert_eq!([path], *destinations(&out, one), "{}", set.label);
             assert!(files(&out) == one, "{}", set.label);
         }
@@ -541,31 +541,31 @@ fn a_member_that_leaves_no_path_is_an_error() {
     let dir = scratch::case("extract-one-failed");
     let mut damaged = set(ArchiveVersion::Rar50, true, false);
     damage(&mut damaged, 2);
-    let archive = Archive::open(damaged.volumes.clone(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(damaged.volumes.clone()).unwrap();
     let member = &archive.members().unwrap()[2];
     let handler = |_: &ArchiveMember, _: &Error| Ok(ExtractionErrorAction::Continue);
     for archive in [
         archive.clone(),
         archive.with(|options| options.on_member_error(&handler)),
     ] {
-        let failed = archive.extract(member, &*dir, ExtractOptions::new());
+        let failed = archive.extract(member, &*dir);
         let failed = failed.unwrap_err();
         assert_eq!(failed.error.kind(), ErrorKind::ChecksumMismatch);
         assert_eq!(files(&dir), []);
     }
 
     let bytes = single(&[(b"a", b"same")], ArchiveVersion::Rar50);
-    let other = Archive::open(bytes, ReadOptions::new()).unwrap();
-    let failed = other.extract(member, &*dir, ExtractOptions::new());
+    let other = Archive::open(bytes).unwrap();
+    let failed = other.extract(member, &*dir);
     assert_eq!(failed.unwrap_err().error.kind(), ErrorKind::InvalidArgument);
 
     let mut builder = Builder::new(ArchiveVersion::Rar50);
     builder
         .add_unix_symlink(b"out".to_vec(), b"../../away".to_vec(), false, None, None)
         .unwrap();
-    let archive = Archive::open(builder.to_bytes().unwrap(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     let link = &archive.members().unwrap()[0];
-    let failed = archive.extract(link, &*dir, ExtractOptions::new());
+    let failed = archive.extract(link, &*dir);
     assert_eq!(failed.unwrap_err().error.kind(), ErrorKind::InvalidArgument);
     assert_eq!(files(&dir), []);
 }
@@ -617,7 +617,10 @@ fn on_each(
             let out = dir.join(format!("{version:?}-{threads}"));
             std::fs::create_dir(&out).unwrap();
             let options = ReadOptions::new().threads(threads);
-            check(Archive::open(bytes.clone(), options).unwrap(), &out);
+            check(
+                Archive::open_with_options(bytes.clone(), options).unwrap(),
+                &out,
+            );
         }
     }
 }
@@ -637,7 +640,7 @@ fn three_files(version: ArchiveVersion) -> Vec<u8> {
 fn overwrite_says_what_becomes_of_a_file_that_is_there() {
     on_each("extract-overwrite", three_files, |archive, out| {
         std::fs::write(out.join("two"), "mine").unwrap();
-        let failed = archive.extract_all(out, ExtractOptions::new()).unwrap_err();
+        let failed = archive.extract_all(out).unwrap_err();
         assert!(
             failed.to_string().contains("set ExtractOptions::overwrite"),
             "{failed}"
@@ -649,12 +652,12 @@ fn overwrite_says_what_becomes_of_a_file_that_is_there() {
         );
 
         let options = ExtractOptions::new().overwrite(OverwritePolicy::Rename);
-        let extracted = archive.extract_all(out, options).unwrap();
+        let extracted = archive.extract_all_with_options(out, options).unwrap();
         let landed = ["one(1)", "two(1)", "three"].map(|name| out.join(name));
         assert_eq!(extracted.paths, landed);
 
         let options = ExtractOptions::new().overwrite(OverwritePolicy::Always);
-        archive.extract_all(out, options).unwrap();
+        archive.extract_all_with_options(out, options).unwrap();
         let there = [
             ("one", Some("first")),
             ("one(1)", Some("first")),
@@ -680,7 +683,7 @@ fn flatten_leaves_the_directories_out() {
     };
     on_each("extract-flatten", build, |archive, out| {
         let nested = out.join("nested");
-        archive.extract_all(&nested, ExtractOptions::new()).unwrap();
+        archive.extract_all(&nested).unwrap();
         let whole = [
             ("dir", None),
             ("dir/deep", None),
@@ -690,7 +693,8 @@ fn flatten_leaves_the_directories_out() {
         assert_eq!(tree(&nested), expected(&whole));
 
         let flat = out.join("flat");
-        let extracted = archive.extract_all(&flat, ExtractOptions::new().flatten(true));
+        let extracted =
+            archive.extract_all_with_options(&flat, ExtractOptions::new().flatten(true));
         assert_eq!(
             extracted.unwrap().paths,
             [flat.join("one"), flat.join("two")]
@@ -710,7 +714,7 @@ fn in_place_writes_the_file_that_is_there() {
             let options = ExtractOptions::new()
                 .overwrite(OverwritePolicy::Always)
                 .in_place(in_place);
-            archive.extract_all(out, options).unwrap();
+            archive.extract_all_with_options(out, options).unwrap();
             let mut read = String::new();
             held.read_to_string(&mut read).unwrap();
             assert_eq!(read, seen);
@@ -736,19 +740,21 @@ fn a_broken_members_file_is_kept_only_when_asked() {
         let salvaging = archive.with(|options| options.salvage(true));
         let telling = archive.with(|options| options.on_member_error(&handler));
         for archive in [&archive, &salvaging, &telling] {
-            let refused = archive.extract_all(out, keep).unwrap_err();
+            let refused = archive.extract_all_with_options(out, keep).unwrap_err();
             assert_eq!(refused.error.kind(), ErrorKind::InvalidArgument);
         }
         let both = telling.with(|options| options.salvage(true));
         for in_place in [false, true] {
             let dropped = out.join(format!("dropped-{in_place}"));
             let options = ExtractOptions::new().in_place(in_place);
-            both.extract_all(&dropped, options).unwrap();
+            both.extract_all_with_options(&dropped, options).unwrap();
             let rest = [("one", Some("first")), ("three", Some("third"))];
             assert_eq!(tree(&dropped), expected(&rest));
 
             let kept = out.join(format!("kept-{in_place}"));
-            let extracted = both.extract_all(&kept, keep.in_place(in_place)).unwrap();
+            let extracted = both
+                .extract_all_with_options(&kept, keep.in_place(in_place))
+                .unwrap();
             assert_eq!(
                 extracted.paths,
                 ["one", "two", "three"].map(|name| kept.join(name))
@@ -759,7 +765,7 @@ fn a_broken_members_file_is_kept_only_when_asked() {
         let member = &both.members().unwrap()[1];
         let alone = out.join("alone");
         assert_eq!(
-            both.extract(member, &alone, keep).unwrap(),
+            both.extract_with_options(member, &alone, keep).unwrap(),
             alone.join("two")
         );
     });
@@ -796,17 +802,17 @@ fn a_set_is_flattened_written_in_place_and_kept_broken_too() {
             let options = ReadOptions::new()
                 .threads(threads)
                 .on_member_error(&handler);
-            let archive = Archive::open(volumes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(volumes.clone(), options).unwrap();
             for in_place in [false, true] {
                 let options = ExtractOptions::new().flatten(true).in_place(in_place);
                 let out = dir.join(format!("{version:?}-{threads}-{in_place}"));
-                archive.extract_all(&out, options).unwrap();
+                archive.extract_all_with_options(&out, options).unwrap();
                 assert!(files(&out) == sorted(&all_but(&made, &[2])));
 
                 let salvaging = archive.with(|options| options.salvage(true));
                 let out = dir.join(format!("{version:?}-{threads}-{in_place}-kept"));
                 salvaging
-                    .extract_all(&out, options.keep_broken(true))
+                    .extract_all_with_options(&out, options.keep_broken(true))
                     .unwrap();
                 assert!(files(&out) == sorted(&broken));
             }
@@ -831,7 +837,7 @@ fn times_are_restored_unless_turned_off() {
             let options = ExtractOptions::new()
                 .overwrite(OverwritePolicy::Always)
                 .restore_times(restore);
-            archive.extract_all(out, options).unwrap();
+            archive.extract_all_with_options(out, options).unwrap();
             let modified = std::fs::metadata(out.join("old")).unwrap().modified();
             assert_eq!(modified.unwrap() == stored, restore);
         }
@@ -856,7 +862,7 @@ fn modes_are_restored_unless_turned_off() {
             let options = ExtractOptions::new()
                 .overwrite(OverwritePolicy::Always)
                 .restore_modes(restore);
-            archive.extract_all(out, options).unwrap();
+            archive.extract_all_with_options(out, options).unwrap();
             let mode = std::fs::metadata(out.join("tool")).unwrap().permissions();
             assert_eq!(mode.mode() & 0o777 == 0o711, restore && kept);
         }
@@ -880,7 +886,7 @@ fn symlinks_are_made_as_the_policy_says() {
         let bytes = builder.to_bytes().unwrap();
         for threads in THREADS {
             let options = ReadOptions::new().threads(threads);
-            let archive = Archive::open(bytes.clone(), options).unwrap();
+            let archive = Archive::open_with_options(bytes.clone(), options).unwrap();
             for (policy, made, skipped) in [
                 (SymlinkPolicy::Inside, &["in"][..], 1),
                 (SymlinkPolicy::All, &["in", "out"], 0),
@@ -888,7 +894,7 @@ fn symlinks_are_made_as_the_policy_says() {
             ] {
                 let out = dir.join(format!("{version:?}-{threads}-{policy:?}"));
                 let options = ExtractOptions::new().symlinks(policy);
-                let extracted = archive.extract_all(&out, options).unwrap();
+                let extracted = archive.extract_all_with_options(&out, options).unwrap();
                 assert_eq!(extracted.skipped_links.len(), skipped, "{policy:?}");
                 for name in ["in", "out"] {
                     assert_eq!(out.join(name).is_symlink(), made.contains(&name));
@@ -896,7 +902,7 @@ fn symlinks_are_made_as_the_policy_says() {
                 // A link not chosen isn't made either.
                 let out = dir.join(format!("{version:?}-{threads}-{policy:?}-chosen"));
                 let options = options.members(&[0, 2]);
-                archive.extract_all(&out, options).unwrap();
+                archive.extract_all_with_options(&out, options).unwrap();
                 assert!(!out.join("in").is_symlink());
                 assert_eq!(out.join("out").is_symlink(), made.contains(&"out"));
             }
@@ -913,7 +919,7 @@ fn legacy_names_are_decoded_as_asked() {
     on_each("extract-encoding", build, |archive, out| {
         let stored = archive.members().unwrap()[0].meta.name.clone();
         let decoding = archive.with(|o| o.legacy_name_encoding(LegacyNameEncoding::Cp850));
-        let decoded = decoding.extract_all(out, ExtractOptions::new()).unwrap();
+        let decoded = decoding.extract_all(out).unwrap();
         assert_eq!(decoded.paths, [out.join("caf\u{e9}")]);
         assert_eq!(decoding.members().unwrap()[0].meta.name, stored);
     });
@@ -942,8 +948,8 @@ fn an_encoding_is_detected_from_every_name_in_the_set() {
     }
     let volumes = builder.build_volumes(None).unwrap();
     let options = ReadOptions::new().legacy_name_encoding(LegacyNameEncoding::Detect);
-    let archive = Archive::open(volumes, options).unwrap();
-    let extracted = archive.extract_all(&*dir, ExtractOptions::new()).unwrap();
+    let archive = Archive::open_with_options(volumes, options).unwrap();
+    let extracted = archive.extract_all(&*dir).unwrap();
     assert_eq!(extracted.paths, names.map(|name| dir.join(name)));
 }
 
@@ -955,7 +961,7 @@ fn members_are_in_place_before_the_next_volume_is_asked_for() {
         let (seen, spans) = (out.clone(), set.spans.clone());
         let members = set.members.clone();
         let mut next = 1;
-        let first = Archive::open(set.volumes[0].clone(), ReadOptions::new()).unwrap();
+        let first = Archive::open(set.volumes[0].clone()).unwrap();
         let volumes = later(&set.volumes).into_iter().inspect(move |_| {
             let done = members
                 .iter()
@@ -967,10 +973,7 @@ fn members_are_in_place_before_the_next_volume_is_asked_for() {
             }
             next += 1;
         });
-        first
-            .arriving(volumes)
-            .extract_all(&out, ExtractOptions::new())
-            .unwrap();
+        first.arriving(volumes).extract_all(&out).unwrap();
         assert!(files(&out) == sorted(&set.members), "{}", set.label);
     }
 }

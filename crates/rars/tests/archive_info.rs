@@ -27,12 +27,11 @@ fn a_link_is_read_from_the_volume_it_is_in() {
                 .unwrap();
             builder
         };
-        let mut archives =
-            vec![Archive::open(build(None).to_bytes().unwrap(), ReadOptions::new()).unwrap()];
+        let mut archives = vec![Archive::open(build(None).to_bytes().unwrap()).unwrap()];
         // The writer puts no link in a set of an older version.
         if version == ArchiveVersion::Rar50 {
             let volumes = build(Some(4096)).build_volumes(None).unwrap();
-            archives.push(Archive::open(volumes, ReadOptions::new()).unwrap());
+            archives.push(Archive::open(volumes).unwrap());
         }
         for (archive, set) in archives.iter().zip([false, true]) {
             let case = format!("{version:?} set={set}");
@@ -49,7 +48,7 @@ fn a_link_is_read_from_the_volume_it_is_in() {
             );
             assert_eq!(archive.read_link(large).unwrap(), None, "{case}");
             assert_eq!(archive.member_comment(link).unwrap(), None, "{case}");
-            let other = Archive::open(build(None).to_bytes().unwrap(), ReadOptions::new()).unwrap();
+            let other = Archive::open(build(None).to_bytes().unwrap()).unwrap();
             for refused in [other.read_link(link), other.member_comment(link)] {
                 assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidArgument);
             }
@@ -70,7 +69,7 @@ fn a_member_comment_is_its_own() {
     builder
         .set_file_comment(b"b", Some(b"about b".to_vec()))
         .unwrap();
-    let archive = Archive::open(builder.to_bytes().unwrap(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     let comments: Vec<_> = archive
         .members()
         .unwrap()
@@ -85,7 +84,7 @@ fn a_member_comment_is_its_own() {
 #[test]
 fn damage_says_which_volume_it_is_in() {
     let mut set = set(ArchiveVersion::Rar50, true, false);
-    let whole = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
+    let whole = Archive::open(set.volumes.clone()).unwrap();
     assert_eq!(whole.truncation().unwrap(), None);
     assert_eq!(whole.header_damage().unwrap(), []);
 
@@ -94,7 +93,7 @@ fn damage_says_which_volume_it_is_in() {
     let cut = set.volumes[2].len() - 200;
     set.volumes[2].truncate(cut);
     let options = ReadOptions::new().salvage(true);
-    let archive = Archive::open(set.volumes[..3].to_vec(), options).unwrap();
+    let archive = Archive::open_with_options(set.volumes[..3].to_vec(), options).unwrap();
     let damage = archive.header_damage().unwrap();
     assert!(!damage.is_empty());
     assert!(damage.iter().all(|(volume, _)| *volume == 1), "{damage:?}");
@@ -116,13 +115,13 @@ fn volume_paths_go_as_far_as_the_set_can_be_read() {
         let dir = scratch::case("archive-paths");
         let count = set.volumes.len();
         let paths = set.write(&dir, 0..count);
-        let open = || Archive::open(&paths[1], ReadOptions::new()).unwrap();
+        let open = || Archive::open(&paths[1]).unwrap();
         assert_eq!(open().volume_paths(), paths, "{case}");
         for (index, path) in paths.iter().enumerate() {
             assert_eq!(open().volume_path(index).as_ref(), Some(path), "{case}");
         }
 
-        let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
+        let archive = Archive::open(&paths[0]).unwrap();
         std::fs::write(&paths[2], b"not a volume").unwrap();
         assert_eq!(archive.volume_paths(), paths[..2], "{case}");
         std::fs::remove_file(&paths[2]).unwrap();
@@ -140,7 +139,7 @@ fn volume_paths_go_as_far_as_the_set_can_be_read() {
             None,
             "{case}"
         );
-        let bytes = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
+        let bytes = Archive::open(set.volumes.clone()).unwrap();
         assert_eq!(bytes.volume_paths(), Vec::<std::path::PathBuf>::new());
         assert_eq!(bytes.volume_path(0), None, "{case}");
     }
@@ -165,7 +164,7 @@ fn an_encoding_is_guessed_from_the_names_there_are() {
         builder.add_bytes(name, vec![2; 200], None, None).unwrap();
     }
     let volumes = builder.build_volumes(None).unwrap();
-    let archive = Archive::open(volumes.clone(), ReadOptions::new()).unwrap();
+    let archive = Archive::open(volumes.clone()).unwrap();
     let guessed = archive.detect_legacy_name_encoding();
     let member = &archive.members().unwrap()[1];
     let decoded = member.decoded_name(guessed).unwrap();
@@ -180,7 +179,7 @@ fn an_encoding_is_guessed_from_the_names_there_are() {
     // A member left out is named as those listed are.
     let cut = (1..volumes.len()).find_map(|start| {
         let salvage = ReadOptions::new().salvage(true);
-        let archive = Archive::open(volumes[start..].to_vec(), salvage).unwrap();
+        let archive = Archive::open_with_options(volumes[start..].to_vec(), salvage).unwrap();
         let mut incomplete = archive.incomplete_members().unwrap().iter();
         incomplete.find(|cut| cut.name != b"cover").cloned()
     });
