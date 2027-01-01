@@ -15,16 +15,21 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = ("write", "recovery", "encryption", "parallel")
+# No features, every feature alone, and every feature at once, which the
+# workspace's tests run, cover each pair of features in all four on/off states.
+# The last set runs the tests that need several features without `parallel`.
+# Most of the library's tests need `write`, so only two sets have it.
+PAIRWISE = {(), *((feature,) for feature in FEATURES), ("write", "recovery", "encryption")}
 # Clippy checks a set's unit tests a second time when they also run, so of
-# those sets it lints two (with --pairwise it lints every set it doesn't run): write
-# alone, which compiles the fewest helpers the writer's tests lean on (its
-# `useless_vec` buffers only had to be a Vec with encryption on), and no
-# features at all. The workspace clippy run lints them with every feature on.
+# those sets it lints the smallest (with --pairwise it lints every set it
+# doesn't run), which compile the fewest helpers the tests lean on: with write
+# alone, the writer's `useless_vec` buffers only had to be a Vec with
+# encryption on. The workspace clippy run lints them with every feature on.
 # Every set still builds with warnings denied.
-LINTED = {("write",), ()}
-# The sets whose integration tests are linted too: the two smallest, which
-# compile out most of them, and everything but cjk-names.
-LINTED_INTEGRATION = LINTED | {FEATURES}
+LINTED = {(), *((feature,) for feature in FEATURES)}
+# The sets whose integration tests are linted too: the two that compile out
+# most of them, and everything but cjk-names.
+LINTED_INTEGRATION = {(), ("write",), FEATURES}
 
 
 def slow_unit_tests():
@@ -41,8 +46,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", help="One comma-separated subset, or 'none'")
     parser.add_argument("--pairwise", action="store_true",
-                        help="Run the tests only of sets that cover every pair of features "
-                             "in all four on/off states; lint the others' tests without running them")
+                        help="Run the tests only of sets that, with the workspace's tests, cover every pair of "
+                             "features in all four on/off states; lint the others' tests without running them")
     parser.add_argument("-j", "--jobs", type=int,
                         help="Parallel cargo jobs (default: CARGO_BUILD_JOBS, else 1)")
     args = parser.parse_args()
@@ -77,16 +82,14 @@ def main():
         flags = ["--features", ",".join(features)] if features else []
         selection = ["--locked", "-p", "rars", "--lib", "--no-default-features", *flags]
         integration = ["--test", "integration"] if features in LINTED_INTEGRATION else []
-        # No features, and every set with all but one, cover each pair of
-        # features in all four on/off states.
         # The test profile lints the unit-test target of this subset.
         lint = ["cargo", "clippy", *selection, *integration,
                 "--profile", "test", "--", "-D", "warnings"]
         test = ["cargo", "test", *selection, "--profile", "fast-test", "--", "--exact", *skips]
-        if args.pairwise and len(features) not in (0, len(FEATURES) - 1):
+        if args.pairwise and features not in PAIRWISE:
             # A check without code generation finds the compile errors and warnings.
             commands = [lint]
-        elif features in LINTED_INTEGRATION:
+        elif features in LINTED | LINTED_INTEGRATION:
             commands = [lint, test]
         else:
             commands = [test]
