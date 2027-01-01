@@ -732,8 +732,8 @@ fn charges_cover_what_writers_allocate_on_a_sample() {
     check(Tier::Small, quick_cases());
 }
 
-/// The member opens with zeros, which code far faster than noise at level 5,
-/// and ends in noise coded behind a full dictionary of history.
+/// The member opens with a dictionary of zeros, which code far faster than
+/// noise at level 5, and ends in noise coded behind that much history.
 #[test]
 fn rar5_level5_fitted_dictionary_charge_covers_three_symbol_noise() {
     let case = Case {
@@ -746,10 +746,9 @@ fn rar5_level5_fitted_dictionary_charge_covers_three_symbol_noise() {
     let _one = MEASURING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let size = member_size(case.writer, case.path, Tier::Fitted, case.level);
-    let zeros = case.writer.dictionary(Tier::Fitted, case.level).unwrap() as usize * 3 / 2;
-    let mut data = vec![0; zeros];
-    data.extend(case.input.bytes(size - zeros, 1));
+    let dictionary = case.writer.dictionary(Tier::Fitted, case.level).unwrap() as usize;
+    let mut data = vec![0; dictionary];
+    data.extend(case.input.bytes(dictionary, 1));
     let members = [("member0.bin".to_string(), EntrySource::from_bytes(data))];
     let (charged, allocated) = measure(case.threads, || {
         let resources = WriterResources::default();
