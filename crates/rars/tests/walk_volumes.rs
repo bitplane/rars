@@ -165,6 +165,7 @@ fn dir_mode() -> DirMode {
         symlinks: rars::SymlinkPolicy::Inside,
         flatten: false,
         exists_hint: "",
+        careful: false,
     }
 }
 

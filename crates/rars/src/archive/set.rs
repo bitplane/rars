@@ -116,7 +116,7 @@ impl VolumeSet {
             ));
         }
         let read = options.as_read();
-        let mut session = ReadSession::new(read);
+        let mut session = ReadSession::sharing(Arc::clone(&options.keys), read);
         let first = input.parse(&mut session)?;
         let later = inputs
             .enumerate()

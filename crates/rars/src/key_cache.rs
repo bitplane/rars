@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::crypto::{rar30::Rar30Cipher, rar50::Rar50Keys};
 
 /// Keys per password and salt, each derived once without serializing distinct keys.
-// Held by one opened archive or read session, never shared process-wide.
+// Held by one opened archive, read session or `ReadOptions`, never shared process-wide.
 #[derive(Default)]
 pub(crate) struct KeyCache {
     #[cfg(feature = "encryption")]

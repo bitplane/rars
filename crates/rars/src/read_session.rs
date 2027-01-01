@@ -17,6 +17,11 @@ impl<'a> ReadSession<'a> {
         }
     }
 
+    /// Parses with the keys derived by others that share `key_cache`.
+    pub(crate) fn sharing(key_cache: Arc<KeyCache>, options: ArchiveReadOptions<'a>) -> Self {
+        Self { options, key_cache }
+    }
+
     /// Continues a set from `first`, reusing the keys it has already derived.
     pub fn continuing(first: &ParsedFile, options: ArchiveReadOptions<'a>) -> Self {
         let key_cache = match first {

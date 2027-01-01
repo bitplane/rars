@@ -11,6 +11,7 @@ fn mode(overwrite: OverwritePolicy) -> DirMode {
         symlinks: crate::SymlinkPolicy::Inside,
         flatten: false,
         exists_hint: "",
+        careful: false,
     }
 }
 

@@ -480,11 +480,7 @@ impl PublishState {
             .strip_prefix(&self.out_dir)
             .map_err(|_| crate::Error::InvalidHeader("unsafe archive path"))?;
         let directory = output.meta.is_directory;
-        let repeated = || {
-            Err(crate::Error::InvalidHeader(
-                "multiple archive entries map to the same output path",
-            ))
-        };
+        let repeated = || Err(crate::error::SAME_OUTPUT_PATH);
         if directory {
             // Creating a directory already there changes nothing.
             let identity = match out_tree.create_dirs(relative) {
@@ -545,9 +541,7 @@ impl PublishState {
                     if error.kind == std::io::ErrorKind::AlreadyExists
                         && self.overwrite == OverwritePolicy::Never =>
                 {
-                    crate::Error::InvalidHeader(
-                        "multiple archive entries map to the same output path",
-                    )
+                    crate::error::SAME_OUTPUT_PATH
                 }
                 error => error,
             })?;
@@ -611,9 +605,7 @@ impl PublishState {
             if !self.may_replace(&destination, output.meta.is_directory)
                 && (self.published_at(&identity, &destination) || made_for_an_output())
             {
-                return Err(crate::Error::InvalidHeader(
-                    "multiple archive entries map to the same output path",
-                ));
+                return Err(crate::error::SAME_OUTPUT_PATH);
             }
         }
         if fs::symlink_metadata(staged)?.is_dir() {
