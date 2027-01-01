@@ -236,6 +236,7 @@ export function createApi(runtime) {
       this.truncation = metadata.truncation === undefined ? undefined : Object.freeze(metadata.truncation);
       this.headerDamage = Object.freeze((metadata.headerDamage ?? []).map(Object.freeze));
       this.incompleteMembers = Object.freeze((metadata.incompleteMembers ?? []).map(Object.freeze));
+      this.missingVolume = metadata.missingVolume;
       this.entries = Object.freeze(metadata.entries.map(
         (entry) => Object.freeze(new RarEntry(this, entry)),
       ));

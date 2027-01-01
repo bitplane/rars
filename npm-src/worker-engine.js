@@ -89,6 +89,7 @@ function metadata(archive, password, options) {
   }
   return {
     entries,
+    missingVolume: archive.missingVolume,
     family: archive.family,
     sfxOffset: archive.sfxOffset,
     needsPassword: archive.needsPassword,
@@ -104,13 +105,17 @@ function metadata(archive, password, options) {
   };
 }
 
+async function openPath(wasm, file, password, platform, options) {
+  return new wasm.RarFile(await platform.readFile(file), password, options, platform.baseName(file));
+}
+
 // The archive at `source`, or the first of its set where that and every volume between
 // them are beside it.
 async function openFirstVolume(wasm, source, password, platform, options) {
-  const archive = new wasm.RarFile(await platform.readFile(source.path), password, options);
+  const archive = await openPath(wasm, source.path, password, platform, options);
   let first;
   try {
-    if (archive.startsLate(platform.baseName(source.path))) {
+    if (archive.startsLate && options.start !== "here") {
       first = await firstVolume(wasm, archive, source, password, platform, options);
     }
   } catch (error) {
@@ -131,7 +136,7 @@ async function firstVolume(wasm, archive, source, password, platform, options) {
       && !wasm.isRarFileSfx(await platform.readPrefix(file, wasm.sfxProbeBytes()))) return undefined;
   let first;
   try {
-    first = new wasm.RarFile(await platform.readFile(file), password, options);
+    first = await openPath(wasm, file, password, platform, options);
   } catch (error) {
     // The caller named another file.
     if (typeof error?.code === "string" && error.syscall === undefined) {
@@ -149,28 +154,24 @@ async function firstVolume(wasm, archive, source, password, platform, options) {
 }
 
 // A set opened from the path of any of its volumes finds the later ones by the names the
-// core gives them, as Python and the CLI do, and stops at the first that isn't there, which
-// it returns as `notFound` so a missing volume can be named.
-async function discoverVolumes(wasm, given, password, platform, options) {
-  const fromHere = options.start === "here";
-  const { archive: first, source } = fromHere
-    ? { archive: new wasm.RarFile(await platform.readFile(given.path), password, options), source: given }
-    : await openFirstVolume(wasm, given, password, platform, options);
+// core gives them, as Python and the CLI do, until one isn't there, which it returns as
+// `notFound` so a missing volume can be named. `sources` is given the files found.
+async function openSet(wasm, sources, password, platform, options) {
+  const { archive: first, source } = await openFirstVolume(wasm, sources[0], password, platform, options);
+  sources[0] = source;
+  if (!first.isVolume) return { archive: first };
+  let notFound;
   try {
-    const name = platform.baseName(source.path);
-    if (!first.isVolume || (first.startsLate(name) && !fromHere)) return { sources: [source] };
-    const found = [source];
-    const seen = new Set([source.path]);
-    for (let index = 1; ; index++) {
-      const next = first.volumeName(name, index);
-      if (next === undefined) break;
-      const file = platform.sibling(source.path, next);
-      if (seen.has(file)) break;
-      if (!(await platform.isFile(file))) return { sources: found, notFound: { index, path: file } };
-      seen.add(file);
-      found.push({ kind: "path", path: file });
-    }
-    return { sources: found };
+    const archive = first.withVolumes((index) => {
+      const name = first.volumeName(index);
+      if (name === undefined) return undefined;
+      const file = platform.sibling(source.path, name);
+      const volume = platform.readVolume(file);
+      if (volume === undefined) notFound = { index, path: file };
+      else sources[index] = { kind: "path", path: file };
+      return volume;
+    });
+    return { archive, notFound };
   } finally {
     first.free();
   }
@@ -195,9 +196,10 @@ function nameVolume(error, notFound, files) {
 async function openArchive(wasm, sources, password, platform, options) {
   const volumes = [];
   for (const source of sources) volumes.push(await sourceBytes(source, platform));
+  const name = sources[0]?.kind === "path" ? platform.baseName(sources[0].path) : undefined;
   return volumes.length === 1
-    ? new wasm.RarFile(volumes[0], password, options)
-    : wasm.RarFile.openVolumes(volumes, password, options);
+    ? new wasm.RarFile(volumes[0], password, options, name)
+    : wasm.RarFile.openVolumes(volumes, password, options, name);
 }
 
 // The builder that writes `rewrite`'s archive again, from its sources.
@@ -274,6 +276,10 @@ const PHASES = {
   repair: "repairing", repairVolumes: "repairing", probe: "reading", checkPassword: "testing", rewritePlan: "reading",
 };
 
+// These count what a solid archive has decoded for the entries asked for, and a test or an
+// extraction returns no bytes, so the engine's own count is how far they got.
+const COUNTED = ["read", "readMany", "test", "extract"];
+
 // Bytes the call produced, where its result is bytes.
 function producedBytes(result) {
   if (result instanceof Uint8Array) return result.length;
@@ -329,8 +335,10 @@ export function startWorker(port, wasm, platform) {
     const cancelledError = () => Object.assign(new Error("operation cancelled"), { code: "CANCELLED" });
     // The engine calls this while it works, a mebibyte or a stage at a time. What it
     // throws stops a read at the bytes it counts next.
+    let counted;
     const report = message.progress || stop !== undefined
       ? (phase, completed, total) => {
+        if (COUNTED.includes(operation)) counted = completed;
         if (message.progress) port.post({ id, progress: { operation, phase, completed, total } });
         if (stopped()) throw cancelledError();
       }
@@ -344,6 +352,12 @@ export function startWorker(port, wasm, platform) {
     // Volumes as they arrive come from the caller, not from where the set was opened.
     let notFound = payload?.volumeFeed === undefined ? payload?.volumeNotFound : undefined;
     const nextVolume = platform.nextVolume?.(payload?.volumeFeed, stopped, cancelledError);
+    // The engine asks for each in turn, and again for one that it couldn't read.
+    let last = {};
+    const laterVolume = nextVolume && ((index) => {
+      if (index !== last.index) last = { index, volume: nextVolume() };
+      return last.volume;
+    });
     // The file each volume was read from, by index, where there was one.
     const files = () => [...(payload?.sources ?? []).map((source) => source?.kind === "path" ? source.path : undefined),
       ...(nextVolume?.paths ?? [])];
@@ -355,12 +369,14 @@ export function startWorker(port, wasm, platform) {
       if (operation === "open" || operation === "read" || operation === "readMany"
           || operation === "test" || operation === "readComment" || operation === "readMemberComment"
           || operation === "extract" || operation === "readLink") {
+        let archive;
         if (operation === "open" && payload.readOptions.start !== "only_this"
             && payload.sources.length === 1 && payload.sources[0]?.kind === "path") {
-          ({ sources: payload.sources, notFound } = await discoverVolumes(
-            wasm, payload.sources[0], payload.password, platform, payload.readOptions));
+          ({ archive, notFound } = await openSet(
+            wasm, payload.sources, payload.password, platform, payload.readOptions));
+        } else {
+          archive = await openArchive(wasm, payload.sources, payload.password, platform, payload.readOptions);
         }
-        const archive = await openArchive(wasm, payload.sources, payload.password, platform, payload.readOptions);
         try {
           switch (operation) {
             case "open":
@@ -374,7 +390,7 @@ export function startWorker(port, wasm, platform) {
               result = archive.readMany(payload.indices, payload.password, payload.readOptions, report, memberError);
               break;
             case "test":
-              archive.test(payload.password, payload.readOptions, report, nextVolume, memberError);
+              archive.test(payload.password, payload.readOptions, report, laterVolume, memberError);
               break;
             case "readComment": result = archive.readComment(payload.password, payload.readOptions); break;
             case "readMemberComment": result = archive.readMemberComment(payload.index, payload.password, payload.readOptions); break;
@@ -388,7 +404,7 @@ export function startWorker(port, wasm, platform) {
               try {
                 archive.extractEach(payload.indices, payload.password, payload.readOptions,
                   payload.flatten, platform.posix, payload.symlinks ?? "inside", deliver, output.readLink,
-                  nextVolume, report, memberError,
+                  laterVolume, report, memberError,
                   payload.keepBroken ?? false);
               } catch (error) {
                 // What verified stays, its times and modes set; the caller is told what it is.
@@ -469,7 +485,7 @@ export function startWorker(port, wasm, platform) {
       } else {
         throw new Error(`unknown worker operation: ${operation}`);
       }
-      const produced = producedBytes(result);
+      const produced = counted ?? producedBytes(result);
       port.post({ id, progress: { operation, phase, completed: produced, total: produced } });
       const transfers = [];
       if (result instanceof Uint8Array) transfers.push(result.buffer);

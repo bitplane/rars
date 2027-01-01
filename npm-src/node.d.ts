@@ -12,6 +12,11 @@ export type NodePath = string | URL;
 export class RarArchive {
   /** The path of any volume of a set opens the whole set, unless `start` says otherwise. */
   static open(input: NodeRarInput | readonly NodeRarInput[], options?: OpenOptions): Promise<RarArchive>;
+  /**
+   * Every member of the volumes there are, one split across volumes once. When a later volume
+   * isn't there the list ends before it, as `missingVolume` tells. A member that goes on into it
+   * is listed, with `isSplitAfter`, and fails with MISSING_VOLUME when read.
+   */
   readonly entries: readonly import("./base.js").RarEntry[];
   /** Resolved source encoding for legacy names, or null when raw bytes are used. */
   readonly legacyNameEncoding: string | null;
@@ -38,14 +43,19 @@ export class RarArchive {
   /** The damaged headers `salvage` read past, in file order; always empty without it. */
   readonly headerDamage: readonly import("./base.js").HeaderDamage[];
   /** The split members `salvage` or `start: "here"` left out of a volume set, in archive order. */
+  /**
+   * The volume `entries` stops short of because it wasn't there on opening, counting the first one
+   * read as 0. Undefined when the set is whole, or opened with `start: "only_this"`.
+   *
+   * RAR 1.3 to 2.0 volumes don't record that another follows, so there only a member that goes on
+   * into it tells.
+   */
+  readonly missingVolume?: number;
   readonly incompleteMembers: readonly import("./base.js").IncompleteMember[];
   get(name: RarName): import("./base.js").RarEntry | undefined;
   getAll(name: RarName): readonly import("./base.js").RarEntry[];
   has(name: RarName): boolean;
-  /**
-   * One session and shared output budgets; request order and duplicates are retained.
-   * `onMemberError` can't be combined with a member in a later volume of a set.
-   */
+  /** One session and shared output budgets; request order and duplicates are retained. */
   readMany(
     members: Iterable<import("./base.js").RarEntry | RarName>,
     options?: ReadOptions & MemberErrorOptions,
@@ -84,10 +94,12 @@ export class RarArchive {
    * with the archive's Mark of the Web on Windows or its quarantine on macOS.
    * `volumes` gives the set's later parts as they arrive, as for `test()`.
    *
-   * `onMemberError` carries on past members that fail and writes none of their output; it
-   * can't be combined with `members`. `keepBroken`, on an archive opened with `salvage` and
-   * with `onMemberError`, keeps each failed member's file under its own name, holding what
-   * was delivered for it, unless it failed on its password.
+   * `onMemberError` carries on past members that fail and writes none of their output. It is
+   * also given a member whose name the file system refuses, as one that is too long. It can't
+   * be combined with `members`.
+   * `keepBroken`, on an archive opened with `salvage` and with `onMemberError`, keeps each
+   * failed member's file under its own name, holding what was delivered for it, unless it
+   * failed on its password.
    *
    * When it stops early, on an error, its `signal` aborting, or a callback throwing, what it
    * throws, the `AbortError` or the callback's own exception included, carries `written`: the

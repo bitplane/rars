@@ -11,8 +11,8 @@ export interface RarProgress {
   /** Python's ProgressPhase names, plus "repairing". */
   phase: "reading" | "extracting" | "testing" | "staging" | "compressing" | "protecting" | "writing" | "repairing";
   /**
-   * Bytes. Writing, testing and reading from one archive report as the engine goes;
-   * reading selected entries of a volume set and repairing report only start and end.
+   * Bytes. Writing, reading, testing and extracting report as the engine goes, repairing only
+   * its start and end. What a solid archive has decoded for the entries asked for counts too.
    */
   completed: number;
   /** Absent while not known yet. */
@@ -62,13 +62,14 @@ export interface ReadOptions extends OperationOptions {
  * Which volumes of a set `RarArchive.open()` reads.
  *
  * - `"set"`: the whole set. In Node, a path to a later volume goes back to the first, if that and
- *   every volume between are beside it, and otherwise opens that volume.
+ *   every volume between are beside it. Otherwise the set starts at the volume given, and a member
+ *   that began before it fails with MISSING_VOLUME.
  * - `"here"`: from the volume given on, even when earlier ones are there. A member that began
  *   before it is left out, and listed in `incompleteMembers`.
  * - `"only_this"`: only the file given, so a list of volumes is refused. A member it holds part
  *   of is listed, and fails with MISSING_VOLUME when read.
  *
- * In Node, the volumes after a path's are found by name until one is missing.
+ * In Node, the volumes after a path's are found by name, up to the last or until one is missing.
  */
 export type VolumeStart = "set" | "here" | "only_this";
 
@@ -94,7 +95,7 @@ export interface MemberErrorOptions {
    * Called with each member that fails, instead of failing the call, which carries on
    * with the next. The error is the one the call would have thrown, with `member` set.
    * A member is verified when this was never called for it. An I/O error still fails the
-   * call. So does a wrong password, unless it is known to open something else: any member
+   * call, but for one about a member's name. So does a wrong password, unless it is known to open something else: any member
    * of a RAR 5 archive, or the headers or an earlier member of an older one. Throwing from it fails the call with what it threw; the
    * engine runs in a worker and doesn't wait for the callback, so by then it may have
    * gone on to later members. Reads return what was delivered for a failed member:
@@ -294,6 +295,11 @@ export class RarEntry {
 
 export class RarArchive {
   static open(input: RarInput | readonly RarInput[], options?: OpenOptions): Promise<RarArchive>;
+  /**
+   * Every member of the volumes there are, one split across volumes once. When a later volume
+   * isn't there the list ends before it, as `missingVolume` tells. A member that goes on into it
+   * is listed, with `isSplitAfter`, and fails with MISSING_VOLUME when read.
+   */
   readonly entries: readonly RarEntry[];
   /** Resolved source encoding for legacy names, or null when raw bytes are used. */
   readonly legacyNameEncoding: string | null;
@@ -318,14 +324,19 @@ export class RarArchive {
   /** The damaged headers `salvage` read past, in file order; always empty without it. */
   readonly headerDamage: readonly HeaderDamage[];
   /** The split members `salvage` or `start: "here"` left out of a volume set, in archive order. */
+  /**
+   * The volume `entries` stops short of because it wasn't there on opening, counting the first one
+   * read as 0. Undefined when the set is whole, or opened with `start: "only_this"`.
+   *
+   * RAR 1.3 to 2.0 volumes don't record that another follows, so there only a member that goes on
+   * into it tells.
+   */
+  readonly missingVolume?: number;
   readonly incompleteMembers: readonly IncompleteMember[];
   get(name: RarName): RarEntry | undefined;
   getAll(name: RarName): readonly RarEntry[];
   has(name: RarName): boolean;
-  /**
-   * One session and shared output budgets; request order and duplicates are retained.
-   * `onMemberError` can't be combined with a member in a later volume of a set.
-   */
+  /** One session and shared output budgets; request order and duplicates are retained. */
   readMany(members: Iterable<RarEntry | RarName>, options?: ReadOptions & MemberErrorOptions): Promise<Uint8Array[]>;
   /**
    * The archive comment, or undefined when there is none; rejects with the reason when it can't be

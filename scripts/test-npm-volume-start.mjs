@@ -41,13 +41,13 @@ async function writeSet(members, options) {
 }
 
 // RAR 3.00 marks every volume as the first, and numbers none.
-function rar300Volume(members, goesOn) {
+function rar300Volume(members, goesOn, solid = false) {
   const block = (type, flags, fields) => {
     const body = Buffer.concat([Buffer.from([type, flags & 0xff, flags >> 8, fields.length + 7, 0]), fields]);
     const checksum = crc32(body);
     return Buffer.concat([Buffer.from([checksum & 0xff, (checksum >> 8) & 0xff]), body]);
   };
-  const parts = [Buffer.from("Rar!\x1a\x07\x00", "latin1"), block(0x73, 0x0111, Buffer.alloc(6))];
+  const parts = [Buffer.from("Rar!\x1a\x07\x00", "latin1"), block(0x73, 0x0111 | Number(solid) << 3, Buffer.alloc(6))];
   for (const [name, data] of members) {
     const fields = Buffer.alloc(25 + name.length);
     fields.writeUInt32LE(data.length, 0);
@@ -172,6 +172,97 @@ try {
     }
   });
 
+  for (const version of FORMATS) {
+    await check(`a set whose start is lost reads on from the volume given: ${version}`, async () => {
+      const { paths, volumes } = await writeSet(MEMBERS, { version });
+      await unlink(paths[0]);
+      const found = await RarArchive.open(paths[1]);
+      assert.deepEqual(found.volumePaths, paths.slice(1));
+      for (const archive of [found, await RarArchive.open(volumes.slice(1))]) {
+        assert.deepEqual(names(archive), Object.keys(MEMBERS));
+        assert.deepEqual(archive.incompleteMembers, []);
+        for (const name of AFTER) assert.deepEqual(await archive.get(name).bytes(), MEMBERS[name]);
+        await assert.rejects(archive.get("a.bin").bytes(), coded("MISSING_VOLUME"));
+        await assert.rejects(archive.test(), coded("MISSING_VOLUME"));
+        const failed = [];
+        const onMemberError = (error) => failed.push([error.member, error.code]);
+        await archive.test({ onMemberError });
+        await extracts((directory) => archive.extractAll(directory, { onMemberError }), version);
+        assert.deepEqual(failed, Array(2).fill(["a.bin", "MISSING_VOLUME"]));
+      }
+    });
+  }
+
+  await check("a set with a later volume missing lists the members there are", async () => {
+    // The second volume holds the end of a.bin, both text files, and the start of d.bin.
+    const members = {
+      "a.bin": filled(5000, 3), "b.txt": filled(300, 5), "c.txt": filled(301, 7), "d.bin": filled(9000, 11), "e.txt": filled(302, 13),
+    };
+    for (const version of FORMATS) {
+      const { paths, volumes } = await writeSet(members, { version });
+      const whole = await RarArchive.open(paths[0]);
+      assert.equal(whole.missingVolume, undefined, version);
+      assert.ok(whole.entries.every((entry) => !entry.isSplitAfter), version);
+      for (const file of paths.slice(2)) await unlink(file);
+      for (const [start, listed, leftOut, at] of [["set", ["a.bin", "b.txt", "c.txt", "d.bin"], [], 2],
+        ["here", ["b.txt", "c.txt", "d.bin"], [["a.bin", 0, "start"]], 1]]) {
+        const label = `${version} ${start}`;
+        const missing = (error) => coded("MISSING_VOLUME")(error) && error.details.volumeIndex === at
+          && error.details.path === paths[2];
+        const archive = await RarArchive.open(paths[1], { start });
+        assert.deepEqual(names(archive), listed, label);
+        assert.deepEqual(archive.entries.filter((entry) => entry.isSplitAfter), [archive.get("d.bin")], label);
+        assert.equal(archive.missingVolume, at, label);
+        assert.deepEqual(cut(archive), leftOut, label);
+        assert.equal(archive.get("e.txt"), undefined);
+        assert.equal(archive.has("e.txt"), false);
+        assert.deepEqual(archive.getAll("e.txt"), []);
+
+        const entry = archive.get("b.txt");
+        assert.deepEqual(await archive.readMany(["c.txt", entry]), [members["c.txt"], members["b.txt"]], label);
+        const written = await archive.extractAll(fresh(), { members: ["c.txt", entry] });
+        assert.deepEqual(written.map((file) => path.basename(file)), ["b.txt", "c.txt"], label);
+        for (const call of [() => archive.get("d.bin").bytes(), () => archive.test(), () => archive.extractAll(fresh())]) {
+          await assert.rejects(call, missing, label);
+        }
+        const first = start === "set" ? 0 : 1;
+        const all = await archive.extractAll(fresh(), { volumes: volumes.slice(first + 1) });
+        assert.deepEqual(all.map((file) => path.basename(file)), Object.keys(members).slice(first), label);
+      }
+      assert.equal((await RarArchive.open(paths[0], { start: "only_this" })).missingVolume, undefined, version);
+      assert.equal((await RarArchive.open(volumes[0])).missingVolume, 1, version);
+    }
+  });
+
+  await check("reading from a set reports its bytes as they decode", async () => {
+    const members = { "a.bin": filled(3 << 20, 3), "b.bin": filled(2 << 20, 5) };
+    const { volumes } = await writeSet(members, { volumeSize: 1 << 20 });
+    const archive = await RarArchive.open(volumes);
+    for (const [read, total] of [[(options) => archive.readMany(["b.bin", "a.bin"], options), 5 << 20],
+      [(options) => archive.get("b.bin").bytes(options), 2 << 20]]) {
+      const events = [];
+      await read({ onProgress: (event) => events.push(event) });
+      const counted = events.filter((event) => event.total === total).map((event) => event.completed);
+      assert.ok(counted.some((completed) => completed > 0 && completed < total), String(counted));
+      assert.equal(counted.at(-1), total);
+    }
+  });
+
+  await check("a volume after the last is another set's", async () => {
+    for (const version of ["rar29", "rar50"]) {
+      const { paths } = await writeSet(MEMBERS, { version });
+      const older = await writeSet({ "old.bin": filled(40_000, 13) }, { version });
+      const place = (index) => path.join(path.dirname(paths[0]), path.basename(older.paths[index]));
+      for (let index = paths.length; index < older.paths.length; index++) {
+        await writeFile(place(index), older.volumes[index]);
+      }
+      const archive = await RarArchive.open(paths[0]);
+      assert.deepEqual(archive.volumePaths, paths, version);
+      assert.deepEqual(names(archive), Object.keys(MEMBERS), version);
+      await archive.test();
+    }
+  });
+
   await check("a set that ends between members still misses its next volume", async () => {
     for (let size = 3900; ; size++) {
       assert.ok(size < 4096, "no size ends the volumes with a member");
@@ -214,6 +305,25 @@ try {
       assert.deepEqual(later.volumePaths, paths.slice(index));
       assert.deepEqual(names(later), members.slice(index * 2).map(([name]) => name));
       await later.test();
+    }
+  });
+
+  await check("a solid volume that says it is the first is refused by its name", async () => {
+    const members = Array.from({ length: 4 }, (_, index) => [`m${index}`, filled(300 + index, index)]);
+    const directory = fresh();
+    await mkdir(directory);
+    const paths = [1, 2].map((number) => path.join(directory, `set.part${number}.rar`));
+    for (const [index, file] of paths.entries()) {
+      await writeFile(file, rar300Volume(members.slice(index * 2, index * 2 + 2), index < 1, true));
+    }
+    await (await RarArchive.open(paths[1])).test();
+    for (const start of ["here", "only_this"]) {
+      const archive = await RarArchive.open(paths[1], { start });
+      const failed = [];
+      const refused = coded("MISSING_VOLUME", /solid/);
+      await assert.rejects(archive.test({ onMemberError: (error) => failed.push(error) }), refused, start);
+      await assert.rejects(archive.entries[0].bytes(), refused, start);
+      assert.deepEqual(failed, [], start);
     }
   });
 

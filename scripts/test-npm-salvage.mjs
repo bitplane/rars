@@ -97,7 +97,8 @@ try {
       const strict = await RarArchive.open(data);
       await assert.rejects(strict.test(), coded("CHECKSUM_MISMATCH"), version);
       await assert.rejects(strict.get("m1.bin").bytes(), coded("CHECKSUM_MISMATCH"), version);
-      await assert.rejects(strict.extractAll(fresh()), coded("CHECKSUM_MISMATCH"), version);
+      await assert.rejects(strict.extractAll(fresh()),
+        (error) => coded("CHECKSUM_MISMATCH")(error) && error.details.volumeIndex === undefined, version);
       let failed = [];
       assert.deepEqual(await strict.readMany(NAMES, { onMemberError: (error) => failed.push(error) }),
         [MEMBERS["m0.bin"], new Uint8Array(), MEMBERS["m2.bin"]], version);
@@ -463,19 +464,21 @@ try {
       (error) => error.name === "AbortError");
   });
 
-  await check("onMemberError can't read a member in a later volume of a set", async () => {
+  await check("onMemberError reads a member in any volume of a set", async () => {
     const writer = new RarWriter({ version: "rar50", level: 0, volumeSize: 4096 });
     for (const [name, data] of Object.entries(MEMBERS)) writer.add(name, data);
-    const archive = await RarArchive.open(await writer.volumes());
+    const volumes = await writer.volumes();
+    // The last byte of m1.bin.
+    volumes[1][indexOf(volumes[1], MEMBERS["m1.bin"].slice(-20)) + 19] ^= 0xff;
+    const archive = await RarArchive.open(volumes);
     // m0.bin is whole in the first volume; m1.bin continues into the second, where m2.bin starts.
     assert.deepEqual(archive.entries.map((entry) => entry.volumeIndex), [0, 0, 1]);
-    assert.deepEqual(await archive.get("m0.bin").bytes({ onMemberError: () => {} }), MEMBERS["m0.bin"]);
-    for (const name of ["m1.bin", "m2.bin"]) {
-      await assert.rejects(archive.get(name).bytes({ onMemberError: () => {} }), coded("INVALID_OPTION"), name);
-      await assert.rejects(archive.readMany(["m0.bin", name], { onMemberError: () => {} }), coded("INVALID_OPTION"), name);
-    }
-    // test() and extractAll() can carry on past those.
-    await archive.test({ onMemberError: () => {} });
+    const failed = [];
+    const onMemberError = (error) => failed.push(error);
+    assert.deepEqual(await archive.readMany(NAMES, { onMemberError }),
+      [MEMBERS["m0.bin"], new Uint8Array(), MEMBERS["m2.bin"]]);
+    assert.deepEqual(await archive.get("m2.bin").bytes({ onMemberError }), MEMBERS["m2.bin"]);
+    assert.deepEqual(summary(failed), [["CHECKSUM_MISMATCH", "m1.bin"]]);
   });
 } finally {
   await rm(temporary, { recursive: true, force: true });

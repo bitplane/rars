@@ -462,8 +462,15 @@ startWorker({
   post(message, transfers = []) { parentPort.postMessage(message, transfers); },
 }, wasm, {
   readFile: async (file) => new Uint8Array(await fs.readFile(file)),
-  async isFile(file) {
-    return fs.stat(file).then((stats) => stats.isFile(), () => false);
+  // The engine waits for it. Undefined when no such file is there.
+  readVolume(file) {
+    const fsSync = require("node:fs");
+    try {
+      if (!fsSync.statSync(file).isFile()) return undefined;
+    } catch {
+      return undefined;
+    }
+    return new Uint8Array(fsSync.readFileSync(file));
   },
   baseName: (file) => path.basename(file),
   siblings: async (file) => fs.readdir(path.dirname(file)).catch(() => []),
