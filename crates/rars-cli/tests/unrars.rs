@@ -1660,6 +1660,45 @@ fn errors_where_there_is_nothing_to_extract_count_once_something_is() {
     assert_eq!(total(&["t", "*.rar", "none"]), "No files to extract");
 }
 
+/// Issue #1446: volumes renamed to plain numbers follow each other by those,
+/// and lead back to the first.
+#[test]
+fn a_set_named_by_plain_numbers_is_read_from_its_first_or_a_later_volume() {
+    let dir = scratch::case("unrars-plain-numbers");
+    let rar5 = write_set(&dir);
+    for index in 1..=rar5 {
+        let from = dir.join(format!("set.part{index}.rar"));
+        fs::rename(from, dir.join(format!("x_{index}.rar"))).unwrap();
+    }
+    let rar4 = write_legacy_set(&dir, true, false, None);
+    for (index, name) in rar4.iter().enumerate() {
+        let mut bytes = fs::read(dir.join(name)).unwrap();
+        add_rar4_main_flags(&mut bytes, if index == 0 { 0x110 } else { 0x10 });
+        fs::write(dir.join(format!("y{:02}.rar", index + 1)), bytes).unwrap();
+    }
+    for (first, later, last) in [
+        ("x_1.rar", "x_2.rar", format!("x_{rar5}.rar")),
+        ("y01.rar", "y03.rar", format!("y{}.rar", rar4.len())),
+    ] {
+        for named in [first, later] {
+            let output = unrars(&dir, &["x", "-y", named, "out/"]);
+            assert_eq!(output.status.code(), Some(0), "{named}: {output:?}");
+            let text = stdout(&output);
+            let (start, end) = (
+                text.find(&format!("Extracting from {first}\n")),
+                text.find(&format!("Extracting from {last}\n")),
+            );
+            assert!(start.is_some() && start < end, "{named}: {text}");
+            assert_eq!(files_under(&dir.join("out")), ["a.txt", "big.bin", "z.txt"]);
+            fs::remove_dir_all(dir.join("out")).unwrap();
+        }
+    }
+    fs::remove_file(dir.join("x_2.rar")).unwrap();
+    let output = unrars(&dir, &["t", "x_1.rar"]);
+    assert_eq!(output.status.code(), Some(6));
+    assert!(stderr(&output).contains("Cannot find volume x_2.rar"));
+}
+
 /// A RAR 3 or 4 set named by parts goes on by parts from any volume, though
 /// only its first is marked as one.
 #[test]

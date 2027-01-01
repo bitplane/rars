@@ -132,16 +132,6 @@ pub fn leftover_volumes(
     )
 }
 
-/// The name of the first volume of the set in which `name` is a later one, from the names in
-/// its folder; undefined when it is not there, or a volume between them isn't. One that isn't
-/// named `.rar` may be some other program.
-#[wasm_bindgen(js_name = firstVolumeName)]
-pub fn first_volume_name(name: &str, files: Vec<String>) -> Option<String> {
-    let files = files.into_iter().map(Into::into);
-    rars_rs::volume_name::find_first_among(std::path::Path::new(name), files)
-        .map(|first| first.to_string_lossy().into_owned())
-}
-
 /// Whether `prefix` starts with a RAR signature.
 #[wasm_bindgen(js_name = isRarFile)]
 pub fn is_rar_file(prefix: &[u8]) -> bool {
@@ -912,6 +902,17 @@ impl RarFile {
         });
         delivery::clear();
         done.map(drop)
+    }
+
+    /// The name of the first volume of the set in which this, called `name`, is a later one, from
+    /// the names in its folder; undefined when it is not there, or a volume between them isn't.
+    /// One that isn't named `.rar` may be some other program.
+    #[wasm_bindgen(js_name = firstVolumeName)]
+    pub fn first_volume_name(&self, name: &str, files: Vec<String>) -> Option<String> {
+        let files: Vec<_> = files.into_iter().map(Into::into).collect();
+        self.first()
+            .first_volume_among(std::path::Path::new(name), &files)
+            .map(|first| first.to_string_lossy().into_owned())
     }
 
     /// The file name of volume `index` of the set, counted from this one, as RAR names it;

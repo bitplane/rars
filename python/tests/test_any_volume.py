@@ -64,6 +64,21 @@ def test_a_later_winrar_volume_opens_the_whole_set(first, later):
         assert archive.read(name) == expected.read(name)
 
 
+def test_volumes_renamed_to_plain_numbers_open_the_whole_set(tmp_path):
+    paths = [
+        path.rename(tmp_path / f"x_{number}.rar")
+        for number, path in enumerate(write_set(tmp_path), start=1)
+    ]
+    for path in paths:
+        with rars.RarFile(path) as archive:
+            assert archive.volume_paths() == paths
+            assert archive.read("large.bin") == LARGE
+    paths[0].write_bytes(b"not an archive")
+    with pytest.raises(rars.NotRarFile, match=paths[0].name) as raised:
+        rars.RarFile(paths[1])
+    assert raised.value.path == paths[0]
+
+
 def test_a_self_extracting_first_volume_is_found(tmp_path):
     paths = write_set(tmp_path)
     first = tmp_path / "set.part01.exe"

@@ -128,7 +128,7 @@ async function openFirstVolume(wasm, source, password, platform, options) {
 }
 
 async function firstVolume(wasm, archive, source, password, platform, options) {
-  const name = wasm.firstVolumeName(platform.baseName(source.path), await platform.siblings(source.path));
+  const name = archive.firstVolumeName(platform.baseName(source.path), await platform.siblings(source.path));
   if (name === undefined) return undefined;
   const file = platform.sibling(source.path, name);
   // A self-extracting first volume shares its extension with other programs.

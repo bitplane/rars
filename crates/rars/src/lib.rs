@@ -1308,24 +1308,54 @@ impl ParsedFile {
     /// The volume `index` after this one at `path`, whichever of its set this is.
     #[doc(hidden)]
     pub fn volume_path_from(&self, path: &Path, index: usize) -> Option<std::path::PathBuf> {
-        use volume_name::VolumeNaming;
-        let name = volume_name::parse(path);
-        let own = name.and_then(|name| name.index);
-        if let (Some(name), Some(own @ 1..), true) = (name, own, self.starts_late(Some(path))) {
-            // The headers name a set only from its first volume.
-            match (name.naming, self.volume_naming()) {
-                (VolumeNaming::Old, _) => return volume_name::old_style(path, own + index),
-                (VolumeNaming::Part, VolumeNaming::Part) => {
-                    return volume_name::part_style(path, own + index, name.width)
-                }
-                // That part isn't a volume's.
-                (VolumeNaming::Part, VolumeNaming::Old) => {}
-            }
+        if index == 0 {
+            return Some(path.to_path_buf());
         }
-        // RAR numbers a set on from whatever number its first volume's name has.
-        let is_own = |named: &Path| named.as_os_str().eq_ignore_ascii_case(path);
-        let own = own.filter(|&own| self.volume_path(path, own).as_deref().is_some_and(is_own));
-        self.volume_path(path, own.unwrap_or(0) + index)
+        let name = volume_name::parse(path);
+        if let Some((volume_name::VolumeNaming::Old, Some(own @ 1..))) =
+            name.map(|name| (name.naming, name.index))
+        {
+            return volume_name::old_style(path, own + index);
+        }
+        if self.is_named_by_parts(path) {
+            return volume_name::count_on(path, index).or_else(|| self.volume_path(path, index));
+        }
+        // A part in an old-style name isn't the volume's.
+        volume_name::old_style(path, index)
+    }
+
+    fn is_named_by_parts(&self, path: &Path) -> bool {
+        // Only RAR 3.0 and later mark the first volume, and only they name volumes by part.
+        self.volume_naming() == volume_name::VolumeNaming::Part
+            && (self.family() == ArchiveFamily::Rar50Plus
+                || self.is_first_volume() == Some(true)
+                || self.starts_late(Some(path)))
+    }
+
+    /// The first volume of the set in which this, at `path`, is a later one, if it can be reached.
+    #[doc(hidden)]
+    pub fn first_volume_from(&self, path: &Path) -> Option<std::path::PathBuf> {
+        volume_name::find_first(path).or_else(|| {
+            let counted = self.may_be_counted_back(path);
+            counted.then(|| volume_name::find_first_counted(path))?
+        })
+    }
+
+    /// [`Self::first_volume_from`], going by the names of the files beside it.
+    #[doc(hidden)]
+    pub fn first_volume_among(
+        &self,
+        path: &Path,
+        files: &[std::ffi::OsString],
+    ) -> Option<std::path::PathBuf> {
+        volume_name::find_first_among(path, files.iter().cloned()).or_else(|| {
+            let counted = self.may_be_counted_back(path);
+            counted.then(|| volume_name::find_first_counted_among(path, files))?
+        })
+    }
+
+    fn may_be_counted_back(&self, path: &Path) -> bool {
+        self.is_named_by_parts(path) && self.starts_late(Some(path))
     }
 
     /// Returns the byte offset where the RAR archive begins after any SFX stub.

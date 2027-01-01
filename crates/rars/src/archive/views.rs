@@ -7,6 +7,7 @@ use crate::read_session::close_file;
 use crate::volume_extract::CutStart;
 use crate::{drop_leading_fragment, Error, ExtractedEntryMeta, ExtractedLink, ParsedFile, Result};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // Shared with the bindings and the CLI; not part of the supported archive API.
@@ -75,6 +76,12 @@ impl<'a> Archive<'a> {
                 self.set.walk(read, Some(later), None, open, links, None)
             })
         })
+    }
+
+    /// The first volume of the set in which this, at `path`, is a later one, if it can be reached.
+    #[doc(hidden)]
+    pub fn first_volume_from(&self, path: &Path) -> Option<PathBuf> {
+        self.set.start_volume.first_volume_from(path)
     }
 
     #[doc(hidden)]
