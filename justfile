@@ -6,15 +6,16 @@
 # Tests build with the fast-test profile (Cargo.toml) and run every binary at
 # once under cargo-nextest when it is installed, one binary after another under
 # cargo test when it is not; `cargo install cargo-nextest --locked` to get it.
-# Neither runs doctests here, so they follow.
+# Neither runs doctests here, so they follow. Clippy checks the benches, and only
+# the release gate runs them.
 check:
     cargo fmt --all -- --check
     cargo fmt --manifest-path scripts/reader-consumer/Cargo.toml -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     if cargo nextest --version >/dev/null 2>&1; then \
-        cargo nextest run --workspace --all-targets --locked --cargo-profile fast-test; \
+        cargo nextest run --workspace --locked --cargo-profile fast-test; \
     else \
-        cargo test --workspace --all-targets --locked --profile fast-test; \
+        cargo test --workspace --lib --bins --tests --locked --profile fast-test; \
     fi
     cargo test --workspace --locked --profile fast-test --doc
 
