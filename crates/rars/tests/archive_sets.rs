@@ -277,7 +277,34 @@ fn read_each(archive: &Archive<'_>) -> Vec<Member> {
         .collect()
 }
 
+// With the set's first volumes there, and the one at `there` missing.
+fn assert_short(archive: &Archive<'_>, set: &Set, there: usize, case: &str) {
+    let (whole, cut) = set.within(0..there);
+    let case = format!("{case}, {there} there");
+    assert_eq!(
+        listed(archive),
+        names(&[&whole[..], &cut].concat()),
+        "{case}"
+    );
+    assert_eq!(archive.incomplete_members().unwrap(), [], "{case}");
+    // RAR 1.3 to 2.0 headers don't say that a set goes on between members.
+    let last = ArchiveReader::read(&set.volumes[there - 1]).unwrap();
+    let known = last.has_next_volume() == Some(true) || !cut.is_empty();
+    let missing = archive.missing_volume().unwrap();
+    assert_eq!(missing, known.then_some(there), "{case}");
+    for member in archive.members().unwrap() {
+        let goes_on = member.index() >= whole.len();
+        assert_eq!(member.meta.is_split_after, goes_on, "{case}");
+        let read = archive.read(member);
+        match goes_on {
+            true => assert!(is_missing(read), "{case}"),
+            false => assert!(read.unwrap() == whole[member.index()].1, "{case}"),
+        }
+    }
+}
+
 fn assert_whole(archive: &Archive<'_>, set: &Set, case: &str) {
+    assert_eq!(archive.missing_volume().unwrap(), None, "{case}");
     assert_eq!(listed(archive), names(&set.members), "{case}");
     assert_eq!(archive.incomplete_members().unwrap(), [], "{case}");
     for (member, span) in archive.members().unwrap().iter().zip(&set.spans) {
@@ -353,17 +380,49 @@ fn a_set_is_found_by_name_from_any_of_its_volumes() {
 }
 
 #[test]
-fn opening_waits_for_no_later_volume_and_a_failed_look_is_not_remembered() {
+fn a_set_lists_the_volumes_that_have_turned_up_so_far() {
     for set in plain_sets() {
         let dir = scratch::case("archive-late-volumes");
         let paths = set.write(&dir, 0..1);
         let archive = Archive::open(&paths[0]).unwrap();
-        assert!(is_missing(archive.members()), "{}", set.label);
         assert!(is_missing(archive.test()), "{}", set.label);
+        let mut early = Vec::new();
+        for there in 1..set.volumes.len() {
+            set.write(&dir, there - 1..there);
+            assert_short(&archive, &set, there, &set.label);
+            early.push(archive.members().unwrap());
+        }
 
-        set.write(&dir, 1..set.volumes.len());
+        set.write(&dir, 0..set.volumes.len());
         assert_whole(&archive, &set, &set.label);
+        // Members of a short list are still the archive's own.
+        for member in early.into_iter().flatten() {
+            let data = archive.read(member).unwrap();
+            assert!(data == set.members[member.index()].1, "{}", set.label);
+        }
     }
+}
+
+#[test]
+fn a_last_volume_whose_member_goes_on_is_listed_once() {
+    let set = set(ArchiveVersion::Rar50, true, false);
+    let mut damaged = set.volumes[0].clone();
+    // The end block: CRC32, size, type, flags, and whether another volume follows.
+    let end = damaged.len() - 8;
+    assert_eq!(damaged[end + 4..], [3, 5, 0, 1]);
+    damaged[end + 7] = 0;
+    let crc = rars::crc32::crc32(&damaged[end + 4..]);
+    damaged[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+    let dir = scratch::case("archive-last-goes-on");
+    let paths = set.write(&dir, 1..set.volumes.len());
+    std::fs::write(&paths[0], damaged).unwrap();
+
+    let archive = Archive::open(&paths[0]).unwrap();
+    let members = archive.members().unwrap();
+    assert!(members.last().unwrap().meta.is_split_after);
+    assert_eq!(archive.missing_volume().unwrap(), Some(1));
+    assert!(is_missing(archive.test()));
+    assert!(std::ptr::eq(members, archive.members().unwrap()));
 }
 
 #[test]
@@ -488,12 +547,13 @@ fn volumes_found_by_the_caller_are_asked_for_when_needed_and_kept() {
         let opened = Archive::open(&set.volumes[..2]).unwrap();
         let archive = opened.with_volumes(find);
         assert_eq!(*asked.lock().unwrap(), [], "{case}");
-        assert!(is_missing(archive.members()), "{case}");
+        assert_short(&archive, set, 1, case);
+        asked.lock().unwrap().clear();
         there.store(set.volumes.len(), Ordering::SeqCst);
         assert_whole(&archive, set, case);
 
         let mut asked = asked.lock().unwrap().clone();
-        assert_eq!(asked.remove(0), 1, "{case}");
+        asked.dedup();
         let past = asked.last() == Some(&set.volumes.len());
         let last = ArchiveReader::read(set.volumes.last().unwrap()).unwrap();
         assert_eq!(past, last.has_next_volume().is_none(), "{case}");
@@ -611,6 +671,7 @@ fn a_set_that_breaks_off_between_members_is_still_cut_short() {
         let set = set_with_a_clean_break(version);
         let first = Archive::open(set.volumes[0].clone()).unwrap();
         assert_eq!(listed(&first), names(&set.members[..1]), "{version:?}");
+        assert_eq!(first.missing_volume().unwrap(), Some(1), "{version:?}");
         let mut sink = Collect::default();
         assert!(is_missing(first.extract_to(&mut sink)), "{version:?}");
         assert_eq!(sink.verified(), set.members[..1], "{version:?}");
@@ -620,13 +681,14 @@ fn a_set_that_breaks_off_between_members_is_still_cut_short() {
             is_missing(salvage.test()),
             "the start is settled at opening"
         );
-        for options in [
-            ReadOptions::new().salvage(true),
-            ReadOptions::new().start(VolumeStart::OnlyThis),
+        for (options, missing) in [
+            (ReadOptions::new().salvage(true), Some(1)),
+            (ReadOptions::new().start(VolumeStart::OnlyThis), None),
         ] {
             let archive = Archive::open_with_options(set.volumes[0].clone(), options).unwrap();
             assert_eq!(extracted(&archive).unwrap(), set.members[..1]);
             archive.test().unwrap();
+            assert_eq!(archive.missing_volume().unwrap(), missing);
         }
     }
 }
@@ -680,9 +742,12 @@ fn a_missing_last_volume_fails_after_the_members_before_it() {
         let given = Archive::open(&set.volumes[..there]).unwrap();
         for (archive, how) in [(&found, "found"), (&given, "given")] {
             let case = format!("{} {how}", set.label);
-            assert!(is_missing(archive.members()), "{case}");
-            assert!(is_missing(archive.incomplete_members()), "{case}");
+            assert_short(archive, set, there, &case);
             assert!(is_missing(archive.test()), "{case}");
+            let last = ArchiveReader::read(&set.volumes[there - 1]).unwrap();
+            if last.has_next_volume() == Some(true) {
+                assert!(is_missing(archive.parsed_volumes()), "{case}");
+            }
         }
         let first = Archive::open(set.volumes[0].clone()).unwrap();
         let arriving = first.arriving(later(&set.volumes[..there]));
@@ -721,6 +786,7 @@ fn a_salvaged_set_that_ends_early_reads_the_members_it_has_whole() {
             assert_eq!(read_each(&archive), whole, "{case}");
             assert_eq!(extracted(&archive).unwrap(), whole, "{case}");
             archive.test().unwrap();
+            assert_eq!(archive.parsed_volumes().unwrap().len(), there, "{case}");
         }
     }
 }
@@ -979,8 +1045,11 @@ fn a_member_left_out_still_needs_the_volumes_it_goes_on_into() {
             let found = Archive::open_with_options(&paths[1], here.clone()).unwrap();
             let given = Archive::open_with_options(&set.volumes[1..3], here.clone()).unwrap();
             for archive in [&found, &given] {
-                assert!(is_missing(archive.members()), "{case}");
-                assert!(is_missing(archive.incomplete_members()), "{case}");
+                assert_eq!(listed(archive), Vec::<Vec<u8>>::new(), "{case}");
+                let left_out = archive.incomplete_members().unwrap();
+                assert_eq!(left_out.len(), 1, "{case}");
+                assert_eq!(left_out[0].missing, MissingPart::Both, "{case}");
+                assert_eq!(archive.missing_volume().unwrap(), Some(2), "{case}");
                 assert!(is_missing(archive.parsed_volumes()), "{case}");
                 let error = archive.test().unwrap_err();
                 assert_eq!(*error.root_cause(), Error::MissingVolume, "{case}");

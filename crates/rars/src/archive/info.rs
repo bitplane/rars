@@ -48,13 +48,13 @@ impl Archive<'_> {
     }
 
     /// Where the first file that ends early does, with the index of its
-    /// volume. Reads the headers of the whole set, as [`Self::members`] does.
+    /// volume. Reads the headers that [`Self::members`] does.
     ///
     /// A file cut inside a member can only be opened with
     /// [`ReadOptions::salvage`](crate::ReadOptions::salvage) or an
     /// [error handler](crate::ReadOptions::on_member_error).
     pub fn truncation(&self) -> Result<Option<(usize, Truncation)>> {
-        let volumes = self.set.headers(self.options.as_read())?;
+        let (volumes, _) = self.set.volumes_there(self.options.as_read())?;
         let mut cut = volumes.iter().enumerate().filter_map(|(index, volume)| {
             let truncation = volume.truncation()?;
             Some((index, truncation.clone()))
@@ -63,10 +63,10 @@ impl Archive<'_> {
     }
 
     /// The damaged headers that [`ReadOptions::salvage`](crate::ReadOptions::salvage)
-    /// read past, each with the index of its volume. Reads the headers of the
-    /// whole set, as [`Self::members`] does.
+    /// read past, each with the index of its volume. Reads the headers that
+    /// [`Self::members`] does.
     pub fn header_damage(&self) -> Result<Vec<(usize, HeaderDamage)>> {
-        let volumes = self.set.headers(self.options.as_read())?;
+        let (volumes, _) = self.set.volumes_there(self.options.as_read())?;
         let damage = volumes.iter().enumerate().flat_map(|(index, volume)| {
             let damage = volume.header_damage().iter();
             damage.map(move |damage| (index, damage.clone()))

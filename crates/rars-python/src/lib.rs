@@ -1266,9 +1266,9 @@ struct RarFile {
     given: Option<VolumePaths>,
     /// The first volume alone, so that what it answers doesn't wait for others to arrive.
     first: Archive<'static>,
-    first_listing: SetListing,
-    /// The whole set, listed the first time a call needs a member past the first volume.
-    whole: OnceLock<SetListing>,
+    first_listing: Arc<SetListing>,
+    /// The set, listed the first time a call needs a member past the first volume.
+    listed: Mutex<Option<Arc<SetListing>>>,
     password: Option<Vec<u8>>,
     /// The opening options, which listing later volumes reads with too.
     options: Option<ReadOptions>,
@@ -1284,6 +1284,8 @@ struct RarFile {
 struct SetListing {
     infos: Vec<RarInfo>,
     names: OnceLock<MemberNames>,
+    /// The volume it stops short of.
+    missing: Option<usize>,
 }
 
 impl SetListing {
@@ -1291,6 +1293,7 @@ impl SetListing {
         members: &[ArchiveMember],
         encoding: Option<LegacyNameEncoding>,
         identity: &Arc<()>,
+        missing: Option<usize>,
     ) -> rars_rs::Result<Self> {
         let info = |member: &ArchiveMember| {
             let name = member.decoded_name(encoding)?;
@@ -1301,6 +1304,7 @@ impl SetListing {
         Ok(Self {
             infos: members.iter().map(info).collect::<rars_rs::Result<_>>()?,
             names: OnceLock::new(),
+            missing,
         })
     }
 }
@@ -1474,7 +1478,7 @@ impl RarFile {
     fn getinfo(&self, py: Python<'_>, member: &Bound<'_, PyAny>) -> PyResult<RarInfo> {
         self.check_open()?;
         let index = self.resolve_index(py, member)?;
-        Ok(self.info_at(py, index)?.clone())
+        self.info_at(py, index)
     }
 
     /// `volumes` works as in `extractall`, for a member that continues into later volumes.
@@ -1793,6 +1797,14 @@ impl RarFile {
         incomplete.iter().map(named).collect()
     }
 
+    /// The volume that `infolist()` stops short of, counting the first one read as 0, or None.
+    #[getter]
+    fn missing_volume(&self, py: Python<'_>) -> PyResult<Option<usize>> {
+        self.check_open()?;
+        py.detach(|| self.set.missing_volume())
+            .map_err(|error| self.raise(py, error, self.given.as_ref()))
+    }
+
     /// The damaged headers `salvage=True` read past, in file order. Always
     /// empty without salvage, which refuses such an archive instead.
     #[getter]
@@ -2006,13 +2018,14 @@ impl RarFile {
     }
 
     /// A first-volume member never waits for later volumes; its split sizes are whole once the set is listed.
-    fn info_at(&self, py: Python<'_>, index: usize) -> PyResult<&RarInfo> {
-        let listing = match self.whole.get() {
-            Some(whole) => whole,
-            None if index < self.first_listing.infos.len() => &self.first_listing,
+    fn info_at(&self, py: Python<'_>, index: usize) -> PyResult<RarInfo> {
+        let listed = lock(&self.listed).clone();
+        let listing = match listed.filter(|listing| index < listing.infos.len()) {
+            Some(listing) => listing,
+            None if index < self.first_listing.infos.len() => Arc::clone(&self.first_listing),
             None => self.listing(py)?,
         };
-        Ok(&listing.infos[index])
+        Ok(listing.infos[index].clone())
     }
 
     /// A call's own `options` replace the ones the archive was opened with, whole.
@@ -2178,17 +2191,27 @@ impl RarFile {
     }
 
     /// Lists the set only when asked, so opening never waits for volumes that may still be arriving.
-    fn listing(&self, py: Python<'_>) -> PyResult<&SetListing> {
+    fn listing(&self, py: Python<'_>) -> PyResult<Arc<SetListing>> {
         if !self.lists_later_volumes() {
-            return Ok(&self.first_listing);
+            return Ok(Arc::clone(&self.first_listing));
         }
-        if let Some(whole) = self.whole.get() {
-            return Ok(whole);
+        let listed = lock(&self.listed).clone();
+        if let Some(whole) = listed.as_ref().filter(|listed| listed.missing.is_none()) {
+            return Ok(Arc::clone(whole));
         }
-        let whole = py
-            .detach(|| SetListing::new(self.set.members()?, self.encoding, &self.identity))
+        let listing = py
+            .detach(|| {
+                let missing = self.set.missing_volume()?;
+                // Until the volume it lacks turns up, it is the same list.
+                if let Some(same) = listed.filter(|listed| listed.missing == missing) {
+                    return Ok(same);
+                }
+                let members = self.set.members()?;
+                SetListing::new(members, self.encoding, &self.identity, missing).map(Arc::new)
+            })
             .map_err(|error| self.raise(py, error, self.given.as_ref()))?;
-        Ok(self.whole.get_or_init(|| whole))
+        *lock(&self.listed) = Some(Arc::clone(&listing));
+        Ok(listing)
     }
 
     /// The files a rewrite reads, the first volume leading.
@@ -2235,7 +2258,7 @@ impl RarFile {
         for &index in indices {
             let info = self.info_at(py, index)?;
             if !info.has_payload {
-                return Err(no_payload(info));
+                return Err(no_payload(&info));
             }
         }
         let members = indices
@@ -2330,8 +2353,8 @@ impl RarFile {
             return Ok(index);
         }
         let listing = self.listing(py)?;
-        if !std::ptr::eq(listing, &self.first_listing) {
-            if let Some(index) = self.find(listing, member)? {
+        if !Arc::ptr_eq(&listing, &self.first_listing) {
+            if let Some(index) = self.find(&listing, member)? {
                 return Ok(index);
             }
         }
@@ -2339,7 +2362,7 @@ impl RarFile {
             Ok(text) => text,
             Err(_) => String::from_utf8_lossy(&member_name_bytes(member)?).into_owned(),
         };
-        Err(self.not_found(name))
+        Err(self.not_found(name, &listing))
     }
 
     fn find(&self, listing: &SetListing, member: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
@@ -2374,8 +2397,8 @@ impl RarFile {
     }
 
     /// A set listed from one volume alone can't find members that start later.
-    fn not_found(&self, name: String) -> PyErr {
-        if !self.start_volume().is_volume() || self.whole.get().is_some() {
+    fn not_found(&self, name: String, listing: &SetListing) -> PyErr {
+        if !self.start_volume().is_volume() {
             return PyKeyError::new_err(name);
         }
         if self.start == VolumeStart::OnlyThis {
@@ -2383,8 +2406,14 @@ impl RarFile {
                 "{name} is not in this volume, and start=\"only_this\" reads no other"
             ));
         }
-        if self.has_path() || self.given.is_some() {
-            return PyKeyError::new_err(name);
+        if self.lists_later_volumes() {
+            return PyKeyError::new_err(match listing.missing {
+                Some(missing) => format!(
+                    "{name} is not in the volumes there are, and volume {} is missing",
+                    missing + 1
+                ),
+                None => name,
+            });
         }
         PyKeyError::new_err(format!(
             "{name} is not in the volume given; an archive opened from bytes or a file object lists its later volumes only when given them as volumes="
@@ -2441,7 +2470,7 @@ impl RarFile {
         let members = described.members().map_err(raise)?;
         let in_first = members.partition_point(|member| member.volume_index() == 0);
         let first_listing =
-            SetListing::new(&members[..in_first], encoding, &identity).map_err(map_error)?;
+            SetListing::new(&members[..in_first], encoding, &identity, None).map_err(map_error)?;
 
         // Later calls have the opening options, but not its cancellation.
         let mut options = settings.map(ReadOptions::policies);
@@ -2456,8 +2485,8 @@ impl RarFile {
             set: set.with(|_| read.clone()),
             first: first.with(|_| read),
             given,
-            first_listing,
-            whole: OnceLock::new(),
+            first_listing: Arc::new(first_listing),
+            listed: Mutex::default(),
             password,
             options,
             start,

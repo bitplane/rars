@@ -154,12 +154,14 @@ impl<'a> Archive<'a> {
         }
     }
 
-    /// Every member, in archive order. One split across volumes is listed once.
+    /// Every member of the volumes there are, in archive order. One split
+    /// across volumes is listed once.
     ///
-    /// Fails with [`Error::MissingVolume`] when a volume of the set isn't
-    /// there. [`ReadOptions::salvage`] lists what there is instead, and so
-    /// does [`VolumeStart::OnlyThis`]. A volume opened from bytes or a reader
-    /// has no name to find others by, so it lists only its own members.
+    /// When a later volume isn't there the list ends before it, and
+    /// [`Self::missing_volume`] says so. A member that goes on into that volume
+    /// is listed, and reading it fails with [`Error::MissingVolume`]. Once the
+    /// volume is there, this lists its members too. A volume opened from bytes
+    /// or a reader has no name to find others by.
     pub fn members(&self) -> Result<&[ArchiveMember]> {
         Ok(&self.listing()?.members)
     }
@@ -174,6 +176,16 @@ impl<'a> Archive<'a> {
     /// them isn't read: with [`ReadOptions::salvage`] or [`VolumeStart::Here`].
     pub fn incomplete_members(&self) -> Result<&[IncompleteMember]> {
         Ok(&self.listing()?.incomplete)
+    }
+
+    /// The volume that [`Self::members`] stops short of, counting the one the
+    /// set is read from as 0. `None` when the set is whole, or is read with
+    /// [`VolumeStart::OnlyThis`].
+    ///
+    /// RAR 1.3 to 2.0 volumes don't record that another follows, so there only
+    /// a member that goes on into it tells.
+    pub fn missing_volume(&self) -> Result<Option<usize>> {
+        Ok(self.listing()?.missing)
     }
 
     fn listing(&self) -> Result<&Listing> {
@@ -398,8 +410,13 @@ impl<'a> Archive<'a> {
         let Some(progress) = self.options.progress else {
             return read(options);
         };
-        // One that can't be listed is read as far as it goes, with no totals.
-        let listed = (!arriving).then(|| self.members().ok()).flatten();
+        // A set that can't be listed, or not whole, is read as far as it goes, with no totals.
+        let listing = (!arriving).then(|| self.listing().ok()).flatten();
+        let listed = listing.map(|listing| listing.members.as_slice());
+        let listed = listed.filter(|members| {
+            let wanted = wanted.is_some_and(|wanted| wanted.iter().all(|&at| at < members.len()));
+            wanted || options.salvage || listing.is_some_and(|listing| listing.missing.is_none())
+        });
         let (solid, is_set) = (self.set.solid, self.set.is_set());
         let tracker = ReadTracker::start(progress, listed, wanted, solid, is_set);
         let result = read(options.tracked_by(&tracker))?;

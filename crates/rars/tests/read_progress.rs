@@ -355,6 +355,26 @@ fn a_set_with_a_volume_missing_has_no_totals_and_does_not_finish() {
 }
 
 #[test]
+fn members_listed_from_a_set_with_a_volume_missing_have_totals() {
+    let set = set(ArchiveVersion::Rar50, true, false);
+    let dir = scratch::case("progress-short");
+    let paths = set.write(&dir, 0..set.volumes.len() - 1);
+    let archive = Archive::open(&paths[0]).unwrap();
+    let listed = archive.members().unwrap();
+    let (read, seen) = watched(&archive, |archive| archive.read(&listed[0]));
+    assert!(read.unwrap() == set.members[0].1);
+    let size = set.members[0].1.len() as u64;
+    assert_eq!(seen.totals, Some((Some(size), Some(1))));
+    assert_eq!((seen.completed, seen.ended), (size, true));
+
+    let (past, seen) = watched(&archive, |archive| {
+        archive.extract_members_to(&[0, listed.len()], keep_all)
+    });
+    assert_eq!(*past.unwrap_err().root_cause(), Error::MissingVolume);
+    assert_eq!(seen.totals, Some((None, None)));
+}
+
+#[test]
 fn a_member_gone_past_has_failed_and_one_turned_down_is_skipped() {
     let dir = scratch::case("progress-failed");
     let four: [(&[u8], &[u8]); 4] = [

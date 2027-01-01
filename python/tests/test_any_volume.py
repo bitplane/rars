@@ -167,10 +167,12 @@ def test_here_needs_the_volumes_the_member_left_out_goes_on_into(tmp_path, versi
     paths[3].unlink()
     archive = rars.RarFile(paths[1], start="here")
     assert not archive.closed
+    assert archive.namelist() == []
+    left_out = [(member.filename, member.missing) for member in archive.incomplete_members]
+    assert left_out == [("large.bin", rars.MissingPart.BOTH)]
+    assert archive.missing_volume == 2
     for call in [
         archive.testrar,
-        archive.namelist,
-        lambda: archive.incomplete_members,
         lambda: archive.extractall(tmp_path / "out"),
         lambda: rars.RarBuilder.from_archive(archive, preserve=False),
     ]:

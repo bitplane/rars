@@ -517,7 +517,9 @@ class RarFile:
     def legacy_name_encoding(self) -> str | None:
         """The resolved source encoding for legacy filenames."""
     def namelist(self) -> list[str]: ...
-    def infolist(self) -> list[RarInfo]: ...
+    def infolist(self) -> list[RarInfo]:
+        """Every member of the volumes there are, one split across volumes once. When a later
+        volume isn't there the list ends before it, as `missing_volume` tells, until it is."""
     def getinfo(self, member: _Member) -> RarInfo: ...
     def read(
         self,
@@ -637,10 +639,14 @@ class RarFile:
         """Where the file ends early, or None. With `salvage=True`, the first volume read that does."""
     @property
     def incomplete_members(self) -> list[IncompleteMember]:
-        """The split members `salvage=True` or `start="here"` left out of a volume set.
+        """The split members `salvage=True` or `start="here"` left out of a volume set."""
+    @property
+    def missing_volume(self) -> int | None:
+        """The volume `infolist()` stops short of because it isn't there, counting the first one
+        read as 0. None when the set is whole, or opened with `start="only_this"`.
 
-        With `"here"`, raises `MissingVolume` if the one that began earlier goes on into a volume
-        that is missing."""
+        RAR 1.3 to 2.0 volumes don't record that another follows, so there only a member that
+        goes on into it tells."""
     @property
     def header_damage(self) -> list[HeaderDamage]:
         """The damaged headers `salvage=True` read past, in file order; empty without it."""
