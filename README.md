@@ -26,6 +26,7 @@ too. Other than that it's in pretty good shape.
 
 ```sh
 cargo install rars-cli       # the CLI
+winget install bitplane.rars # the CLI, on Windows
 cargo add rars               # the Rust library
 pip install rars             # Python
 npm install @bitplane/rars   # JavaScript, as WebAssembly for Node or the browser
