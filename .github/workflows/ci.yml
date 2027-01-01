@@ -95,8 +95,6 @@ jobs:
       # tests skip unavailable tools; the release gate requires them.
       # Pull requests skip the slow tests listed in .config/nextest.toml unless
       # labelled `full-tests`; pushes to master run every test.
-      # Jobs that build with one core or run few tests use the dev profile,
-      # which is quicker for them.
       - name: Tests
         env:
           NEXTEST_PROFILE: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-tests') && 'pr' || 'default' }}
@@ -247,12 +245,20 @@ jobs:
           ./scripts/build-npm.sh
           node scripts/test-npm-package.js
 
-  native-cli:
-    name: Native CLI (windows-latest)
+  # A job each, as building the library's tests takes longer than running both.
+  native-windows:
+    name: Native ${{ matrix.tests }} (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tests: CLI
+            args: -p rars-cli
+          - tests: mapped extraction
+            args: -p rars --lib -- mapped_extraction
     env:
-      RUST_TEST_THREADS: 2
       RAYON_NUM_THREADS: 2
     steps:
       - uses: actions/checkout@v7
@@ -262,10 +268,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Test the CLI on the native filesystem
-        run: cargo test -p rars-cli --locked
-      - name: Test mapped extraction on the native filesystem
-        run: cargo test -p rars --lib --locked -- mapped_extraction
+          key: ${{ matrix.tests }}
+      - name: Test on the native filesystem
+        run: cargo test --locked --profile fast-test ${{ matrix.args }}
 
   arm-linux:
     name: ARM Linux
@@ -285,9 +290,9 @@ jobs:
       # The NEON kernels, and AES-CBC, which decrypts in another order than on x86.
       - name: Test the library's ARM code
         run: |
-          cargo test -p rars --lib --locked -- simd:: blake2sp crypto::
+          cargo test -p rars --lib --locked --profile fast-test -- simd:: blake2sp crypto::
       - name: Test the CLI
-        run: cargo test -p rars-cli --locked
+        run: cargo test -p rars-cli --locked --profile fast-test
 
   reader-features:
     name: Independent reader feature matrix
