@@ -185,6 +185,47 @@ def test_without_a_header_check_value_the_main_header_decides():
     assert check.archive is None
 
 
+@pytest.mark.parametrize("as_path", [False, True])
+def test_without_a_header_check_value_no_wrong_candidate_ends_the_check(tmp_path, as_path):
+    builder = rars.RarBuilder(version="rar50", level=0, password="right", encrypt_headers=True)
+    builder.add_bytes(bytes(200_000), "large.bin")
+    source = zero_header_check_value(builder.to_bytes())
+    if as_path:
+        path = tmp_path / "large.rar"
+        path.write_bytes(source)
+        source = path
+    # A wrong key makes up a header size, often longer than what was read.
+    wrong = [f"wrong{number}" for number in range(40)]
+    check = rars.check_password(source, [*wrong, "right"])
+    assert check.correct == "right"
+    assert check.undetermined == []
+    assert check.archive.namelist() == ["large.bin"]
+
+
+def test_a_volume_cut_in_an_encrypted_main_header_fits_no_candidate():
+    data = zero_header_check_value(encrypted("rar50", encrypt_headers=True))
+    main_header = 13 + data[12]
+    for allow_truncated in [False, True]:
+        check = rars.check_password(data[: main_header + 24], ["wrong", "right"], allow_truncated=allow_truncated)
+        assert check.correct is None
+        assert check.undetermined == []
+        assert check.archive is None
+
+
+@pytest.mark.parametrize("format", ["rar29", "rar50"])
+def test_a_header_limit_stops_the_right_candidate_but_no_wrong_one(format):
+    builder = rars.RarBuilder(version=format, level=0, password="right", encrypt_headers=True)
+    builder.add_bytes(bytes(200_000), "large.bin")
+    data = builder.to_bytes()
+    if format == "rar50":
+        data = zero_header_check_value(data)
+    candidates = [*(f"wrong{number}" for number in range(40)), "right"]
+    options = rars.ReadOptions(max_header_bytes=500)
+    assert rars.check_password(data, candidates, options=options).correct == "right"
+    with pytest.raises(rars.LimitExceeded):
+        rars.check_password(data, candidates, options=rars.ReadOptions(max_header_bytes=60))
+
+
 def split_volumes(tmp_path, format, *, encrypt_headers=False, password="right"):
     builder = rars.RarBuilder(
         version=format, level=0, volume_size=8192, password=password, encrypt_headers=encrypt_headers

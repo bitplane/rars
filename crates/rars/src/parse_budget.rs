@@ -20,6 +20,15 @@ impl ParseBudget {
         }
     }
 
+    /// For trying a key on a header already in memory: a wrong one makes up its size, which
+    /// would pass for a limit reached. Opening with the right one keeps to the limit.
+    pub(crate) fn for_key_trial(options: ArchiveReadOptions<'_>) -> Self {
+        Self {
+            byte_limit: None,
+            ..Self::new(options)
+        }
+    }
+
     pub(crate) fn is_limited(&self) -> bool {
         self.count_limit.is_some() || self.byte_limit.is_some()
     }

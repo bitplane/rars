@@ -2633,10 +2633,8 @@ pub(crate) fn leading_files(
     Ok(files)
 }
 
-/// `at_volume_end` says a short main header is garbage from a wrong key, not a cut-off read.
 pub(crate) fn header_password_matches(
     input: &[u8],
-    at_volume_end: bool,
     sfx_offset: usize,
     encryption: &HeaderEncryption,
     password: &[u8],
@@ -2651,7 +2649,7 @@ pub(crate) fn header_password_matches(
     }
     #[cfg(not(feature = "encryption"))]
     {
-        let _ = (input, at_volume_end, sfx_offset, options);
+        let _ = (input, sfx_offset, options);
         Err(Error::FeatureDisabled {
             feature: "encryption",
         })
@@ -2660,8 +2658,9 @@ pub(crate) fn header_password_matches(
     {
         // With no check value, the main header's CRC is the only evidence. A
         // damaged main header reads as a wrong password: one CRC can't tell them apart.
+        // A header longer than `input` does too: wrong keys often give one, a real one is far shorter.
         let keys = key_cache.rar50(password, record.salt, record.kdf_count)?;
-        let mut budget = crate::parse_budget::ParseBudget::new(options);
+        let mut budget = crate::parse_budget::ParseBudget::for_key_trial(options);
         match parse_block_header_bytes(
             input,
             encryption.main_offset,
@@ -2670,7 +2669,6 @@ pub(crate) fn header_password_matches(
             &mut budget,
         ) {
             Ok(_) => Ok(true),
-            Err(Error::TooShort) if !at_volume_end => Err(Error::TooShort),
             Err(
                 Error::TooShort
                 | Error::InvalidHeader(_)
@@ -6554,6 +6552,39 @@ mod end_header_tests {
 #[cfg(all(test, feature = "encryption", feature = "write"))]
 mod open_key_tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_key_giving_a_header_longer_than_was_read_is_a_wrong_password() {
+        let record = ArchiveEncryptionRecord {
+            kdf_count: 0,
+            salt: [7; 16],
+            check_value: None,
+        };
+        let encryption = HeaderEncryption {
+            record,
+            main_offset: 0,
+        };
+        let mut main = [0; 16];
+        main[4..8].copy_from_slice(&[3, 1, 0, 0]);
+        let crc = crate::crc32::crc32(&main[4..8]);
+        main[..4].copy_from_slice(&crc.to_le_bytes());
+        let keys = Rar50Keys::derive(b"right", [7; 16], 0).unwrap();
+        Rar50Cipher::new(keys.key, [0; 16])
+            .encrypt_in_place(&mut main)
+            .unwrap();
+        let mut input = vec![0; crate::password_check::HEADER_PREFIX_LEN];
+        input[16..32].copy_from_slice(&main);
+
+        let matches = |password: &[u8]| {
+            let options = crate::ArchiveReadOptions::new().with_max_header_bytes(100);
+            let cache = KeyCache::default();
+            header_password_matches(&input, 0, &encryption, password, &cache, options)
+        };
+        assert_eq!(matches(b"right"), Ok(true));
+        for wrong in 0..64 {
+            assert_eq!(matches(&[wrong]), Ok(false), "{wrong}");
+        }
+    }
 
     // One write per member, spliced together, so every member keeps its own salt.
     fn encrypted(password: &[u8], names: &[&str]) -> Vec<u8> {

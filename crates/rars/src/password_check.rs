@@ -36,7 +36,6 @@ enum Evidence {
     Rar50Files(Vec<rar50::PasswordCheckValue>),
     Rar50Headers {
         prefix: Vec<u8>,
-        at_volume_end: bool,
         sfx_offset: usize,
         encryption: rar50::HeaderEncryption,
     },
@@ -57,11 +56,10 @@ impl PasswordProbe {
         let (mut file, len, signature) = crate::open_archive_path(path, &options)?;
         let available = (len - signature.offset as u64).min(HEADER_PREFIX_LEN as u64) as usize;
         let prefix = crate::io_util::read_exact_at(&mut file, signature.offset, available)?;
-        let at_volume_end = signature.offset as u64 + available as u64 == len;
         Self::read(
             Source::Path(path.to_path_buf()),
             signature.family,
-            (prefix, at_volume_end),
+            prefix,
             signature.offset,
             options,
             allow_truncated,
@@ -78,7 +76,7 @@ impl PasswordProbe {
         let signature =
             find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
         let end = input.len().min(signature.offset + HEADER_PREFIX_LEN);
-        let prefix = (input[signature.offset..end].to_vec(), end == input.len());
+        let prefix = input[signature.offset..end].to_vec();
         Self::read(
             Source::Bytes(input),
             signature.family,
@@ -92,7 +90,7 @@ impl PasswordProbe {
     fn read(
         source: Source,
         family: ArchiveFamily,
-        (prefix, at_volume_end): (Vec<u8>, bool),
+        prefix: Vec<u8>,
         sfx_offset: usize,
         options: ArchiveReadOptions<'_>,
         allow_truncated: bool,
@@ -101,7 +99,6 @@ impl PasswordProbe {
             ArchiveFamily::Rar50Plus => rar50::header_encryption(&prefix, sfx_offset, options)?
                 .map(|encryption| Evidence::Rar50Headers {
                     prefix: prefix.clone(),
-                    at_volume_end,
                     sfx_offset,
                     encryption,
                 }),
@@ -170,12 +167,10 @@ impl PasswordProbe {
             }
             Evidence::Rar50Headers {
                 prefix,
-                at_volume_end,
                 sfx_offset,
                 encryption,
             } => rar50::header_password_matches(
                 prefix,
-                *at_volume_end,
                 *sfx_offset,
                 encryption,
                 password,

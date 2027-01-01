@@ -2875,7 +2875,7 @@ pub(crate) fn header_password_matches(
     key_cache: &KeyCache,
     options: crate::ArchiveReadOptions<'_>,
 ) -> Result<bool> {
-    let mut budget = crate::parse_budget::ParseBudget::new(options);
+    let mut budget = crate::parse_budget::ParseBudget::for_key_trial(options);
     match read_encrypted_header_at(
         &mut std::io::Cursor::new(input),
         input.len() as u64,
