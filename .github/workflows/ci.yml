@@ -245,10 +245,19 @@ jobs:
           ./scripts/build-npm.sh
           node scripts/test-npm-package.js
 
-  native-cli:
-    name: Native CLI (windows-latest)
+  # A job each, as building the library's tests takes longer than running both.
+  native-windows:
+    name: Native ${{ matrix.tests }} (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tests: CLI
+            args: -p rars-cli
+          - tests: mapped extraction
+            args: -p rars --lib -- mapped_extraction
     env:
       RAYON_NUM_THREADS: 2
     steps:
@@ -259,10 +268,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Test the CLI on the native filesystem
-        run: cargo test -p rars-cli --locked --profile fast-test
-      - name: Test mapped extraction on the native filesystem
-        run: cargo test -p rars --lib --locked --profile fast-test -- mapped_extraction
+          key: ${{ matrix.tests }}
+      - name: Test on the native filesystem
+        run: cargo test --locked --profile fast-test ${{ matrix.args }}
 
   arm-linux:
     name: ARM Linux
