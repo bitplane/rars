@@ -315,6 +315,8 @@ mod tests {
             assert!(healthy.data == *original && !healthy.report.end_record_rebuilt);
             // Only the archive from the builder keeps chunks after a cut into its record.
             assert_eq!(chunk < record.len(), index + 4 == archives.len());
+            // The pool mostly waits on archives this small.
+            let _cap = crate::parallel::ThreadCap::set(Some(1));
             for cut in 1..original.len() - record.start {
                 let context = format!("archive {index}, cut {cut}");
                 let len = original.len() - cut;
