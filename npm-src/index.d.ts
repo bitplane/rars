@@ -58,8 +58,24 @@ export interface ReadOptions extends OperationOptions {
   allowRar3VmPrograms?: boolean;
 }
 
-/** Options for `RarArchive.open()`: read options, the later calls' defaults, plus `salvage`. */
+/**
+ * Which volumes of a set `RarArchive.open()` reads.
+ *
+ * - `"set"`: the whole set. In Node, a path to a later volume goes back to the first, if that and
+ *   every volume between are beside it, and otherwise opens that volume.
+ * - `"here"`: from the volume given on, even when earlier ones are there. A member that began
+ *   before it is left out, and listed in `incompleteMembers`.
+ * - `"only_this"`: only the file given, so a list of volumes is refused. A member it holds part
+ *   of is listed, and fails with MISSING_VOLUME when read.
+ *
+ * In Node, the volumes after a path's are found by name until one is missing.
+ */
+export type VolumeStart = "set" | "here" | "only_this";
+
+/** Options for `RarArchive.open()`: read options, the later calls' defaults, plus the archive's own. */
 export interface OpenOptions extends ReadOptions {
+  /** "set" by default. */
+  start?: VolumeStart;
   /**
    * Read what survives of a damaged archive. Off by default, when damage fails the call.
    * Opening reads past damaged headers, listed in `headerDamage`, and lists a member the
@@ -122,7 +138,7 @@ export interface HeaderDamage {
   message: string;
 }
 
-/** A split member `salvage` left out of a volume set, as part of it is in a volume not given. */
+/** A split member left out of a volume set, as part of it is in a volume that isn't read. */
 export interface IncompleteMember {
   name: string;
   nameBytes: Uint8Array;
@@ -301,7 +317,7 @@ export class RarArchive {
   readonly truncation?: Truncation;
   /** The damaged headers `salvage` read past, in file order; always empty without it. */
   readonly headerDamage: readonly HeaderDamage[];
-  /** The split members `salvage` left out of a volume set, in archive order. */
+  /** The split members `salvage` or `start: "here"` left out of a volume set, in archive order. */
   readonly incompleteMembers: readonly IncompleteMember[];
   get(name: RarName): RarEntry | undefined;
   getAll(name: RarName): readonly RarEntry[];
@@ -367,7 +383,7 @@ export interface PasswordCheck<Archive = RarArchive> {
 export function checkPassword(
   input: RarInput,
   candidates: Iterable<string | Uint8Array>,
-  options?: OpenOptions & { allowTruncated?: boolean },
+  options?: Omit<OpenOptions, "start"> & { allowTruncated?: boolean },
 ): Promise<PasswordCheck>;
 export function repair(input: RarInput, options?: OperationOptions): Promise<RepairResult>;
 /**

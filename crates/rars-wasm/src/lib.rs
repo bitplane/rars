@@ -267,7 +267,7 @@ mod error_detail_tests {
 fn js_error(error: rars_rs::Error) -> JsValue {
     // Volume faults the caller fixes are not damage, so they get their own codes, as in Python.
     let code = match error.root_cause() {
-        rars_rs::Error::MissingVolume => "MISSING_VOLUME",
+        rars_rs::Error::MissingVolume | rars_rs::Error::SolidVolumesNotRead => "MISSING_VOLUME",
         rars_rs::Error::VolumeOutOfOrder => "VOLUME_ORDER",
         // Only salvage reports these, after the member's bytes were delivered.
         rars_rs::Error::MemberCutShort { .. } => "MEMBER_CUT_SHORT",
@@ -494,17 +494,60 @@ pub struct RarFile {
     detect_encoding: bool,
     /// Each member's first part: its volume, and its index within that volume.
     places: Vec<(usize, usize)>,
-    /// The split members `salvage` left out, as part of each is in a volume not given.
+    /// The split members `salvage` or `start` left out, as part of each is in a volume not read.
     incomplete: Vec<Incomplete>,
+    start: rars_rs::VolumeStart,
+    /// Whether the member `start` left out goes on past the first volume.
+    cut_goes_on: bool,
 }
 
-/// A split member a salvaged volume set leaves out.
+/// A split member left out of a volume set, as part of it is in a volume that isn't read.
 #[derive(Clone)]
 struct Incomplete {
     name: String,
     name_bytes: Vec<u8>,
     volume_index: usize,
     missing: &'static str,
+}
+
+/// Returns the member that began before `volumes`, and whether it goes on past the first of them.
+fn drop_cut_start(
+    volumes: &mut [rars_rs::ParsedFile],
+    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
+) -> rars_rs::Result<(Vec<Incomplete>, bool)> {
+    let first = volumes[0].members().next();
+    let Some(cut) = first.filter(|member| member.meta.is_split_before) else {
+        return Ok((Vec::new(), false));
+    };
+    let name = String::from_utf8_lossy(&cut.decoded_name(encoding)?).into_owned();
+    let goes_on = rars_rs::drop_leading_fragment(&mut volumes[0]);
+    let ends = !goes_on
+        || volumes[1..]
+            .iter_mut()
+            .any(|volume| !rars_rs::drop_leading_fragment(volume));
+    let cut = Incomplete {
+        name,
+        name_bytes: cut.meta.name,
+        volume_index: 0,
+        missing: if ends { "start" } else { "both" },
+    };
+    Ok((vec![cut], goes_on))
+}
+
+/// Returns the members left out, and whether the one that `start` cut goes on past the first volume.
+fn leave_out(
+    volumes: &mut [rars_rs::ParsedFile],
+    options: rars_rs::ArchiveReadOptions<'_>,
+    start: rars_rs::VolumeStart,
+    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
+) -> rars_rs::Result<(Vec<Incomplete>, bool)> {
+    if options.salvage {
+        return Ok((drop_incomplete(volumes, encoding)?, false));
+    }
+    match start {
+        rars_rs::VolumeStart::Here => drop_cut_start(volumes, encoding),
+        _ => Ok((Vec::new(), false)),
+    }
 }
 
 /// Under salvage, leaves out the members `volumes` hold only part of, so the rest read
@@ -563,11 +606,9 @@ impl RarFile {
             options.legacy_name_encoding
         };
         // A volume on its own reads as a lone archive once its split members are gone.
-        let incomplete = if options.salvage {
-            drop_incomplete(&mut archives, encoding).map_err(js_error)?
-        } else {
-            Vec::new()
-        };
+        let start = volume_start(&settings)?;
+        let (incomplete, cut_goes_on) =
+            leave_out(&mut archives, options, start, encoding).map_err(js_error)?;
         let infos = archives[0]
             .members()
             .map(|member| info_with_encoding(member, encoding))
@@ -582,6 +623,8 @@ impl RarFile {
             detect_encoding,
             places,
             incomplete,
+            start,
+            cut_goes_on,
         })
     }
 
@@ -619,11 +662,9 @@ impl RarFile {
             options.legacy_name_encoding
         };
         // A salvaged set may begin late or end early: what it holds only part of is left out.
-        let incomplete = if options.salvage {
-            drop_incomplete(&mut archives, encoding).map_err(js_error)?
-        } else {
-            Vec::new()
-        };
+        let start = volume_start(&settings)?;
+        let (incomplete, cut_goes_on) =
+            leave_out(&mut archives, options, start, encoding).map_err(js_error)?;
         // A member starts in the volume holding its first part.
         let places: Vec<(usize, usize)> = archives
             .iter()
@@ -656,6 +697,8 @@ impl RarFile {
             detect_encoding,
             places,
             incomplete,
+            start,
+            cut_goes_on,
         })
     }
 
@@ -818,6 +861,7 @@ impl RarFile {
         progress: Option<js_sys::Function>,
         member_error: Option<js_sys::Function>,
     ) -> Result<Vec<u8>, JsValue> {
+        self.refuse_cut_start(opt_bool(&settings, "salvage")?, |at| at == index)?;
         self.refuse_continued(&[index])?;
         let missing = || {
             binding_error(
@@ -864,6 +908,7 @@ impl RarFile {
         member_error: Option<js_sys::Function>,
     ) -> Result<js_sys::Array, JsValue> {
         let indices: Vec<usize> = indices.into_iter().map(|index| index as usize).collect();
+        self.refuse_cut_start(opt_bool(&settings, "salvage")?, |at| indices.contains(&at))?;
         self.refuse_continued(&indices)?;
         let data = if member_error.is_some() {
             self.read_reporting(&indices, password, &settings, progress, member_error)?
@@ -909,6 +954,7 @@ impl RarFile {
     ) -> Result<(), JsValue> {
         let password = password_bytes(password)?.or_else(|| self.password.clone());
         let mut options = read_options(password.as_deref(), &settings)?;
+        self.refuse_cut_start(options.salvage, |_| true)?;
         let mut next_volume = next_volume;
         let volumes = self.resolve_call_encoding(&mut options, &mut next_volume)?;
         let report =
@@ -916,12 +962,13 @@ impl RarFile {
         let options = report
             .as_ref()
             .map_or(options, |report| report.handling(options));
-        let result = Self::test_with(
-            volumes.as_deref().unwrap_or(&self.archives),
-            options,
-            progress,
-            next_volume,
-        );
+        let fed = next_volume.is_some();
+        let archives = volumes.as_deref().unwrap_or(&self.archives);
+        let mut result = self.test_with(archives, options, progress, next_volume);
+        if result.is_ok() && !fed {
+            let end = self.check_end(volumes.as_deref(), options.salvage);
+            result = end.map_err(js_error);
+        }
         if let Some(report) = report {
             report.finish()?;
         }
@@ -1092,6 +1139,7 @@ impl RarFile {
         let selected: Option<HashSet<usize>> =
             indices.map(|indices| indices.into_iter().map(|index| index as usize).collect());
         let chosen = |index: usize| selected.as_ref().is_none_or(|set| set.contains(&index));
+        self.refuse_cut_start(options.salvage, chosen)?;
         // Later volumes still to arrive have members not listed yet.
         let total = (next_volume.is_none() && volumes.is_none()).then(|| {
             self.infos
@@ -1102,6 +1150,8 @@ impl RarFile {
                 .sum()
         });
         let archives = volumes.as_deref().unwrap_or(&self.archives);
+        let cut_goes_on = self.cut_goes_on;
+        let fed = next_volume.is_some();
         let family = archives[0].family();
         let encoding = options.legacy_name_encoding;
         // The host Node runs on, which this build can't tell.
@@ -1254,7 +1304,7 @@ impl RarFile {
                 hand_over(&entry, &JsValue::UNDEFINED)
             };
             let result = if let Some(members) = &selected {
-                with_later_volumes(archives, options, next_volume, |mut later| {
+                with_later_volumes(archives, options, cut_goes_on, next_volume, |mut later| {
                     let mut link = link;
                     walk_selected_volumes(
                         VolumeSet::Arriving(rars_rs::extract_engine::Arriving {
@@ -1268,7 +1318,7 @@ impl RarFile {
                     )
                     .and_then(|()| flush())
                 })
-            } else if options.salvage && next_volume.is_none() {
+            } else if (options.salvage || self.is_whole_alone()) && next_volume.is_none() {
                 // A salvaged set may end early: it is the volumes it was opened with, and
                 // waits for no more. A volume on its own reads as a lone archive once its
                 // split members are gone.
@@ -1280,7 +1330,7 @@ impl RarFile {
                 }
                 .and_then(|()| flush()))
             } else {
-                with_later_volumes(archives, options, next_volume, |mut later| {
+                with_later_volumes(archives, options, cut_goes_on, next_volume, |mut later| {
                     let mut link = link;
                     walk_volumes(
                         rars_rs::extract_engine::Arriving {
@@ -1293,6 +1343,12 @@ impl RarFile {
                     )
                     .and_then(|()| flush())
                 })
+            };
+            let result = if fed || selected.is_some() {
+                result
+            } else {
+                let end = || self.check_end(volumes.as_deref(), options.salvage);
+                result.map(|done| done.and_then(|()| end()))
             };
             if matches!(result, Ok(Ok(()))) {
                 count.finish();
@@ -1314,13 +1370,16 @@ impl RarFile {
         result?.map_err(js_error)
     }
 
-    /// Volume `index` of the set this first volume begins, named as RAR names it from
-    /// `first_name`; undefined when the name can't take one.
+    /// Volume `index` of the set, named as RAR names it and counted from this one, `first_name`;
+    /// undefined when the name can't take one.
     #[wasm_bindgen(js_name = volumeName)]
     pub fn volume_name(&self, first_name: &str, index: usize) -> Option<String> {
-        self.archives[0]
-            .volume_path(std::path::Path::new(first_name), index)
-            .map(|name| name.to_string_lossy().into_owned())
+        let (first, path) = (&self.archives[0], std::path::Path::new(first_name));
+        match self.start {
+            rars_rs::VolumeStart::Here => first.volume_path_from(path, index),
+            _ => first.volume_path(path, index),
+        }
+        .map(|name| name.to_string_lossy().into_owned())
     }
 
     /// Whether the (first) archive opened is one volume of a set.
@@ -1333,13 +1392,25 @@ impl RarFile {
     /// its headers don't record it.
     #[wasm_bindgen(getter, js_name = volumeIndex)]
     pub fn volume_index(&self) -> Option<f64> {
-        self.archives[0].volume_index().map(|index| index as f64)
+        let index = self.archives[0].volume_index();
+        let index = index.filter(|&index| index > 0 || !self.begins_inside_a_member());
+        index.map(|index| index as f64)
     }
 
     /// Whether the (first) archive starts its set; undefined when its headers can't tell.
     #[wasm_bindgen(getter, js_name = isFirstVolume)]
     pub fn is_first_volume(&self) -> Option<bool> {
+        if self.begins_inside_a_member() {
+            return Some(false);
+        }
         self.archives[0].is_first_volume()
+    }
+
+    /// Whether the (first) archive is a later volume of its set, by its headers or, where they
+    /// don't say, its file name.
+    #[wasm_bindgen(js_name = startsLate)]
+    pub fn starts_late(&self, name: &str) -> bool {
+        self.is_late(Some(std::path::Path::new(name)))
     }
 
     /// How the set names its volume files: "part" or "old".
@@ -1368,6 +1439,73 @@ impl RarFile {
 }
 
 impl RarFile {
+    /// The header that shows it is gone once the member is left out.
+    fn begins_inside_a_member(&self) -> bool {
+        let first = self.incomplete.first();
+        first.is_some_and(|cut| cut.volume_index == 0 && cut.missing != "end")
+    }
+
+    fn is_late(&self, name: Option<&std::path::Path>) -> bool {
+        self.begins_inside_a_member() || self.archives[0].starts_late(name)
+    }
+
+    /// Whether it is one volume read by itself, with no member that goes on into another.
+    fn is_whole_alone(&self) -> bool {
+        let volume = &self.archives[0];
+        let last = volume.members().last();
+        self.start == rars_rs::VolumeStart::OnlyThis
+            && volume.is_volume()
+            && last.is_none_or(|member| !member.meta.is_split_after)
+    }
+
+    /// The engine doesn't miss a volume that only a member left out goes on into, nor one after
+    /// a set given whole. `pulled` are the volumes read for this call, if any were.
+    fn check_end(
+        &self,
+        pulled: Option<&[rars_rs::ParsedFile]>,
+        salvage: bool,
+    ) -> rars_rs::Result<()> {
+        if salvage || self.start == rars_rs::VolumeStart::OnlyThis {
+            return Ok(());
+        }
+        let cut = self.incomplete.first();
+        let cut_goes_on = pulled.is_none() && cut.is_some_and(|cut| cut.missing == "both");
+        let volumes = pulled.unwrap_or(&self.archives);
+        let last = volumes
+            .last()
+            .and_then(rars_rs::ParsedFile::has_next_volume);
+        if cut_goes_on || last == Some(true) {
+            return Err(rars_rs::Error::InVolume {
+                index: volumes.len(),
+                source: Box::new(rars_rs::Error::MissingVolume),
+            });
+        }
+        Ok(())
+    }
+
+    /// The engine calls a member that began earlier damaged, when a volume is missing.
+    fn refuse_cut_start(
+        &self,
+        salvage: bool,
+        chosen: impl Fn(usize) -> bool,
+    ) -> Result<(), JsValue> {
+        if salvage {
+            return Ok(());
+        }
+        let first = &self.archives[0];
+        if first.is_solid() && self.is_late(None) {
+            return Err(js_error(rars_rs::Error::SolidVolumesNotRead));
+        }
+        let cut = first.members().next();
+        let cut = cut.filter(|member| member.meta.is_split_before);
+        match cut {
+            Some(cut) if chosen(0) => Err(js_error(
+                rars_rs::Error::MissingVolume.at_entry(cut.meta.name, "decoding"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Refuses a read of a member that a volume on its own holds only the start of:
     /// the rest is in the next volume, which wasn't given, so it is missing, as
     /// reading the set would report. Salvage has left such members out already.
@@ -1397,6 +1535,7 @@ impl RarFile {
                 let volumes = with_later_volumes(
                     &self.archives,
                     *options,
+                    self.cut_goes_on,
                     next_volume.take(),
                     |mut later| {
                         let mut volumes = vec![self.archives[0].clone()];
@@ -1435,6 +1574,7 @@ impl RarFile {
 
     /// `test` once its options are settled.
     fn test_with(
+        &self,
         archives: &[rars_rs::ParsedFile],
         options: rars_rs::ArchiveReadOptions<'_>,
         progress: Option<js_sys::Function>,
@@ -1442,15 +1582,19 @@ impl RarFile {
     ) -> Result<(), JsValue> {
         // A volume on its own is the start of its set, so running out of it is a
         // missing volume, as extraction and Python have it. Salvage stops there.
-        let lone_volume = !options.salvage && archives.len() == 1 && archives[0].is_volume();
+        let lone_volume = !options.salvage
+            && !self.is_whole_alone()
+            && archives.len() == 1
+            && archives[0].is_volume();
         if next_volume.is_some() || lone_volume {
             return progress::watching(progress, || {
                 let count = progress::ReadCount::with_total("testing", None);
-                let result = with_later_volumes(archives, options, next_volume, |later| {
-                    archives[0].extract_with_volumes(later, options, |_| {
-                        Ok(count.counted(Box::new(std::io::sink())))
-                    })
-                });
+                let result =
+                    with_later_volumes(archives, options, self.cut_goes_on, next_volume, |later| {
+                        archives[0].extract_with_volumes(later, options, |_| {
+                            Ok(count.counted(Box::new(std::io::sink())))
+                        })
+                    });
                 if matches!(result, Ok(Ok(()))) {
                     count.finish();
                 }
@@ -1589,6 +1733,8 @@ thread_local! {
 /// A set's later volumes, pulled from the caller's function as the core reaches them.
 struct Arriving<'a> {
     session: rars_rs::read_session::ReadSession<'a>,
+    /// Whether the next volume starts with more of the member that was left out.
+    cut_goes_on: bool,
 }
 
 impl Iterator for Arriving<'_> {
@@ -1601,9 +1747,16 @@ impl Iterator for Arriving<'_> {
                 .map(|next| next.call0(&JsValue::NULL))
         })?;
         match answer {
-            Ok(volume) if volume.is_undefined() || volume.is_null() => None,
+            Ok(volume) if volume.is_undefined() || volume.is_null() => {
+                let missing = std::mem::take(&mut self.cut_goes_on);
+                missing.then_some(Err(rars_rs::Error::MissingVolume))
+            }
             Ok(volume) => match volume.dyn_into::<js_sys::Uint8Array>() {
-                Ok(bytes) => Some(self.session.read_owned(bytes.to_vec())),
+                Ok(bytes) => Some(self.session.read_owned(bytes.to_vec()).map(|mut volume| {
+                    self.cut_goes_on =
+                        self.cut_goes_on && rars_rs::drop_leading_fragment(&mut volume);
+                    volume
+                })),
                 Err(_) => Some(Err(rars_rs::Error::InvalidArgument(
                     "a volume must be a Uint8Array",
                 ))),
@@ -1624,6 +1777,7 @@ impl Iterator for Arriving<'_> {
 fn with_later_volumes<T>(
     archives: &[rars_rs::ParsedFile],
     options: rars_rs::ArchiveReadOptions<'_>,
+    cut_goes_on: bool,
     next: Option<js_sys::Function>,
     run: impl FnOnce(
         Box<dyn Iterator<Item = rars_rs::Result<rars_rs::ParsedFile>> + Send + '_>,
@@ -1634,7 +1788,10 @@ fn with_later_volumes<T>(
     };
     let session = rars_rs::read_session::ReadSession::continuing(&archives[0], options);
     NEXT_VOLUME.with(|slot| *slot.borrow_mut() = Some(next));
-    let result = run(Box::new(Arriving { session }));
+    let result = run(Box::new(Arriving {
+        session,
+        cut_goes_on,
+    }));
     NEXT_VOLUME.with(|slot| *slot.borrow_mut() = None);
     match VOLUME_RAISED.with(|slot| slot.borrow_mut().take()) {
         Some(error) => Err(error),
@@ -2094,6 +2251,14 @@ impl RarBuilder {
     ) -> Result<RarBuilder, JsValue> {
         let password = password_bytes(password)?.or_else(|| archive.password.clone());
         let mut options = read_options(password.as_deref(), &settings)?;
+        if archive.start == rars_rs::VolumeStart::OnlyThis && archive.is_volume() {
+            return Err(binding_error(
+                "INVALID_OPTION",
+                "an archive opened with start: \"only_this\" can't rewrite its volume set; open it without that",
+            ));
+        }
+        archive.refuse_cut_start(options.salvage, |_| true)?;
+        archive.check_end(None, options.salvage).map_err(js_error)?;
         archive.resolve_call_encoding(&mut options, &mut None)?;
         let (first, later) = archive
             .archives
@@ -2589,6 +2754,23 @@ fn read_limit(settings: &JsValue, key: &str) -> Result<Option<u64>, JsValue> {
     u64::try_from(bigint).map(Some).map_err(|_| invalid())
 }
 
+/// Which of a set's volumes the archive was opened to read; `set` unless `settings` says.
+fn volume_start(settings: &JsValue) -> Result<rars_rs::VolumeStart, JsValue> {
+    let start = opt_value(settings, "start")?;
+    if start.is_null() || start.is_undefined() {
+        return Ok(rars_rs::VolumeStart::Set);
+    }
+    match start.as_string().as_deref() {
+        Some("set") => Ok(rars_rs::VolumeStart::Set),
+        Some("here") => Ok(rars_rs::VolumeStart::Here),
+        Some("only_this") => Ok(rars_rs::VolumeStart::OnlyThis),
+        _ => Err(binding_error(
+            "INVALID_OPTION",
+            "start must be \"set\", \"here\" or \"only_this\"",
+        )),
+    }
+}
+
 fn read_options<'a>(
     password: Option<&'a [u8]>,
     settings: &JsValue,
@@ -2643,6 +2825,8 @@ mod host_tests {
             archives: vec![archive],
             password: None,
             incomplete: Vec::new(),
+            start: rars_rs::VolumeStart::Set,
+            cut_goes_on: false,
         };
         assert_eq!(file.get_info("same").unwrap().size, 6.0);
     }
