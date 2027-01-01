@@ -35,7 +35,8 @@ type OnMemberError<'a> =
 ///
 /// Given at opening, these are the defaults for every later call, and
 /// [`Archive::with`](crate::Archive::with) changes them for one. Limits are
-/// unset unless said otherwise.
+/// unset unless said otherwise. A setter that takes an [`Option`] also takes the
+/// plain value, and `None` unsets it.
 #[derive(Clone, Default)]
 pub struct ReadOptions<'a> {
     password: Option<Cow<'a, [u8]>>,
@@ -65,8 +66,8 @@ impl<'a> ReadOptions<'a> {
     /// The most threads one call decodes on; 0 or 1 keeps it on the calling
     /// thread. Unset follows the thread pool's size. Output and errors are the
     /// same at any number. Needs the `parallel` feature.
-    pub fn threads(mut self, threads: usize) -> Self {
-        self.read = self.read.with_threads(threads);
+    pub fn threads(mut self, threads: impl Into<Option<usize>>) -> Self {
+        self.read.threads = threads.into();
         self
     }
 
@@ -93,8 +94,11 @@ impl<'a> ReadOptions<'a> {
     }
 
     /// Stops the call once `cancellation` is cancelled, with [`Error::Cancelled`].
-    pub fn cancellation(mut self, cancellation: &ReadCancellation) -> Self {
-        self.cancellation = Some(cancellation.clone());
+    pub fn cancellation<'c>(
+        mut self,
+        cancellation: impl Into<Option<&'c ReadCancellation>>,
+    ) -> Self {
+        self.cancellation = cancellation.into().cloned();
         self
     }
 
@@ -128,72 +132,72 @@ impl<'a> ReadOptions<'a> {
     /// [arriving](crate::Archive::arriving), and is as unset when it can't
     /// tell. Members are still listed by the names stored, which
     /// [`ArchiveMember::decoded_name`] decodes.
-    pub fn legacy_name_encoding(mut self, encoding: LegacyNameEncoding) -> Self {
-        self.read.legacy_name_encoding = Some(encoding);
+    pub fn legacy_name_encoding(mut self, encoding: impl Into<Option<LegacyNameEncoding>>) -> Self {
+        self.read.legacy_name_encoding = encoding.into();
         self
     }
 
     /// The most headers one file may have. Applies as each is opened.
-    pub fn max_header_count(mut self, limit: u64) -> Self {
-        self.read = self.read.with_max_header_count(limit);
+    pub fn max_header_count(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.read.max_header_count = limit.into();
         self
     }
 
     /// The most header bytes one file may have. Applies as each is opened.
-    pub fn max_header_bytes(mut self, limit: u64) -> Self {
-        self.read = self.read.with_max_header_bytes(limit);
+    pub fn max_header_bytes(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.read.max_header_bytes = limit.into();
         self
     }
 
     /// The most one member may unpack to.
-    pub fn max_member_output_bytes(mut self, limit: u64) -> Self {
-        self.read = self.read.with_max_member_output_bytes(limit);
+    pub fn max_member_output_bytes(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.read.max_member_output_bytes = limit.into();
         self
     }
 
     /// The most one call may unpack, counting what it decodes only for later
     /// members of a solid archive. Members are then decoded one at a time.
-    pub fn max_total_output_bytes(mut self, limit: u64) -> Self {
-        self.read = self.read.with_max_total_output_bytes(limit);
+    pub fn max_total_output_bytes(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.read.max_total_output_bytes = limit.into();
         self
     }
 
     /// The most memory one call may use to decode, across its threads.
-    pub fn max_reader_workspace_bytes(mut self, limit: u64) -> Self {
-        self.read = self.read.with_max_reader_workspace_bytes(limit);
+    pub fn max_reader_workspace_bytes(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.read.max_reader_workspace_bytes = limit.into();
         self
     }
 
     /// The largest dictionary a RAR 5 or 7 member may declare.
-    pub fn max_rar50_dictionary_bytes(mut self, limit: u64) -> Self {
-        self.read = self.read.with_max_rar50_dictionary_bytes(limit);
+    pub fn max_rar50_dictionary_bytes(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.read.rar50_dictionary_size_limit = limit.into();
         self
     }
 
     /// The largest RAR 5 or 7 member decoded whole in memory, 16 MiB unless
     /// set. Larger ones are streamed.
-    pub fn max_rar50_buffered_member_bytes(mut self, limit: u64) -> Self {
-        self.read = self.read.with_max_rar50_buffered_member_bytes(limit);
+    pub fn max_rar50_buffered_member_bytes(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.read.rar50_buffered_decode_limit = limit.into();
         self
     }
 
     /// Lets a [`MemberSink`](crate::MemberSink) skip members of a solid
     /// archive, by decoding up to `bytes` of them only to throw away. Such a
     /// skip is otherwise refused with [`Error::CannotSkipSolidMember`].
-    pub fn solid_skip_budget(mut self, bytes: u64) -> Self {
-        self.read = self.read.with_solid_skip_budget(bytes);
+    pub fn solid_skip_budget(mut self, bytes: impl Into<Option<u64>>) -> Self {
+        self.read.solid_skip_budget = bytes.into();
         self
     }
 
     /// The most threads that decode one RAR 5 or 7 member's blocks; 0 is none.
-    pub fn rar50_decode_workers(mut self, workers: usize) -> Self {
-        self.read = self.read.with_rar50_decode_workers(workers);
+    pub fn rar50_decode_workers(mut self, workers: impl Into<Option<usize>>) -> Self {
+        self.read.rar50_decode_workers = workers.into();
         self
     }
 
     /// Decodes large RAR 5 and 7 members through files on disk.
-    pub fn rar50_scratch(mut self, scratch: Rar50Scratch) -> Self {
-        self.rar50_scratch = Some(scratch);
+    pub fn rar50_scratch(mut self, scratch: impl Into<Option<Rar50Scratch>>) -> Self {
+        self.rar50_scratch = scratch.into();
         self
     }
 

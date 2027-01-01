@@ -5,12 +5,13 @@ use crate::scratch;
 use crate::sinks::SyncCapture;
 
 use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry};
+use rars::filename::LegacyNameEncoding;
 use rars::rar15_40::{CollectedVolumes, EntrySource};
 use rars::{
     Archive, ArchiveMember, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind,
     ExtractedLink, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, FeatureSet, Input,
-    MemberCoding, MemberSink, MissingPart, ReadCancellation, ReadOptions, VolumeStart,
-    WriterResources,
+    MemberCoding, MemberSink, MissingPart, Rar50Scratch, ReadCancellation, ReadOptions,
+    VolumeStart, WriterResources,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1420,6 +1421,59 @@ fn every_limit_reaches_the_call_it_is_set_for() {
     assert_eq!(*refused.root_cause(), Error::CannotSkipSolidMember);
     skip(&archive.with(|options| options.solid_skip_budget(18_000))).unwrap();
     limit(skip(&archive.with(|options| options.solid_skip_budget(17_999))).unwrap_err());
+}
+
+#[test]
+fn a_setting_given_as_none_is_unset() {
+    let (name, data) = &members(&[9_000])[0];
+    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    builder
+        .add_bytes(name.clone(), data.clone(), None, None)
+        .unwrap();
+    let bytes = builder.to_bytes().unwrap();
+    let test = |options| Archive::open(bytes.clone(), options).and_then(|archive| archive.test());
+    type Limit = fn(ReadOptions<'static>, Option<u64>) -> ReadOptions<'static>;
+    let limits: [Limit; 7] = [
+        |options, limit| options.max_header_count(limit),
+        |options, limit| options.max_header_bytes(limit),
+        |options, limit| options.max_member_output_bytes(limit),
+        |options, limit| options.max_total_output_bytes(limit),
+        |options, limit| options.max_reader_workspace_bytes(limit),
+        |options, limit| options.max_rar50_dictionary_bytes(limit),
+        |options, limit| {
+            let scratch = limit.map(|limit| Rar50Scratch::new(std::env::temp_dir(), limit));
+            options
+                .max_rar50_buffered_member_bytes(1)
+                .rar50_scratch(scratch)
+        },
+    ];
+    for (index, limit) in limits.iter().enumerate() {
+        let set = limit(ReadOptions::new(), Some(1));
+        let error = test(set.clone()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{index}: {error}");
+        test(limit(set, None)).unwrap();
+    }
+
+    let stop = ReadCancellation::new();
+    stop.cancel();
+    let set = ReadOptions::new().cancellation(&stop);
+    assert_eq!(test(set.clone()).unwrap_err(), Error::Cancelled);
+    test(set.cancellation(None)).unwrap();
+
+    // Reading this archive doesn't show whether these are set.
+    let set = ReadOptions::new()
+        .threads(1)
+        .legacy_name_encoding(LegacyNameEncoding::Detect)
+        .max_rar50_buffered_member_bytes(1)
+        .solid_skip_budget(1)
+        .rar50_decode_workers(1);
+    let unset = set
+        .threads(None)
+        .legacy_name_encoding(None)
+        .max_rar50_buffered_member_bytes(None)
+        .solid_skip_budget(None)
+        .rar50_decode_workers(None);
+    assert_eq!(format!("{unset:?}"), format!("{:?}", ReadOptions::new()));
 }
 
 #[test]
