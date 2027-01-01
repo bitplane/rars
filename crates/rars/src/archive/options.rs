@@ -1,11 +1,13 @@
 use crate::extraction_control::MemberErrorHandler;
 use crate::filename::LegacyNameEncoding;
+use crate::key_cache::KeyCache;
 use crate::{
     ArchiveMember, ArchiveReadOptions, Error, ExtractionErrorAction, Rar50Scratch,
     ReadCancellation, ReadProgress, Result,
 };
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Which of a set's volumes an [`Archive`](crate::Archive) reads when it is
 /// opened from one of them.
@@ -38,6 +40,9 @@ type OnMemberError<'a> =
 /// [`Archive::with`](crate::Archive::with) changes them for one. Limits are
 /// unset unless said otherwise. A setter that takes an [`Option`] also takes the
 /// plain value, and `None` unsets it.
+///
+/// Archives opened with clones of one share the keys they derive from the
+/// password, which takes a while.
 #[derive(Clone, Default)]
 pub struct ReadOptions<'a> {
     password: Option<Cow<'a, [u8]>>,
@@ -45,6 +50,8 @@ pub struct ReadOptions<'a> {
     rar50_scratch: Option<Rar50Scratch>,
     pub(super) start: VolumeStart,
     pub(super) file_name: Option<PathBuf>,
+    pub(super) leave_out_incomplete: bool,
+    pub(super) keys: Arc<KeyCache>,
     pub(super) progress: Option<&'a dyn ReadProgress>,
     /// The settings that own nothing. The ones above are never set here.
     read: ArchiveReadOptions<'a>,
@@ -92,6 +99,14 @@ impl<'a> ReadOptions<'a> {
     /// Where a set starts. Settled when the archive is opened.
     pub fn start(mut self, start: VolumeStart) -> Self {
         self.start = start;
+        self
+    }
+
+    /// Leaves out the members that a missing volume cuts, as [`Self::salvage`] does, without
+    /// reading past damage. With either, a list of paths may skip volumes, as their names show.
+    #[doc(hidden)]
+    pub fn leave_out_incomplete(mut self, leave_out: bool) -> Self {
+        self.leave_out_incomplete = leave_out;
         self
     }
 

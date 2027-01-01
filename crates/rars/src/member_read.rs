@@ -303,7 +303,7 @@ pub fn read_volume_members_at_with_options(
     options: ArchiveReadOptions<'_>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
     options.check_cancelled()?;
-    crate::check_volume_set(archives)?;
+    crate::check_volume_set(archives, &[])?;
     let Some(&last) = indices.iter().max() else {
         return Ok(Vec::new());
     };

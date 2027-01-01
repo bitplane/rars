@@ -3,6 +3,7 @@
 use crate::archive_sets::{plain_sets, set};
 use crate::scratch;
 
+use rars::password_check::PasswordVerdict;
 use rars::{
     Archive, ArchiveVersion, Builder, ErrorKind, HeaderDamageKind, ReadOptions, TruncatedBlock,
     VolumeStart,
@@ -106,6 +107,107 @@ fn damage_says_which_volume_it_is_in() {
     // Its first volume alone has neither.
     assert_eq!(archive.alone(VolumeStart::Set).header_damage().unwrap(), []);
     assert_eq!(archive.alone(VolumeStart::Set).truncation().unwrap(), None);
+}
+
+#[test]
+fn every_volume_cut_short_or_with_a_block_passed_over_is_listed() {
+    let mut cut = set(ArchiveVersion::Rar50, true, false);
+    for volume in [1, 3] {
+        let end = cut.volumes[volume].len() - 200;
+        cut.volumes[volume].truncate(end);
+    }
+    let options = ReadOptions::new().salvage(true);
+    let archive = Archive::open_with_options(cut.volumes.clone(), options).unwrap();
+    let truncations = archive.truncations().unwrap();
+    let places: Vec<_> = truncations.iter().map(|(volume, _)| *volume).collect();
+    assert_eq!(places, [1, 3]);
+    assert_eq!(archive.truncation().unwrap().as_ref(), truncations.first());
+    assert_eq!(archive.skipped_blocks().unwrap(), []);
+
+    let mut old = set(ArchiveVersion::Rar20, true, false);
+    // An authenticity block too short to be one, after the 7 byte signature and 13 byte main header.
+    let mut block = vec![0, 0, 0x76, 0, 0, 20, 0];
+    block.resize(20, 0);
+    let crc = rars::crc32::crc32(&block[2..]) as u16;
+    block[..2].copy_from_slice(&crc.to_le_bytes());
+    old.volumes[2].splice(20..20, block);
+    let archive = Archive::open(old.volumes).unwrap();
+    let skipped = archive.skipped_blocks().unwrap();
+    let places: Vec<_> = skipped
+        .iter()
+        .map(|(volume, skipped)| (*volume, skipped.offset))
+        .collect();
+    assert_eq!(places, [(2, 20)]);
+    assert_eq!(archive.truncations().unwrap(), []);
+}
+
+#[test]
+fn a_damaged_comment_fails_its_test_though_rar_5_still_reads_it() {
+    let text = b"a comment long enough to be packed, a comment long enough to be packed";
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let mut builder = Builder::new(version).comment(Some(text.to_vec()));
+        builder
+            .add_bytes(b"a".to_vec(), b"some data".to_vec(), None, None)
+            .unwrap();
+        let mut bytes = builder.to_bytes().unwrap();
+        let whole = Archive::open(bytes.clone()).unwrap();
+        whole.test_comment().unwrap();
+        let data = match whole.as_rar50() {
+            Some(archive) => {
+                let mut services = archive.services();
+                let comment = services.find(|service| service.name == b"CMT");
+                comment.unwrap().block.data_range.clone()
+            }
+            None => {
+                let subs = whole.as_rar15_40().unwrap().new_subs();
+                subs.map(|sub| sub.file.packed_range.clone())
+                    .next()
+                    .unwrap()
+            }
+        };
+        bytes[data.start + data.len() / 2] ^= 1;
+        let archive = Archive::open(bytes).unwrap();
+        assert!(archive.test_comment().is_err(), "{version:?}");
+        let read = archive.comment();
+        assert_eq!(read.is_ok(), version == ArchiveVersion::Rar50);
+    }
+}
+
+#[test]
+fn a_password_that_opens_no_member_of_the_set_is_known_before_one_is_read() {
+    let build = |version, passwords: &[&[u8]]| {
+        let volumes = passwords.iter().map(|password| {
+            let mut builder = Builder::new(version)
+                .store(true)
+                .password(Some(password.to_vec()));
+            builder
+                .add_bytes(b"a".to_vec(), b"some data".to_vec(), None, None)
+                .unwrap();
+            builder.to_bytes().unwrap()
+        });
+        volumes.collect::<Vec<_>>()
+    };
+    let check = |volumes: Vec<Vec<u8>>, password: &[u8]| {
+        let options = ReadOptions::new().password(password.to_vec());
+        let archive = Archive::open_with_options(volumes, options).unwrap();
+        archive.check_password().unwrap()
+    };
+    let both = build(ArchiveVersion::Rar50, &[b"one", b"two"]);
+    for (password, verdict) in [
+        (b"one", PasswordVerdict::Correct),
+        (b"two", PasswordVerdict::Correct),
+        (b"six", PasswordVerdict::Wrong),
+    ] {
+        assert_eq!(check(both.clone(), password), verdict);
+    }
+    // Only RAR 5 keeps anything to check.
+    let old = build(ArchiveVersion::Rar29, &[b"one"]);
+    assert_eq!(check(old, b"six"), PasswordVerdict::Undetermined);
+    let archive = Archive::open(both).unwrap();
+    assert_eq!(
+        archive.check_password().unwrap(),
+        PasswordVerdict::Undetermined
+    );
 }
 
 #[test]

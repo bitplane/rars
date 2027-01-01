@@ -860,6 +860,34 @@ fn test_fails_on_a_damaged_archive_comment() {
     }
 }
 
+#[test]
+fn a_damaged_members_warning_comes_between_the_members_around_it() {
+    let dir = scratch("test-output-order");
+    let path = dir.join("damaged.rar");
+    let (members, ranges) = keep_broken_fixture(&path, rars::ArchiveVersion::Rar50, true);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[ranges[1].start + 7] ^= 0x01;
+    fs::write(&path, &bytes).unwrap();
+    let both = fs::File::create(dir.join("both")).unwrap();
+    let status = rars()
+        .arg("test")
+        .arg(&path)
+        .stdout(both.try_clone().unwrap())
+        .stderr(both)
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    let printed = fs::read_to_string(dir.join("both")).unwrap();
+    let starts: Vec<_> = printed
+        .lines()
+        .map(|line| line.split(' ').next().unwrap())
+        .collect();
+    let mut expected = vec!["OK", "warning:"];
+    expected.resize(members.len(), "OK");
+    expected.push("error:");
+    assert_eq!(starts, expected, "{printed}");
+}
+
 /// Issue #488: a member whose data ends before its declared size, but matches
 /// its checksum, passes in every family (#451), and `test` warns about it.
 /// The solid members after it read whole, and `x` writes it.
@@ -2855,7 +2883,7 @@ fn extracts_non_utf8_output_path_where_native_names_support_bytes() {
         if !scratch::supports_raw_byte_names(&dir) {
             assert!(!extract.status.success());
             assert!(
-                stderr(&extract).contains("failed to write extracted entry"),
+                stderr(&extract).contains("1 member(s) that could not be written"),
                 "{}",
                 stderr(&extract)
             );
@@ -7206,6 +7234,9 @@ fn native_archive_names_unsupported_by_the_filesystem_are_rejected() {
                     modern.then_some(0o644),
                 )
                 .unwrap();
+            builder
+                .add_bytes(b"next".to_vec(), b"whole".to_vec(), None, None)
+                .unwrap();
             let archive = dir.join(format!("{version}-{index}.rar"));
             builder.write_to_path(&archive, None).unwrap();
             let out = dir.join(format!("{version}-{index}-out"));
@@ -7215,17 +7246,16 @@ fn native_archive_names_unsupported_by_the_filesystem_are_rejected() {
                 "{version}: unrepresentable name must not be substituted"
             );
             assert!(
-                stderr(&extract).contains("failed to write extracted entry"),
+                stderr(&extract).contains("1 member(s) that could not be written"),
                 "{version}: {}",
                 stderr(&extract)
             );
-            if out.exists() {
-                assert_eq!(
-                    fs::read_dir(&out).unwrap().count(),
-                    0,
-                    "{version}: no replacement filenames"
-                );
-            }
+            assert_eq!(fs::read(out.join("next")).unwrap(), b"whole", "{version}");
+            assert_eq!(
+                fs::read_dir(&out).unwrap().count(),
+                1,
+                "{version}: no replacement filenames"
+            );
         }
     }
 }

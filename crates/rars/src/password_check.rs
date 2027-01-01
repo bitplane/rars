@@ -233,8 +233,8 @@ impl PasswordProbe {
 
 /// Whether `password` fits any encrypted member of `archives`, going by the
 /// check values RAR 5 members carry. Wrong only when it can fit none of them.
-pub fn fits_any_member(
-    archives: &[ParsedFile],
+pub fn fits_any_member<'f>(
+    archives: impl IntoIterator<Item = &'f ParsedFile>,
     password: &[u8],
     options: ArchiveReadOptions<'_>,
 ) -> Result<PasswordVerdict> {

@@ -140,7 +140,7 @@ pub(crate) struct ReadOptionsArgs {
 }
 
 impl ReadOptionsArgs {
-    pub fn scratch(&self) -> Option<rars::Rar50Scratch> {
+    fn scratch(&self) -> Option<rars::Rar50Scratch> {
         self.rar50_scratch_dir
             .as_ref()
             .zip(self.rar50_scratch_bytes)
@@ -152,31 +152,23 @@ impl ReadOptionsArgs {
                 }
             })
     }
-    pub fn options<'a>(
-        &self,
-        password: Option<&'a [u8]>,
-        scratch: Option<&'a rars::Rar50Scratch>,
-    ) -> rars::ArchiveReadOptions<'a> {
-        let mut options = rars::ArchiveReadOptions::with_optional_password(password);
-        options.legacy_name_encoding = self.legacy_name_encoding;
-        options.max_header_count = self.max_header_count;
-        options.max_header_bytes = self.max_header_bytes.map(|value| value as u64);
-        options.max_member_output_bytes = self.max_member_output_bytes.map(|value| value as u64);
-        options.max_total_output_bytes = self.max_total_output_bytes.map(|value| value as u64);
-        options.max_reader_workspace_bytes =
-            self.max_reader_workspace_bytes.map(|value| value as u64);
-        options.rar50_dictionary_size_limit =
-            self.max_rar50_dictionary_bytes.map(|value| value as u64);
-        options.rar50_buffered_decode_limit = self
-            .max_rar50_buffered_member_bytes
-            .map(|value| value as u64);
-        options.rar50_decode_workers = self.rar50_decode_workers;
-        options.rar50_scratch = scratch;
-        options.allow_rar3_vm_programs = self.allow_rar3_vm;
-        options
-            .with_salvage(self.salvage)
-            .with_member_error_handler(&stop_at_damaged_member)
-            .with_cancellation(crate::interrupt::token())
+    pub fn options<'a>(&self) -> rars::ReadOptions<'a> {
+        let bytes = |limit: Option<usize>| limit.map(|limit| limit as u64);
+        rars::ReadOptions::new()
+            .legacy_name_encoding(self.legacy_name_encoding)
+            .max_header_count(self.max_header_count)
+            .max_header_bytes(bytes(self.max_header_bytes))
+            .max_member_output_bytes(bytes(self.max_member_output_bytes))
+            .max_total_output_bytes(bytes(self.max_total_output_bytes))
+            .max_reader_workspace_bytes(bytes(self.max_reader_workspace_bytes))
+            .max_rar50_dictionary_bytes(bytes(self.max_rar50_dictionary_bytes))
+            .max_rar50_buffered_member_bytes(bytes(self.max_rar50_buffered_member_bytes))
+            .rar50_decode_workers(self.rar50_decode_workers)
+            .rar50_scratch(self.scratch())
+            .rar3_vm_programs(self.allow_rar3_vm)
+            .salvage(self.salvage)
+            .on_member_error(&stop_at_damaged_member)
+            .cancellation(crate::interrupt::token())
     }
 }
 
@@ -584,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_policy_forwards_all_limits_and_optional_password_without_loss() {
+    fn reader_policy_forwards_all_limits_without_loss() {
         let args = ReadOptionsArgs {
             max_rar50_buffered_member_bytes: Some(0),
             rar50_decode_workers: Some(3),
@@ -599,9 +591,8 @@ mod tests {
             allow_rar3_vm: true,
             ..Default::default()
         };
-        let scratch = args.scratch().unwrap();
-        let options = args.options(Some(b""), Some(&scratch));
-        assert_eq!(options.password, Some(b"".as_slice()));
+        let options = args.options();
+        let options = options.as_read();
         assert_eq!(options.rar50_buffered_decode_limit, Some(0));
         assert_eq!(options.rar50_decode_workers, Some(3));
         assert_eq!(options.rar50_dictionary_size_limit, Some(11));
@@ -610,13 +601,12 @@ mod tests {
         assert_eq!(options.max_reader_workspace_bytes, Some(14));
         assert_eq!(options.max_header_count, Some(15));
         assert_eq!(options.max_header_bytes, Some(16));
-        assert!(std::ptr::eq(options.rar50_scratch.unwrap(), &scratch));
+        assert!(options.rar50_scratch.is_some());
         assert!(options.allow_rar3_vm_programs);
-        let defaults = ReadOptionsArgs::default();
-        assert!(!defaults.options(None, None).allow_rar3_vm_programs);
-        assert!(defaults.scratch().is_none());
-        assert!(defaults.options(None, None).password.is_none());
-        assert!(defaults.options(None, None).rar50_scratch.is_none());
+        let defaults = ReadOptionsArgs::default().options();
+        let defaults = defaults.as_read();
+        assert!(!defaults.allow_rar3_vm_programs);
+        assert!(defaults.rar50_scratch.is_none());
         let with_filter_limit = ReadOptionsArgs {
             rar50_filter_memory_limit: Some(0),
             ..args

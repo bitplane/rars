@@ -588,7 +588,7 @@ fn files_written_in_place_keep_their_times_and_modes() {
 /// A file member landing on a directory an earlier member's path made is
 /// refused as another member's output, whether the earlier member was
 /// published before it opened or only after, so every thread count reports
-/// it alike; the earlier member is kept and none after it is published.
+/// it alike; the members before and after it are extracted.
 /// Where outputs are checked by path instead, a member that opens after
 /// the directory was made still finds only an existing file.
 #[cfg(unix)]
@@ -619,12 +619,18 @@ fn a_file_landing_on_an_earlier_members_directory_is_refused_alike() {
             "{overwrite}: {}",
             run.2
         );
+        assert!(
+            run.2.contains("1 member(s) that could not be written"),
+            "{overwrite}: {}",
+            run.2
+        );
         assert_eq!(
             run.3,
             [
                 ("a/".to_string(), Vec::new()),
                 ("a/b/".to_string(), Vec::new()),
                 ("a/b/c".to_string(), b"inner".to_vec()),
+                ("z.txt".to_string(), b"after".to_vec()),
             ],
             "{overwrite}: {}",
             run.2

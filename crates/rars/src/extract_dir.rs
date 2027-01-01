@@ -1,10 +1,11 @@
 //! Extracting an archive or a volume set into a directory.
 
-use crate::extract_engine::{DirExtraction, DirMode};
+use crate::extract_engine::{DirExtraction, DirMode, ExtractedOutput};
 use crate::extraction_control::ExtractionErrorAction;
 use crate::output_staging::OverwritePolicy;
 use crate::{ArchiveMember, ArchiveReadOptions, Error, ParsedFile, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Options for [`ParsedFile::extract_to_dir`] and [`extract_volumes_to_dir`].
@@ -153,6 +154,21 @@ pub struct ExtractOptions<'a> {
     pub(crate) symlinks: SymlinkPolicy,
     pub(crate) mark_of_the_web: crate::MarkOfTheWeb,
     exists_hint: &'static str,
+    on_left_out: Option<OnLeftOut<'a>>,
+    broken_output: Option<&'a AtomicBool>,
+    careful: bool,
+}
+
+/// What [`ExtractOptions::on_left_out`] takes.
+type LeftOut<'a> = dyn Fn(&[u8], Option<&[u8]>) + Sync + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) struct OnLeftOut<'a>(pub(crate) &'a LeftOut<'a>);
+
+impl std::fmt::Debug for OnLeftOut<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnLeftOut(..)")
+    }
 }
 
 impl Default for ExtractOptions<'_> {
@@ -168,6 +184,9 @@ impl Default for ExtractOptions<'_> {
             symlinks: SymlinkPolicy::Inside,
             mark_of_the_web: crate::MarkOfTheWeb::default(),
             exists_hint: "; set ExtractOptions::overwrite to replace it or keep both",
+            on_left_out: None,
+            broken_output: None,
+            careful: false,
         }
     }
 }
@@ -288,6 +307,33 @@ impl<'a> ExtractOptions<'a> {
         self.exists_hint = hint;
         self
     }
+
+    /// Given a link that would lead outside by name and target, or a member with no name by
+    /// neither, as each is met: a call that then fails doesn't return them.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn on_left_out(mut self, report: &'a LeftOut<'a>) -> Self {
+        self.on_left_out = Some(OnLeftOut(report));
+        self
+    }
+
+    /// Set, before the error handler is asked about a member, to whether it was given a file, which
+    /// [`Self::keep_broken`] can then keep.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn broken_output(mut self, there: &'a AtomicBool) -> Self {
+        self.broken_output = Some(there);
+        self
+    }
+
+    /// Loses less: see [`DirMode::careful`]. What [`Self::keep_broken`] keeps then includes the
+    /// file that the end of the call cuts off.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn careful(mut self, careful: bool) -> Self {
+        self.careful = careful;
+        self
+    }
 }
 
 /// Why an extraction into a directory failed, and what it left there.
@@ -347,6 +393,9 @@ pub struct ExtractedDir {
     /// an exFAT one owned by another user; what they were for is extracted all
     /// the same.
     pub refused_metadata: Vec<RefusedMetadata>,
+    /// Each output with its member's decoded name, one that a later member replaced included.
+    #[doc(hidden)]
+    pub outputs: Vec<ExtractedOutput>,
 }
 
 /// A time or mode the file system refused to set on what was extracted.
@@ -553,16 +602,6 @@ pub(crate) fn write_into(
 ) -> Result<ExtractedDir, ExtractError> {
     read.check_cancelled()?;
     let caller = read.member_errors;
-    let handler = |member: &ArchiveMember, error: &Error| {
-        let Some(caller) = caller else {
-            return Ok(ExtractionErrorAction::Abort);
-        };
-        if error.ends_extraction() {
-            return Ok(ExtractionErrorAction::Abort);
-        }
-        (caller.0)(member, error)
-    };
-    let read = read.wrapping_member_errors(&handler);
     let mode = DirMode {
         overwrite: options.overwrite,
         in_place: options.in_place,
@@ -571,6 +610,7 @@ pub(crate) fn write_into(
         symlinks: options.symlinks,
         flatten: options.flatten,
         exists_hint: options.exists_hint,
+        careful: options.careful,
     };
     let mut extraction = DirExtraction::new(dir, source.family(), read.legacy_name_encoding, mode);
     extraction.mark_of_the_web(source, options.mark_of_the_web);
@@ -580,7 +620,27 @@ pub(crate) fn write_into(
     if !options.keep_broken {
         extraction.drop_broken();
     }
+    if options.careful && options.keep_broken {
+        extraction.keep_cut_off();
+    }
+    if let Some(report) = options.on_left_out {
+        extraction.on_left_out(report);
+    }
     let outputs = Mutex::new(extraction);
+    let handler = |member: &ArchiveMember, error: &Error| {
+        let Some(caller) = caller else {
+            return Ok(ExtractionErrorAction::Abort);
+        };
+        if error.ends_extraction() {
+            return Ok(ExtractionErrorAction::Abort);
+        }
+        if let Some(there) = options.broken_output {
+            let outputs = outputs.lock().expect("outputs lock poisoned");
+            there.store(outputs.next_has_output(), Ordering::Relaxed);
+        }
+        (caller.0)(member, error)
+    };
+    let read = read.wrapping_member_errors(&handler);
     let result = extract(read, &outputs);
     outputs
         .into_inner()

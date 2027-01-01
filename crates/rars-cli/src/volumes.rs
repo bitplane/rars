@@ -1,7 +1,6 @@
 use crate::CliResult;
-use rars::volume_name::{self, VolumeNaming};
+use rars::volume_name;
 use std::fs;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn sort_volume_paths(paths: &mut [PathBuf]) {
@@ -36,44 +35,12 @@ pub(crate) fn refuse_existing(path: &Path) -> CliResult<()> {
     Ok(())
 }
 
-/// Splits sorted volume paths into runs whose names number on without a
-/// break, with the first and last name missing at each break.
-pub(crate) fn split_at_gaps(paths: &[PathBuf]) -> (Vec<Range<usize>>, Vec<(PathBuf, PathBuf)>) {
-    let mut runs = Vec::new();
-    let mut gaps = Vec::new();
-    let mut start = 0;
-    for index in 1..paths.len() {
-        if let Some(gap) = missing_between(&paths[index - 1], &paths[index]) {
-            runs.push(start..index);
-            gaps.push(gap);
-            start = index;
-        }
-    }
-    if !paths.is_empty() {
-        runs.push(start..paths.len());
-    }
-    (runs, gaps)
-}
-
-fn missing_between(before: &Path, after: &Path) -> Option<(PathBuf, PathBuf)> {
-    if volume_name_key(before)? != volume_name_key(after)? {
-        return None;
-    }
-    let first = volume_name::parse(before)?.index?.checked_add(1)?;
-    let last = volume_name::parse(after)?.index?.checked_sub(1)?;
-    if first > last {
-        return None;
-    }
-    let name = |index| match volume_name::part_width(before) {
-        Some(width) => volume_name::part_style(before, index, width),
-        None => volume_name::old_style(before, index),
-    };
-    Some((name(first)?, name(last)?))
-}
-
-/// The set a volume belongs to, including a self-extracting first volume's.
-fn volume_name_key(path: &Path) -> Option<(VolumeNaming, &[u8])> {
-    volume_name::parse(path).map(|name| (name.naming, name.base))
+/// The first and last name missing at each break in the numbers of sorted volume paths.
+pub(crate) fn gaps(paths: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    let pairs = paths.windows(2);
+    pairs
+        .filter_map(|pair| volume_name::missing_between(&pair[0], &pair[1]))
+        .collect()
 }
 
 /// The volume's place in its set; a self-extracting first volume has none.
@@ -86,6 +53,7 @@ fn volume_sort_key(path: &Path) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rars::volume_name::VolumeNaming;
 
     #[test]
     fn generated_volume_names_observe_format_boundaries() {
@@ -146,58 +114,44 @@ mod tests {
     }
 
     #[test]
-    fn gaps_in_volume_numbers_split_the_set_and_name_the_missing_volumes() {
+    fn gaps_in_volume_numbers_name_the_missing_volumes() {
         let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let (runs, gaps) = split_at_gaps(&paths(&["d/data.r02", "d/data.r09"]));
-        assert_eq!(runs, [0..1, 1..2]);
-        assert_eq!(
-            gaps,
-            [(PathBuf::from("d/data.r03"), PathBuf::from("d/data.r08"))]
-        );
-        let (runs, gaps) = split_at_gaps(&paths(&["SET.RAR", "SET.R00", "SET.R02", "SET.R03"]));
-        assert_eq!(runs, [0..2, 2..4]);
-        assert_eq!(gaps, [(PathBuf::from("SET.R01"), PathBuf::from("SET.R01"))]);
-        let (runs, gaps) = split_at_gaps(&paths(&["set.part01.rar", "set.part04.rar"]));
-        assert_eq!(runs, [0..1, 1..2]);
-        assert_eq!(
-            gaps,
-            [(
-                PathBuf::from("set.part02.rar"),
-                PathBuf::from("set.part03.rar")
-            )]
-        );
-        // Unnumbered or unrelated names, and a complete set, stay one run.
-        for names in [
-            &["set.rar", "set.r00", "set.r01"][..],
-            &["a.rar", "b.rar"],
-            &["one.rar", "two.r05"],
-            &["lone.rar"],
+        for (names, missing) in [
+            (
+                &["d/data.r02", "d/data.r09"][..],
+                &[("d/data.r03", "d/data.r08")][..],
+            ),
+            (
+                &["SET.RAR", "SET.R00", "SET.R02", "SET.R03"],
+                &[("SET.R01", "SET.R01")],
+            ),
+            (
+                &["set.part01.rar", "set.part04.rar", "set.part06.rar"],
+                &[
+                    ("set.part02.rar", "set.part03.rar"),
+                    ("set.part05.rar", "set.part05.rar"),
+                ],
+            ),
+            // Unnumbered or unrelated names, and a complete set, have none.
+            (&["set.rar", "set.r00", "set.r01"], &[]),
+            (&["a.rar", "b.rar"], &[]),
+            (&["one.rar", "two.r05"], &[]),
+            (&["lone.rar"], &[]),
+            (&[], &[]),
         ] {
-            let (runs, gaps) = split_at_gaps(&paths(names));
-            assert_eq!(runs.len(), 1, "{names:?}");
-            assert_eq!(runs[0], 0..names.len(), "{names:?}");
-            assert_eq!(gaps, [], "{names:?}");
+            let missing = missing
+                .iter()
+                .map(|(first, last)| (first.into(), last.into()));
+            assert_eq!(
+                gaps(&paths(names)),
+                missing.collect::<Vec<_>>(),
+                "{names:?}"
+            );
         }
-        assert_eq!(split_at_gaps(&[]), (vec![], vec![]));
     }
 
     #[test]
     fn malformed_suffixes_and_equal_indices_have_deterministic_order() {
-        for name in [
-            "x",
-            "set.part",
-            "set.partx",
-            "set.part.rar",
-            "set.partx.rar",
-            "set.rx0",
-        ] {
-            assert_eq!(
-                volume_name_key(Path::new(name)),
-                name.strip_suffix(".rar")
-                    .map(|base| (VolumeNaming::Old, base.as_bytes())),
-                "{name}"
-            );
-        }
         assert_eq!(volume_sort_key(Path::new("set.part")), None);
         assert_eq!(volume_sort_key(Path::new("set.partx")), None);
         let mut paths = [

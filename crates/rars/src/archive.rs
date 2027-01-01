@@ -8,6 +8,7 @@ mod views;
 pub use input::{Input, ReadSeek, Source};
 pub use options::{ReadOptions, VolumeStart};
 
+use crate::extract_engine::read_segments;
 use crate::extraction_control::Select;
 use crate::extraction_links::Links;
 use crate::member::ArchiveId;
@@ -16,7 +17,7 @@ use crate::{
     rar13, rar15_40, rar50, ArchiveMember, ArchiveReadOptions, Error, ExtractedEntryMeta,
     ExtractedLink, ExtractionDecision, ExtractionOutcome, IncompleteMember, MemberReader, Result,
 };
-use set::{Later, Listing, VolumeSet};
+use set::{Later, Listing, Span, VolumeSet};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -175,7 +176,7 @@ impl<'a> Archive<'a> {
     /// Members left out of [`Self::members`] because a volume with part of
     /// them isn't read: with [`ReadOptions::salvage`] or [`VolumeStart::Here`].
     pub fn incomplete_members(&self) -> Result<&[IncompleteMember]> {
-        Ok(&self.listing()?.incomplete)
+        self.set.incomplete(self.options.as_read())
     }
 
     /// The volume that [`Self::members`] stops short of, counting the one the
@@ -280,18 +281,33 @@ impl<'a> Archive<'a> {
     /// Decodes and verifies every member, and keeps nothing.
     pub fn test(&self) -> Result<()> {
         let arriving = self.take_arriving()?;
+        let mut discard = |_: &ExtractedEntryMeta| {
+            let nowhere: Box<dyn std::io::Write> = Box::new(std::io::sink());
+            Ok(nowhere)
+        };
         self.reading(arriving.is_some(), None, |read| {
             if !self.set.is_set() {
                 return self.set.start_volume.test_with_options(read);
             }
-            self.set.walk(
-                read,
-                arriving,
-                None,
-                &mut |_| Ok(Box::new(std::io::sink())),
-                Links::AsPayload,
-                None,
-            )
+            let in_segments = match arriving {
+                None => self.set.segments(read),
+                Some(_) => None,
+            };
+            if let Some((volumes, segments)) = in_segments {
+                return read_segments(
+                    &volumes,
+                    segments,
+                    read,
+                    |file, read| file.test_with_options(read),
+                    |read, at| {
+                        let span = Some(Span::one(at));
+                        let links = Links::AsPayload;
+                        self.set.walk(read, None, span, &mut discard, links, None)
+                    },
+                );
+            }
+            self.set
+                .walk(read, arriving, None, &mut discard, Links::AsPayload, None)
         })
     }
 
@@ -415,7 +431,10 @@ impl<'a> Archive<'a> {
         let listed = listing.map(|listing| listing.members.as_slice());
         let listed = listed.filter(|members| {
             let wanted = wanted.is_some_and(|wanted| wanted.iter().all(|&at| at < members.len()));
-            wanted || options.salvage || listing.is_some_and(|listing| listing.missing.is_none())
+            wanted
+                || options.salvage
+                || self.set.is_partial()
+                || listing.is_some_and(|listing| listing.missing.is_none())
         });
         let (solid, is_set) = (self.set.solid, self.set.is_set());
         let tracker = ReadTracker::start(progress, listed, wanted, solid, is_set);

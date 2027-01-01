@@ -13,6 +13,7 @@ use rars::{
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -908,6 +909,137 @@ fn symlinks_are_made_as_the_policy_says() {
             }
         }
     }
+}
+
+#[test]
+fn what_was_extracted_is_listed_with_its_stored_name() {
+    let build = |version: ArchiveVersion| match version {
+        ArchiveVersion::Rar50 => single(
+            &[("caf\u{e9}".as_bytes(), b"first"), (b"two", b"second")],
+            version,
+        ),
+        _ => single(&[(b"caf\x82", b"first"), (b"two", b"second")], version),
+    };
+    on_each("extract-outputs", build, |archive, out| {
+        std::fs::write(out.join("two"), "mine").unwrap();
+        let options = ExtractOptions::new().overwrite(OverwritePolicy::Rename);
+        let extracted = archive
+            .with(|o| o.legacy_name_encoding(LegacyNameEncoding::Cp850))
+            .extract_all_with_options(out, options)
+            .unwrap();
+        let outputs: Vec<_> = extracted
+            .outputs
+            .iter()
+            .map(|output| (&*output.name, &*output.stored, output.path.clone()))
+            .collect();
+        let expected = [
+            ("caf\u{e9}", out.join("caf\u{e9}")),
+            ("two", out.join("two(1)")),
+        ];
+        let expected = expected.map(|(name, path)| (name.as_bytes(), Path::new(name), path));
+        assert_eq!(outputs, expected);
+    });
+}
+
+#[test]
+fn each_member_left_out_is_told_of_as_it_is_met() {
+    let dir = scratch::case("extract-left-out");
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let mut builder = Builder::new(version).store(true);
+        for (name, target) in [("up", "../away"), ("in", "file")] {
+            builder
+                .add_unix_symlink(name.into(), target.into(), false, None, None)
+                .unwrap();
+        }
+        builder
+            .add_bytes(b"file".to_vec(), b"some data".to_vec(), None, None)
+            .unwrap();
+        let mut bytes = builder.to_bytes().unwrap();
+        let at = bytes.windows(9).position(|window| window == b"some data");
+        bytes[at.unwrap()] ^= 1;
+        for threads in THREADS {
+            let told = Mutex::new(Vec::new());
+            let tell = |name: &[u8], target: Option<&[u8]>| {
+                let told = &mut *told.lock().unwrap();
+                told.push((name.to_vec(), target.map(<[u8]>::to_vec)));
+            };
+            let options = ReadOptions::new().threads(threads);
+            let archive = Archive::open_with_options(bytes.clone(), options).unwrap();
+            let out = dir.join(format!("{version:?}-{threads}"));
+            let options = ExtractOptions::new().on_left_out(&tell);
+            // A call that fails has told of it too.
+            archive.extract_all_with_options(&out, options).unwrap_err();
+            let expected = (b"up".to_vec(), Some(b"../away".to_vec()));
+            assert_eq!(told.into_inner().unwrap(), [expected]);
+        }
+    }
+}
+
+#[test]
+fn a_handler_can_know_whether_a_broken_member_has_a_file_to_keep() {
+    let told = |archive: Archive<'_>, out: &Path| {
+        let there = AtomicBool::new(false);
+        let told = Mutex::new(Vec::new());
+        let handler = |member: &ArchiveMember, _: &Error| {
+            let there = there.load(Ordering::Relaxed);
+            told.lock().unwrap().push((member.index(), there));
+            Ok(ExtractionErrorAction::Continue)
+        };
+        let keep = ExtractOptions::new().keep_broken(true);
+        archive
+            .with(|options| options.salvage(true).on_member_error(&handler))
+            .extract_all_with_options(out, keep.broken_output(&there))
+            .unwrap();
+        told.into_inner().unwrap()
+    };
+    on_each("extract-broken-output", broken_second, |archive, out| {
+        assert_eq!(told(archive, out), [(1, true)]);
+        assert_eq!(files(out).len(), 3);
+    });
+
+    // Refused for its dictionary, a member is never opened.
+    let dir = scratch::case("extract-no-output");
+    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    builder
+        .add_bytes(b"packed".to_vec(), vec![b'x'; 10_000], None, None)
+        .unwrap();
+    let options = ReadOptions::new().max_rar50_dictionary_bytes(0);
+    let archive = Archive::open_with_options(builder.to_bytes().unwrap(), options).unwrap();
+    assert_eq!(told(archive, &dir), [(0, false)]);
+    assert_eq!(files(&dir), []);
+}
+
+#[test]
+fn a_member_with_nowhere_to_go_is_told_from_a_damaged_one() {
+    let build = |version| {
+        let mut bytes = single(
+            &[
+                (b"a/b/c", b"inner"),
+                (b"a/b", b"outer"),
+                (b"bad", b"broken"),
+                (b"z", b"after"),
+            ],
+            version,
+        );
+        let at = bytes.windows(6).position(|window| window == b"broken");
+        bytes[at.unwrap()] ^= 1;
+        bytes
+    };
+    on_each("extract-nowhere-to-go", build, |archive, out| {
+        let told = Mutex::new(Vec::new());
+        let handler = |member: &ArchiveMember, error: &Error| {
+            told.lock()
+                .unwrap()
+                .push((member.index(), error.is_of_output()));
+            Ok(ExtractionErrorAction::Continue)
+        };
+        let extracted = archive
+            .with(|options| options.on_member_error(&handler))
+            .extract_all(out)
+            .unwrap();
+        assert_eq!(extracted.paths, [out.join("a/b/c"), out.join("z")]);
+        assert_eq!(told.into_inner().unwrap(), [(1, true), (2, false)]);
+    });
 }
 
 #[test]

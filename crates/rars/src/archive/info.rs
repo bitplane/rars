@@ -1,9 +1,11 @@
 use super::Archive;
 use crate::filename::LegacyNameEncoding;
+use crate::password_check::{fits_any_member, PasswordVerdict};
 #[cfg(feature = "write")]
 use crate::ArchiveMember;
-use crate::{ArchiveFamily, HeaderDamage, Result, Truncation};
+use crate::{ArchiveFamily, HeaderDamage, Result, SkippedBlock, Truncation};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 impl Archive<'_> {
     /// The format, which every volume of a set shares.
@@ -16,6 +18,14 @@ impl Archive<'_> {
     pub fn comment(&self) -> Result<Option<Vec<u8>>> {
         let read = self.options.as_read();
         self.set.start_volume.comment_with_options(read)
+    }
+
+    /// Checks the comment as far as the format allows, as [`Self::test`] does members. RAR 5 has a
+    /// checksum for it that [`Self::comment`] doesn't check.
+    #[doc(hidden)]
+    pub fn test_comment(&self) -> Result<()> {
+        let read = self.options.as_read();
+        self.set.start_volume.test_comment_with_options(read)
     }
 
     /// The comment stored with a member.
@@ -54,12 +64,40 @@ impl Archive<'_> {
     /// [`ReadOptions::salvage`](crate::ReadOptions::salvage) or an
     /// [error handler](crate::ReadOptions::on_member_error).
     pub fn truncation(&self) -> Result<Option<(usize, Truncation)>> {
+        Ok(self.truncations()?.into_iter().next())
+    }
+
+    /// [`Self::truncation`] for every file that ends early.
+    #[doc(hidden)]
+    pub fn truncations(&self) -> Result<Vec<(usize, Truncation)>> {
         let (volumes, _) = self.set.volumes_there(self.options.as_read())?;
-        let mut cut = volumes.iter().enumerate().filter_map(|(index, volume)| {
+        let cut = volumes.iter().enumerate().filter_map(|(index, volume)| {
             let truncation = volume.truncation()?;
             Some((index, truncation.clone()))
         });
-        Ok(cut.next())
+        Ok(cut.collect())
+    }
+
+    /// The malformed blocks that no member needs, passed over, each with the index of its volume.
+    #[doc(hidden)]
+    pub fn skipped_blocks(&self) -> Result<Vec<(usize, SkippedBlock)>> {
+        let (volumes, _) = self.set.volumes_there(self.options.as_read())?;
+        let skipped = volumes.iter().enumerate().flat_map(|(index, volume)| {
+            let skipped = volume.skipped_blocks().iter();
+            skipped.map(move |skipped| (index, skipped.clone()))
+        });
+        Ok(skipped.collect())
+    }
+
+    /// Whether the password opens any member of the volumes there are. Undetermined without one.
+    #[doc(hidden)]
+    pub fn check_password(&self) -> Result<PasswordVerdict> {
+        let read = self.options.as_read();
+        let Some(password) = read.password else {
+            return Ok(PasswordVerdict::Undetermined);
+        };
+        let (volumes, _) = self.set.volumes_there(read)?;
+        fits_any_member(volumes.iter().map(Arc::as_ref), password, read)
     }
 
     /// The damaged headers that [`ReadOptions::salvage`](crate::ReadOptions::salvage)

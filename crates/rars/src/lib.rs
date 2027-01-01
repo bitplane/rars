@@ -2490,13 +2490,15 @@ pub(crate) fn extract_volumes_impl(
 }
 
 /// The set's first volume, once the set is known not to be empty, mixed or out of order.
-pub(crate) fn check_volume_set<V: std::borrow::Borrow<ParsedFile>>(
-    archives: &[V],
-) -> Result<&ParsedFile> {
+/// The volumes in `after_gaps` don't follow on from the one before.
+pub(crate) fn check_volume_set<'v, V: std::borrow::Borrow<ParsedFile>>(
+    archives: &'v [V],
+    after_gaps: &[usize],
+) -> Result<&'v ParsedFile> {
     let Some(first) = archives.first().map(V::borrow) else {
         return Err(Error::InvalidHeader("volume set is empty"));
     };
-    volume_order::check_set(archives)?;
+    volume_order::check_set(archives, after_gaps)?;
     if archives
         .iter()
         .any(|archive| archive.borrow().family() != first.family())
@@ -2517,7 +2519,7 @@ pub(crate) fn extract_volume_set(
 ) -> Result<()> {
     let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
-    let first = check_volume_set(archives)?;
+    let first = check_volume_set(archives, &[])?;
     first.drivers().volumes(
         &mut archives[1..].iter().cloned().map(Ok),
         options,
@@ -2625,7 +2627,7 @@ fn check_volume_members(archives: &[ParsedFile]) -> Result<()> {
     {
         return Err(Error::InvalidHeader("mixed archive families in volume set"));
     }
-    volume_order::check_set(archives)?;
+    volume_order::check_set(archives, &[])?;
     if volume_fragments(archives)
         .next()
         .is_some_and(|(_, _, member)| member.is_split_before())
@@ -6608,7 +6610,8 @@ mod tests {
         // WinRAR 7.12 salts a whole set once, so every volume shares one key.
         for stem in ["encrypted_multivol", "header_encrypted_stored_multivol"] {
             let before = derivations();
-            let mut session = crate::read_session::ReadSession::new(
+            let mut session = crate::read_session::ReadSession::sharing(
+                Default::default(),
                 ArchiveReadOptions::with_password(b"password"),
             );
             let volumes = (1..=3)
@@ -6638,7 +6641,10 @@ mod tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn extracting_a_set_parsed_without_its_password_derives_its_key_once() {
-        let mut session = crate::read_session::ReadSession::new(ArchiveReadOptions::new());
+        let mut session = crate::read_session::ReadSession::sharing(
+            Default::default(),
+            ArchiveReadOptions::new(),
+        );
         let volumes = (1..=4)
             .map(|part| {
                 session
@@ -6663,7 +6669,7 @@ mod tests {
     #[test]
     fn read_session_reports_a_wrong_password_on_every_volume() {
         let options = ArchiveReadOptions::with_password(b"wrong");
-        let mut session = crate::read_session::ReadSession::new(options);
+        let mut session = crate::read_session::ReadSession::sharing(Default::default(), options);
         for part in 1..=3 {
             let name = format!("header_encrypted_stored_multivol.part{part}.rar");
             let error = session.read_path(rar50_fixture(&name)).unwrap_err();
@@ -6674,7 +6680,7 @@ mod tests {
         }
 
         // With readable headers, opening leaves it to whoever reads the member.
-        let mut session = crate::read_session::ReadSession::new(options);
+        let mut session = crate::read_session::ReadSession::sharing(Default::default(), options);
         let volumes: Vec<_> = (1..=3)
             .map(|part| {
                 let name = format!("encrypted_multivol.part{part}.rar");
@@ -6888,7 +6894,10 @@ mod key_cache_extraction_tests {
     }
     #[test]
     fn read_session_debug_does_not_expose_password_bytes() {
-        let session = ReadSession::new(ArchiveReadOptions::with_password(b"secret"));
+        let session = ReadSession::sharing(
+            Default::default(),
+            ArchiveReadOptions::with_password(b"secret"),
+        );
         assert_eq!(
             format!("{session:?}"),
             "ReadSession { has_password: true, .. }"

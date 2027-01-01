@@ -1,12 +1,12 @@
 use super::set::{Later, Span};
 use super::Archive;
 use crate::extract_dir::write_into;
-use crate::extract_engine::{
-    extract_archive, extract_segments, segments, settle_volumes, DirExtraction,
-};
+use crate::extract_engine::{extract_archive, extract_segments, settle_volumes, DirExtraction};
 use crate::extraction_control::Select;
 use crate::extraction_links::Links;
 use crate::filename::LegacyNameEncoding;
+use crate::member::Place;
+use crate::output_links::{MakeLink, OpenOutput};
 use crate::{
     ArchiveMember, ArchiveReadOptions, Error, ExtractError, ExtractOptions, ExtractedDir,
     ExtractionDecision, Result,
@@ -208,38 +208,22 @@ impl Archive<'_> {
             if !self.set.is_set() {
                 return extract_archive(&self.set.start_volume, read, None, outputs);
             }
-            if let Some(extracted) = self.segmented(read, outputs) {
-                return extracted;
+            if let Some((volumes, segments)) = self.set.segments(read) {
+                let walk = |read: ArchiveReadOptions<'_>,
+                            at: &Place,
+                            open: &mut OpenOutput<'_>,
+                            link: &mut MakeLink<'_>| {
+                    let span = Some(Span::one(at));
+                    self.set
+                        .walk(read, None, span, open, Links::Emit(link), None)
+                };
+                return extract_segments(&volumes, segments, read, outputs, walk);
             }
         }
         settle_volumes(read, outputs, |read, open, link| {
             self.set
                 .walk(read, arriving, None, open, Links::Emit(link), None)
         })
-    }
-
-    /// None has the set read in one walk, which also reports what is wrong with it.
-    fn segmented(
-        &self,
-        read: ArchiveReadOptions<'_>,
-        outputs: &Mutex<DirExtraction<'_>>,
-    ) -> Option<Result<()>> {
-        if self.set.solid || read.salvage {
-            return None;
-        }
-        let volumes = self.set.every_volume(read).ok()?;
-        let segments = segments(&volumes, &read)?;
-        Some(extract_segments(
-            &volumes,
-            segments,
-            read,
-            outputs,
-            |read, at, open, link| {
-                let span = Some(Span::one(at));
-                self.set
-                    .walk(read, None, span, open, Links::Emit(link), None)
-            },
-        ))
     }
 }
 

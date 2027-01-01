@@ -5,7 +5,7 @@ use crate::{Error, ExtractedEntryMeta};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedOutput {
     pub name: Vec<u8>,
     /// The member's stored path, which flattening or renaming may move it from.

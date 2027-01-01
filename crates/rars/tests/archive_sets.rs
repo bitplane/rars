@@ -10,8 +10,8 @@ use rars::rar15_40::{CollectedVolumes, EntrySource};
 use rars::{
     Archive, ArchiveMember, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind,
     ExtractedLink, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, FeatureSet, Input,
-    MemberCoding, MemberSink, MissingPart, Rar50Scratch, ReadCancellation, ReadOptions,
-    VolumeStart, WriterResources,
+    MemberCoding, MemberOutcome, MemberSink, MissingPart, Rar50Scratch, ReadCancellation,
+    ReadOptions, ReadProgressEvent, VolumeStart, WriterResources,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -528,6 +528,45 @@ fn the_first_volume_alone_misses_no_other() {
 }
 
 #[test]
+fn a_set_of_one_volume_is_tested_as_a_set() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        for damaged in [None, Some(3)] {
+            let mut set = set_of(version, true, false, &[300, 200, 100, 400, 50]);
+            let [volume] = &mut set.volumes[..] else {
+                panic!("{} volumes", set.volumes.len())
+            };
+            if let Some(index) = damaged {
+                let data = &set.members[index].1[..50];
+                let at = volume.windows(data.len()).position(|window| window == data);
+                volume[at.unwrap()] ^= 1;
+            }
+            for threads in [1, 2, 8] {
+                let case = format!("{} {damaged:?} on {threads}", set.label);
+                let seen = Mutex::new(Vec::new());
+                let report = |event: ReadProgressEvent<'_>| match event {
+                    ReadProgressEvent::VolumeStarted { volume_index } => {
+                        seen.lock().unwrap().push((volume_index, None));
+                    }
+                    ReadProgressEvent::MemberFinished { index, outcome, .. } => {
+                        seen.lock().unwrap().push((index, Some(outcome)));
+                    }
+                    _ => {}
+                };
+                let options = ReadOptions::new().threads(threads).progress(&report);
+                let archive = Archive::open_with_options(set.volumes.clone(), options).unwrap();
+                let tested = archive.test();
+                let volume = tested.as_ref().err().map(|error| error.volume_index());
+                assert_eq!(volume, damaged.map(|_| Some(0)), "{case}");
+                let verified = 0..damaged.unwrap_or(set.members.len());
+                let verified = verified.map(|index| (index, Some(MemberOutcome::Verified)));
+                let expected: Vec<_> = std::iter::once((0, None)).chain(verified).collect();
+                assert_eq!(seen.into_inner().unwrap(), expected, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn volumes_found_by_the_caller_are_asked_for_when_needed_and_kept() {
     for set in plain_sets().iter().chain(&solid_sets()) {
         let case = &set.label;
@@ -787,6 +826,276 @@ fn a_salvaged_set_that_ends_early_reads_the_members_it_has_whole() {
             assert_eq!(extracted(&archive).unwrap(), whole, "{case}");
             archive.test().unwrap();
             assert_eq!(archive.parsed_volumes().unwrap().len(), there, "{case}");
+        }
+    }
+}
+
+type LeftOut = (Vec<u8>, usize, MissingPart);
+
+// What is left of a set around the volumes in `lost`: the members whole between them, and the
+// rest as they are left out, by their place among the volumes there are.
+fn around(set: &Set, lost: &[usize]) -> (Vec<Member>, Vec<LeftOut>) {
+    let there: Vec<_> = (0..set.volumes.len())
+        .filter(|volume| !lost.contains(volume))
+        .collect();
+    let (mut whole, mut cut) = (Vec::new(), Vec::new());
+    for run in there.chunk_by(|before, after| before + 1 == *after) {
+        let run = run[0]..run[run.len() - 1] + 1;
+        whole.extend(set.within(run.clone()).0);
+        for (member, span) in set.members.iter().zip(&set.spans) {
+            let held = span.start.max(run.start)..span.end.min(run.end);
+            let missing = match (span.start < run.start, span.end > run.end) {
+                _ if held.is_empty() => continue,
+                (false, false) => continue,
+                (true, false) => MissingPart::Start,
+                (false, true) => MissingPart::End,
+                (true, true) => MissingPart::Both,
+            };
+            let volume = there.iter().position(|&volume| volume == held.start);
+            cut.push((member.0.clone(), volume.unwrap(), missing));
+        }
+    }
+    (whole, cut)
+}
+
+#[test]
+fn a_set_reads_its_whole_members_on_both_sides_of_volumes_that_are_missing() {
+    for set in plain_sets() {
+        let count = set.volumes.len();
+        let middle = count / 2;
+        for lost in [
+            vec![0],
+            vec![middle],
+            vec![count - 1],
+            vec![1, middle + 1],
+            vec![0, middle, count - 1],
+        ] {
+            let case = format!("{} without {lost:?}", set.label);
+            let dir = scratch::case("archive-gaps");
+            let mut paths = set.write(&dir, 0..count);
+            for &volume in lost.iter().rev() {
+                std::fs::remove_file(paths.remove(volume)).unwrap();
+            }
+            let (whole, cut) = around(&set, &lost);
+            let settings = [
+                (1, ReadOptions::new().leave_out_incomplete(true)),
+                (2, ReadOptions::new().leave_out_incomplete(true)),
+                (8, ReadOptions::new().leave_out_incomplete(true)),
+                (4, ReadOptions::new().salvage(true)),
+            ];
+            for (threads, options) in settings {
+                let options = options.threads(threads);
+                let archive = Archive::open_with_options(&paths[..], options).unwrap();
+                assert_eq!(listed(&archive), names(&whole), "{case}");
+                let incomplete = archive.incomplete_members().unwrap().iter();
+                let incomplete: Vec<_> = incomplete
+                    .map(|member| (member.name.clone(), member.volume, member.missing))
+                    .collect();
+                assert_eq!(incomplete, cut, "{case}");
+                assert_eq!(read_each(&archive), whole, "{case}");
+                assert_eq!(extracted(&archive).unwrap(), whole, "{case}");
+                archive.test().unwrap();
+                let out = dir.join(format!("out-{threads}"));
+                let paths = archive.extract_all(&out).unwrap().paths;
+                let written = paths.iter().map(|path| {
+                    let name = path.file_name().unwrap().to_str().unwrap();
+                    (name.as_bytes().to_vec(), std::fs::read(path).unwrap())
+                });
+                assert!(written.eq(whole.iter().cloned()), "{case} on {threads}");
+            }
+            // Without the setting, one that a missing volume cuts fails.
+            let strict = Archive::open(&paths[..]).and_then(|archive| archive.test());
+            assert!(strict.is_err() || cut.is_empty(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn members_cut_by_volumes_in_the_wrong_order_are_left_out_once() {
+    // RAR 1.5 and 2.0 volumes carry no number, so only the members show it.
+    for version in [ArchiveVersion::Rar15, ArchiveVersion::Rar20] {
+        let mut set = set(version, true, false);
+        let carried = |volume: usize| {
+            let runs_in = |span: &std::ops::Range<usize>| span.start < volume && volume < span.end;
+            set.spans.iter().position(runs_in)
+        };
+        let pair = (1..set.volumes.len() - 1).find(|&volume| {
+            carried(volume).is_some()
+                && carried(volume + 1).is_some_and(|next| Some(next) != carried(volume))
+        });
+        let pair = pair.expect("no two volumes start inside different members");
+        set.volumes.swap(pair, pair + 1);
+        let dir = scratch::case("archive-wrong-order");
+        for threads in [1, 2, 8] {
+            let case = format!("{} on {threads}", set.label);
+            let options = ReadOptions::new().leave_out_incomplete(true);
+            let options = options.threads(threads);
+            let archive = Archive::open_with_options(set.volumes.clone(), options).unwrap();
+            assert!(archive.incomplete_members().unwrap().len() > 2, "{case}");
+            let out = dir.join(format!("{version:?}-{threads}"));
+            // One read twice would be refused as already there.
+            let extracted = archive.extract_all(&out).unwrap();
+            let written = extracted.paths.iter().map(|path| {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                (name.as_bytes().to_vec(), std::fs::read(path).unwrap())
+            });
+            let written: Vec<_> = written.collect();
+            assert!(written.iter().all(|member| set.members.contains(member)));
+            assert_eq!(names(&written), listed(&archive), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_partial_set_is_read_up_to_volumes_in_the_wrong_order() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let sizes: Vec<_> = (0..14).map(|index| 700 + index * 211).collect();
+        let set = set_of(version, true, false, &sizes);
+        let count = set.volumes.len();
+        assert!(count > 5, "{}: {count} volumes", set.label);
+        let dir = scratch::case("archive-gap-then-disorder");
+        let mut paths = set.write(&dir, 0..count);
+        std::fs::write(&paths[3], &set.volumes[4]).unwrap();
+        std::fs::write(&paths[4], &set.volumes[3]).unwrap();
+        std::fs::remove_file(paths.remove(1)).unwrap();
+        let (before, cut) = set.within(0..1);
+        let between = set.within(2..3).0;
+        let expected = [before, between].concat();
+        let leave_out = ReadOptions::new().leave_out_incomplete(true);
+        for options in [leave_out, ReadOptions::new().salvage(true)] {
+            let archive = Archive::open_with_options(&paths[..], options).unwrap();
+            let incomplete = archive.incomplete_members().unwrap();
+            assert_eq!(incomplete[0].name, cut[0].0, "{}", set.label);
+            let mut sink = Collect::default();
+            let failed = archive.extract_to(&mut sink).unwrap_err();
+            assert_eq!(*failed.root_cause(), Error::VolumeOutOfOrder);
+            assert_eq!(sink.verified(), expected, "{}", set.label);
+            assert!(!expected.is_empty());
+        }
+
+        // A set that is to be whole has none to give.
+        let whole = Archive::open(&paths[..]).unwrap();
+        assert!(whole.incomplete_members().is_err());
+        let cancelled = ReadCancellation::new();
+        cancelled.cancel();
+        let options = ReadOptions::new().leave_out_incomplete(true);
+        let partial = Archive::open_with_options(&paths[..], options).unwrap();
+        let stopped = partial.with(|options| options.cancellation(&cancelled));
+        let stopped = stopped.incomplete_members().unwrap_err();
+        assert_eq!(stopped.kind(), ErrorKind::Cancelled);
+        assert!(!partial.incomplete_members().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_set_is_tested_with_its_members_in_order_at_any_thread_count() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let mut set = set_of(
+            version,
+            true,
+            false,
+            &[300, 200, 5_000, 400, 50, 6_000, 90, 80],
+        );
+        let data = set.members[3].1[..50].to_vec();
+        let volume = &mut set.volumes[set.spans[3].start];
+        let at = volume.windows(50).position(|window| window == data);
+        volume[at.unwrap()] ^= 1;
+        for lost in [None, Some(0), Some(set.volumes.len() - 1)] {
+            let dir = scratch::case("archive-test-order");
+            let mut paths = set.write(&dir, 0..set.volumes.len());
+            if let Some(lost) = lost {
+                std::fs::remove_file(paths.remove(lost)).unwrap();
+            }
+            let mut told = Vec::new();
+            for threads in [1, 2, 8] {
+                let seen = Mutex::new(Vec::new());
+                let report = |event: ReadProgressEvent<'_>| {
+                    if let ReadProgressEvent::MemberFinished { index, outcome, .. } = event {
+                        seen.lock().unwrap().push((index, outcome, None));
+                    }
+                };
+                let handler = |member: &ArchiveMember, error: &Error| {
+                    let place = Some((member.volume_index(), error.to_string()));
+                    let failed = (member.index(), MemberOutcome::Failed, place);
+                    seen.lock().unwrap().push(failed);
+                    Ok(ExtractionErrorAction::Continue)
+                };
+                let options = ReadOptions::new()
+                    .leave_out_incomplete(true)
+                    .threads(threads)
+                    .on_member_error(&handler)
+                    .progress(&report);
+                let archive = Archive::open_with_options(&paths[..], options).unwrap();
+                archive.test().unwrap();
+                let seen = seen.lock().unwrap().clone();
+                let members = archive.members().unwrap();
+                let order: Vec<_> = seen.iter().map(|(index, ..)| *index).collect();
+                let mut expected: Vec<_> = (0..members.len()).collect();
+                let broken = members.iter().position(|member| member.meta.name == b"m3");
+                if let Some(broken) = broken {
+                    // The handler is told, and then that it finished.
+                    expected.insert(broken, broken);
+                }
+                assert_eq!(order, expected, "{} without {lost:?}", set.label);
+                let place = seen.iter().find_map(|(_, _, place)| place.as_ref());
+                let volume = broken.map(|broken| members[broken].volume_index());
+                assert_eq!(place.map(|(volume, _)| *volume), volume);
+                told.push(seen);
+            }
+            assert!(told.iter().all(|seen| *seen == told[0]), "{lost:?}");
+        }
+    }
+}
+
+#[test]
+fn a_solid_set_gives_the_members_that_verify_without_the_volumes_it_lost() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .solid(true)
+        .volume_size(Some(4096));
+    let noise = |seed: u32| half_noise(3_000, seed.wrapping_mul(2_654_435_761) | 1, b"solid ");
+    for index in 0..12u32 {
+        builder
+            .add_directory(format!("d{index}").into_bytes(), None, None)
+            .unwrap();
+        builder
+            .add_bytes(format!("m{index}").into_bytes(), noise(index), None, None)
+            .unwrap();
+    }
+    let volumes = builder.build_volumes(None).unwrap();
+    let count = volumes.len();
+    assert!(count > 4, "{count} volumes");
+    let dir = scratch::case("archive-solid-gap");
+    for lost in [0, count / 2] {
+        let paths: Vec<_> = (0..count)
+            .map(|index| dir.join(format!("lost{lost}.part{}.rar", index + 1)))
+            .collect();
+        for (index, path) in paths.iter().enumerate().filter(|(index, _)| *index != lost) {
+            std::fs::write(path, &volumes[index]).unwrap();
+        }
+        let there: Vec<_> = paths.iter().filter(|path| path.exists()).collect();
+        let failed = Mutex::new(Vec::new());
+        let handler = |member: &ArchiveMember, _: &Error| {
+            failed.lock().unwrap().push(member.index());
+            Ok(ExtractionErrorAction::Continue)
+        };
+        let options = ReadOptions::new()
+            .leave_out_incomplete(true)
+            .on_member_error(&handler);
+        let there: Vec<PathBuf> = there.into_iter().cloned().collect();
+        let archive = Archive::open_with_options(there, options).unwrap();
+        let out = dir.join(format!("out{lost}"));
+        let extracted = archive.extract_all(&out).unwrap();
+        let failed = failed.lock().unwrap();
+        let members = archive.members().unwrap();
+        assert!(!failed.is_empty() && failed.len() < members.len());
+        assert_eq!(extracted.paths.len() + failed.len(), members.len());
+        for member in members.iter().filter(|member| member.meta.has_payload()) {
+            let name = member.meta.name_lossy();
+            let index: u32 = name[1..].parse().unwrap();
+            match std::fs::read(out.join(&name)) {
+                Ok(data) => assert!(data == noise(index), "{name}"),
+                Err(_) => assert!(failed.contains(&member.index()), "{name}"),
+            }
         }
     }
 }

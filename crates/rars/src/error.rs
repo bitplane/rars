@@ -533,6 +533,11 @@ impl std::error::Error for Error {
 
 const PUBLISHING: &str = "publishing";
 
+pub(crate) const SAME_OUTPUT_PATH: Error =
+    Error::InvalidHeader("multiple archive entries map to the same output path");
+pub(crate) const LINK_TARGET_NOT_EXTRACTED: Error =
+    Error::InvalidHeader("RAR 5 redirection target was not extracted earlier");
+
 impl Error {
     pub(crate) const fn unsupported(family: ArchiveFamily, feature: &'static str) -> Self {
         Self::UnsupportedFeature {
@@ -586,13 +591,22 @@ impl Error {
     /// name the file system refuses, such as one that is too long, isn't: it
     /// is an I/O error, but the next member's name may do. A
     /// [member error handler](crate::ArchiveReadOptions::with_member_error_handler)
-    /// can abort on it, as `rars` does.
+    /// can abort on it.
     pub fn ends_extraction(&self) -> bool {
         match self.kind() {
             ErrorKind::Io => !matches!(self.root_cause(), Self::Io(error) if error.refused_name),
             ErrorKind::BadPassword => !matches!(self.root_cause(), Self::WrongMemberPassword),
             _ => false,
         }
+    }
+
+    /// Whether a member failed for where it was to be written, which says nothing of its data.
+    #[doc(hidden)]
+    pub fn is_of_output(&self) -> bool {
+        let root = self.root_cause();
+        matches!(self.kind(), ErrorKind::Io | ErrorKind::UnsafePath)
+            || *root == SAME_OUTPUT_PATH
+            || *root == LINK_TARGET_NOT_EXTRACTED
     }
 
     fn context_source(&self) -> Option<&Self> {

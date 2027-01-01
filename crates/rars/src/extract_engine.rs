@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-pub(crate) use volumes::segments;
+pub(crate) use volumes::{read_segments, segments, Segment};
 pub use volumes::{
     walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSet, Volumes,
 };
@@ -625,6 +625,11 @@ impl<'a> ExtractEngine<'a> {
             self.publish_verified()?;
         }
         Ok(false)
+    }
+
+    /// Whether the member to settle next has an output.
+    pub(crate) fn next_has_output(&self) -> bool {
+        matches!(self.unsettled.front(), Some(Opened::Output))
     }
 
     /// Whether the member to settle next failed by its name.
@@ -1226,9 +1231,7 @@ impl<'a> ExtractEngine<'a> {
         if !self.planned_paths.insert(path.to_path_buf())
             && self.overwrite == OverwritePolicy::Never
         {
-            return Err(crate::Error::InvalidHeader(
-                "multiple archive entries map to the same output path",
-            ));
+            return Err(crate::error::SAME_OUTPUT_PATH);
         }
         Ok(())
     }
@@ -1273,9 +1276,7 @@ impl<'a> ExtractEngine<'a> {
                 },
             };
             if made_here {
-                return Err(crate::Error::InvalidHeader(
-                    "multiple archive entries map to the same output path",
-                ));
+                return Err(crate::error::SAME_OUTPUT_PATH);
             }
             if !self.publisher.state().may_be_there() {
                 return Err(self.already_exists(destination));
@@ -1303,9 +1304,7 @@ impl<'a> ExtractEngine<'a> {
                 }
             };
             if ours && !self.publisher.state().may_replace(destination, directory) {
-                return Err(crate::Error::InvalidHeader(
-                    "multiple archive entries map to the same output path",
-                ));
+                return Err(crate::error::SAME_OUTPUT_PATH);
             }
             return Ok(());
         }
@@ -1381,8 +1380,7 @@ impl<'a> ExtractEngine<'a> {
         drop(publisher);
         let name = relative.file_name().expect("output path has a name");
         let mode = staged::file_create_mode(meta, self.restore_modes);
-        let repeated =
-            || crate::Error::InvalidHeader("multiple archive entries map to the same output path");
+        let repeated = || crate::error::SAME_OUTPUT_PATH;
         let (path, file, created_mode, identity) = match self.overwrite {
             OverwritePolicy::Never => match dir.create_file(name, mode) {
                 Ok(file) => (destination, file, Some(mode), None),

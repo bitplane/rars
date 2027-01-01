@@ -797,9 +797,7 @@ pub fn link_source_path<'a>(
     created_paths
         .get(target)
         .map(PathBuf::as_path)
-        .ok_or(Error::InvalidHeader(
-            "RAR 5 redirection target was not extracted earlier",
-        ))
+        .ok_or(crate::error::LINK_TARGET_NOT_EXTRACTED)
 }
 
 fn prepare_link_destination(path: &Path, overwrite: OverwritePolicy) -> std::io::Result<()> {

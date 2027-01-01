@@ -1,7 +1,8 @@
-use super::volumes::{walk_selected_volumes, walk_volumes, Segment, VolumeSet, Volumes};
+use super::volumes::{
+    read_segments, walk_selected_volumes, walk_volumes, Segment, VolumeSet, Volumes,
+};
 use super::{restore_output_metadata, ExtractEngine, Warning};
-use crate::extract_dir::{ExtractError, ExtractedDir, SkippedLink};
-use crate::extraction_control::PasswordProof;
+use crate::extract_dir::{ExtractError, ExtractedDir, OnLeftOut, SkippedLink};
 use crate::member::Place;
 use crate::member_batches::Settles;
 use crate::output_links::{MakeLink, OpenOutput, Select, Settled};
@@ -26,6 +27,9 @@ pub struct DirMode {
     pub flatten: bool,
     /// Follows "`<path>` already exists" when `overwrite` is `Never` refuses a file.
     pub exists_hint: &'static str,
+    /// Refuses to replace a member's file under a name that only the file system takes for its,
+    /// and leaves a directory stored with no time the one it had.
+    pub careful: bool,
 }
 
 /// The engine behind [`crate::ParsedFile::extract_to_dir`] and the Python binding's `extractall`.
@@ -59,10 +63,12 @@ impl<'a> DirExtraction<'a> {
             ExtractEngine::new(out_dir, mode.overwrite, mode.in_place, mode.flatten, family);
         engine.legacy_name_encoding(encoding);
         engine.exists_hint(mode.exists_hint);
-        engine.leave_directory_time();
+        if !mode.careful {
+            engine.leave_directory_time();
+        }
         engine.refuse_decoded_repeats();
         engine.look_in_made_directories();
-        if mode.overwrite == OverwritePolicy::Always {
+        if mode.overwrite == OverwritePolicy::Always && !mode.careful {
             engine.allow_overwrite_aliases();
         }
         if !mode.restore_times {
@@ -72,27 +78,50 @@ impl<'a> DirExtraction<'a> {
             engine.ignore_modes();
         }
         engine.symlinks(mode.symlinks);
-        let skipped_links = Arc::new(Mutex::new(Vec::new()));
-        let skipped = Arc::clone(&skipped_links);
-        engine.warn_to(Box::new(move |warning| {
-            if let Warning::SkippedLink { stored, target, .. } = warning {
-                skipped
-                    .lock()
-                    .expect("skipped links lock poisoned")
-                    .push(SkippedLink {
-                        name: stored.to_vec(),
-                        target: target.to_vec(),
-                    });
-            }
-        }));
-        Self {
+        let mut extraction = Self {
             engine,
-            skipped_links,
+            skipped_links: Arc::default(),
             listed_once: mode.overwrite == OverwritePolicy::Always,
             drops_broken: false,
             #[cfg(any(unix, windows))]
             link_target: None,
-        }
+        };
+        extraction.note_left_out(None);
+        extraction
+    }
+
+    /// See [`ExtractEngine::keep_unverified_in_place`].
+    pub(crate) fn keep_cut_off(&mut self) {
+        self.engine.keep_unverified_in_place();
+    }
+
+    fn note_left_out(&mut self, report: Option<OnLeftOut<'a>>) {
+        let skipped = Arc::clone(&self.skipped_links);
+        self.engine.warn_to(Box::new(move |warning| {
+            let told = match warning {
+                Warning::Unnamed => (&[][..], None),
+                Warning::SkippedLink {
+                    name,
+                    stored,
+                    target,
+                } => {
+                    let link = SkippedLink {
+                        name: stored.to_vec(),
+                        target: target.to_vec(),
+                    };
+                    let mut skipped = skipped.lock().expect("skipped links lock poisoned");
+                    skipped.push(link);
+                    (name, Some(target))
+                }
+            };
+            if let Some(OnLeftOut(report)) = report {
+                report(told.0, told.1);
+            }
+        }));
+    }
+
+    pub(crate) fn on_left_out(&mut self, report: OnLeftOut<'a>) {
+        self.note_left_out(Some(report));
     }
 
     /// See [`ExtractEngine::mark_of_the_web`].
@@ -108,6 +137,10 @@ impl<'a> DirExtraction<'a> {
     /// Keeps nothing of a member that failed, even of a salvaged one.
     pub(crate) fn drop_broken(&mut self) {
         self.drops_broken = true;
+    }
+
+    pub(crate) fn next_has_output(&self) -> bool {
+        self.engine.next_has_output()
     }
 
     /// The engine, to say how this run fits in with what is outside it.
@@ -142,11 +175,8 @@ impl<'a> DirExtraction<'a> {
                 (ended, published)
             }
         };
-        let mut paths: Vec<_> = ended
-            .published
-            .into_iter()
-            .map(|output| output.path)
-            .collect();
+        let outputs = ended.published;
+        let mut paths: Vec<_> = outputs.iter().map(|output| output.path.clone()).collect();
         if self.listed_once {
             let mut seen = HashSet::new();
             paths.reverse();
@@ -174,6 +204,7 @@ impl<'a> DirExtraction<'a> {
             paths,
             skipped_links,
             refused_metadata,
+            outputs,
         })
     }
 }
@@ -279,7 +310,7 @@ pub fn extract_volumes(
     outputs: &Mutex<impl Outputs + Send>,
 ) -> crate::Result<()> {
     if let Some(volumes) = set.opened() {
-        if let Some(segments) = super::volumes::segments(volumes, &read) {
+        if let Some(segments) = super::volumes::segments(volumes, &[], &[], &read) {
             return extract_segments(volumes, segments, read, outputs, |read, at, open, link| {
                 let run = crate::volume_extract::VolumeSelection {
                     volume: at.volume,
@@ -374,41 +405,22 @@ pub(crate) fn extract_segments<V: Borrow<crate::ParsedFile>>(
         &mut MakeLink<'_>,
     ) -> crate::Result<()>,
 ) -> crate::Result<()> {
-    let outputs = &Mutex::new(PublishInline(outputs));
-    // One walk would know the password by what it opened in the volumes before.
-    let proof = PasswordProof::default();
-    let read = crate::ArchiveReadOptions {
-        password_proof: Some(&proof),
-        ..read
-    };
-    for segment in segments {
-        let (Segment::Whole(_, first) | Segment::Split(first)) = &segment;
-        proof.seek(&read, read.member_errors.is_some(), |password| {
-            let volume = volumes[first.volume].borrow();
-            volume.drivers().password_fits(password, &read)
-        });
-        match &segment {
-            Segment::Whole(archive, first) => {
-                let handler = |member: &crate::ArchiveMember, error: &crate::Error| {
-                    let at = member.index();
-                    let member = member.clone();
-                    let member = member.at(first.index + at, first.volume, first.file + at);
-                    let caller = read.member_errors.expect("installed only over a handler");
-                    (caller.0)(&member, error)
-                };
-                read.volume_started(first.volume);
-                let read = read
-                    .tracked_from(first.index)
-                    .wrapping_member_errors(&handler);
-                extract_archive(archive, read, None, outputs)
-                    .map_err(|error| error.in_member_volume(first.volume))?;
-            }
-            Segment::Split(at) => settle_volumes(read, outputs, |read, open, link| {
+    let alone = segments.len() == 1;
+    let inline = &Mutex::new(PublishInline(outputs));
+    read_segments(
+        volumes,
+        segments,
+        read,
+        |archive, read| match alone {
+            true => extract_archive(archive, read, None, outputs),
+            false => extract_archive(archive, read, None, inline),
+        },
+        |read, at| {
+            settle_volumes(read, inline, |read, open, link| {
                 walk_split(read, at, open, link)
-            })?,
-        }
-    }
-    Ok(())
+            })
+        },
+    )
 }
 
 /// Publishes on the calling thread throughout: a publish thread, once started for one segment,
