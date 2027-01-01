@@ -215,6 +215,9 @@ pub use output_staging::OverwritePolicy;
 pub use progress::{WriteOperation, WriteProgress, WriteProgressEvent};
 pub use rar15_40::SkippedBlock;
 pub use reader_scratch::Rar50Scratch;
+pub use repair_fallback::{
+    repair, repair_to_path, repair_to_path_with_options, repair_with_options,
+};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -2319,16 +2322,16 @@ impl ArchiveReader {
     }
 
     fn read_owned_cached(
-        input: Vec<u8>,
+        input: impl AsRef<[u8]> + Into<Arc<[u8]>>,
         options: ArchiveReadOptions<'_>,
         key_cache: Arc<crate::key_cache::KeyCache>,
     ) -> Result<ParsedFile> {
         options.check_cancelled()?;
-        let signature =
-            find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
+        let signature = find_archive_start(input.as_ref(), SFX_SCAN_LIMIT)
+            .ok_or(Error::UnsupportedSignature)?;
         parse_source::parse(
             signature,
-            parse_source::ParseSource::Owned(input),
+            parse_source::ParseSource::Shared(input.into()),
             options,
             key_cache,
         )

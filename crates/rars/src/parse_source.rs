@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub(crate) enum ParseSource<'i> {
     Borrowed(&'i [u8]),
-    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
     /// A seekable source `len` bytes long, read through `cursor`.
     Reader {
         cursor: SourceCursor,

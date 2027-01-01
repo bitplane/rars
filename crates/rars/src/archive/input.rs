@@ -26,7 +26,7 @@ pub enum Input {
 }
 
 #[doc(hidden)]
-pub struct OpenedFile(pub(super) ParsedFile);
+pub struct OpenedFile(pub(crate) ParsedFile);
 
 impl Input {
     pub fn reader(reader: impl Read + Seek + Send + 'static) -> Self {

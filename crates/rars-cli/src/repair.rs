@@ -26,13 +26,12 @@ pub(crate) fn cmd_repair(args: RepairArgs, progress: CliProgress) -> CliResult<(
     let report = with_password_prompt(&mut password, |password| {
         progress.spinner("Repairing archive");
         let _held = interrupt::hold();
-        rars::ArchiveReader::repair_path_to_path_with_options(
-            &paths[0],
-            &paths[1],
-            rars::ArchiveReadOptions::with_optional_password(password)
-                .with_cancellation(interrupt::token()),
-        )
-        .inspect_err(|_| progress.clear())
+        let mut options = rars::ReadOptions::new().cancellation(interrupt::token());
+        if let Some(password) = password {
+            options = options.password(password);
+        }
+        rars::repair_to_path_with_options(&paths[0], &paths[1], options)
+            .inspect_err(|_| progress.clear())
     })?
     .map_err(|error| repair_error(&paths[0], error))?;
     progress.finish("Repair complete");
