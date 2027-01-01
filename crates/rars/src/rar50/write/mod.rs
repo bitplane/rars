@@ -467,10 +467,9 @@ pub(crate) fn write_streaming_archive_with_progress(
     )
 }
 
-/// As [`write_streaming_archive_to`], seeking back to fill in stored members' headers so each is read once,
-/// and writing a member over 64 MiB as it is packed rather than spooling it.
+/// [`write_seekable_archive_with_progress`] without the progress.
 #[cfg(test)]
-pub(crate) fn write_seekable_archive_to<W: Write + Seek>(
+pub(crate) fn write_seekable_archive_to<W: Read + Write + Seek>(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -480,9 +479,10 @@ pub(crate) fn write_seekable_archive_to<W: Write + Seek>(
     write_seekable_archive_with_progress(entries, options, extras, resources, None, output)
 }
 
-/// As [`write_seekable_archive_to`], reporting progress as it goes.
-#[cfg(test)]
-pub(crate) fn write_seekable_archive_with_progress<W: Write + Seek>(
+/// As [`write_streaming_archive_with_progress`], seeking back to fill in stored members' headers so each
+/// is read once, writing a member over 64 MiB as it is packed rather than spooling it, and reading
+/// `output` back for a recovery record instead of spooling a copy.
+pub(crate) fn write_seekable_archive_with_progress<W: Read + Write + Seek>(
     entries: &[ArchiveEntry],
     options: WriterOptions,
     extras: ArchiveExtras<'_>,
@@ -497,28 +497,6 @@ pub(crate) fn write_seekable_archive_with_progress<W: Write + Seek>(
         resources,
         progress.map(ProgressReporter),
         crate::write_stream::CallerOutput::seekable(output)
-            .streaming_above(crate::write_stream::stream_members_above()),
-    )
-}
-
-/// As [`write_streaming_archive_with_progress`], seeking back to fill in stored members' headers so each
-/// is read once, writing a member over 64 MiB as it is packed rather than spooling it, and reading
-/// `output` back for a recovery record instead of spooling a copy.
-pub(crate) fn write_readable_archive_with_progress<W: Read + Write + Seek>(
-    entries: &[ArchiveEntry],
-    options: WriterOptions,
-    extras: ArchiveExtras<'_>,
-    resources: &WriterResources,
-    progress: Option<&dyn WriteProgress>,
-    output: &mut W,
-) -> Result<()> {
-    write_archive_reporting(
-        entries,
-        options,
-        extras,
-        resources,
-        progress.map(ProgressReporter),
-        crate::write_stream::CallerOutput::readable(output)
             .streaming_above(crate::write_stream::stream_members_above()),
     )
 }

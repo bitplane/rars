@@ -611,7 +611,7 @@ fn a_record_read_back_covers_headers_patched_in_place() {
                 extras(lock).with_recovery_percent(Some(5)),
                 &resources,
                 None,
-                CallerOutput::readable(&mut output).streaming_above(ABOVE),
+                CallerOutput::seekable(&mut output).streaming_above(ABOVE),
             )
             .unwrap();
             // The packed windows, not a mirror of the archive.

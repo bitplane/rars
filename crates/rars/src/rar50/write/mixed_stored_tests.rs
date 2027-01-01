@@ -58,9 +58,7 @@ fn options(features: FeatureSet) -> WriterOptions {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Output {
     Stream,
-    /// Seekable but write-only, so recovery mirrors the archive.
     Seekable,
-    Readable,
 }
 
 fn write(
@@ -74,7 +72,6 @@ fn write(
     let caller = match output {
         Output::Stream => CallerOutput::stream(written.get_mut()),
         Output::Seekable => CallerOutput::seekable(&mut written),
-        Output::Readable => CallerOutput::readable(&mut written),
     };
     write_archive_reporting(entries, options(features), extras, &resources, None, caller)?;
     Ok(written.into_inner())
@@ -109,26 +106,30 @@ fn stored_members_beside_compressed_ones_are_read_once_on_a_seekable_output() {
         blake2sp: true,
         ..FeatureSet::store_only()
     };
-    for output in [Output::Seekable, Output::Readable] {
-        let (first, first_reads) = counted(loud.clone());
-        let (second, second_reads) = counted(louder.clone());
-        let entries = [
-            ArchiveEntry::new(b"loud".to_vec(), first),
-            ArchiveEntry::new(b"quiet".to_vec(), EntrySource::from_bytes(quiet.clone())),
-            ArchiveEntry::new(b"louder".to_vec(), second),
-        ];
-        let archive = write(&entries, features, ArchiveExtras::default(), output).unwrap();
-        read_back(
-            &archive,
-            &[(b"loud", &loud), (b"quiet", &quiet), (b"louder", &louder)],
-            None,
-        );
-        for reads in [first_reads, second_reads] {
-            // Its samples, then the copy: never a whole read just to hash it.
-            assert_eq!(reads.opens.load(Ordering::Relaxed), 2, "{output:?}");
-            let read = reads.bytes.load(Ordering::Relaxed);
-            assert!(read < 2 * NOISE as u64, "{output:?}: {read} bytes read");
-        }
+    let (first, first_reads) = counted(loud.clone());
+    let (second, second_reads) = counted(louder.clone());
+    let entries = [
+        ArchiveEntry::new(b"loud".to_vec(), first),
+        ArchiveEntry::new(b"quiet".to_vec(), EntrySource::from_bytes(quiet.clone())),
+        ArchiveEntry::new(b"louder".to_vec(), second),
+    ];
+    let archive = write(
+        &entries,
+        features,
+        ArchiveExtras::default(),
+        Output::Seekable,
+    )
+    .unwrap();
+    read_back(
+        &archive,
+        &[(b"loud", &loud), (b"quiet", &quiet), (b"louder", &louder)],
+        None,
+    );
+    for reads in [first_reads, second_reads] {
+        // Its samples, then the copy: never a whole read just to hash it.
+        assert_eq!(reads.opens.load(Ordering::Relaxed), 2);
+        let read = reads.bytes.load(Ordering::Relaxed);
+        assert!(read < 2 * NOISE as u64, "{read} bytes read");
     }
 }
 
@@ -228,13 +229,11 @@ fn seekable_and_stream_outputs_write_the_same_mixed_archive() {
         let (streamed, stream_opens) = run(Output::Stream);
         let password = (case.headers || case.passwords).then_some(b"secret".as_slice());
         read_back(&streamed, &members, password);
-        for output in [Output::Seekable, Output::Readable] {
-            let (archive, opens) = run(output);
-            assert!(archive == streamed, "{case:?} {output:?}");
-            // A solid chain is coded whole; otherwise the hashing read is saved.
-            let saved = usize::from(!case.solid);
-            assert_eq!(opens + saved, stream_opens, "{case:?} {output:?}");
-        }
+        let (archive, opens) = run(Output::Seekable);
+        assert!(archive == streamed, "{case:?}");
+        // A solid chain is coded whole; otherwise the hashing read is saved.
+        let saved = usize::from(!case.solid);
+        assert_eq!(opens + saved, stream_opens, "{case:?}");
     }
 }
 

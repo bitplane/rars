@@ -1632,7 +1632,7 @@ impl Builder {
             SingleOutput::File(output) => {
                 let mut output = EmissionWriter::new(output, reporting);
                 self.write_legacy_single(
-                    crate::write_stream::readable_output(&mut output),
+                    crate::write_stream::seekable_output(&mut output),
                     resources,
                     Some(&progress),
                 )?;
@@ -2198,7 +2198,7 @@ impl Builder {
         }
         let converted = self.rar50_entries_with_resources(resources)?;
         match output {
-            SingleOutput::File(output) => rar50::write_readable_archive_with_progress(
+            SingleOutput::File(output) => rar50::write_seekable_archive_with_progress(
                 &converted.entries,
                 self.rar50_options(),
                 extras,
