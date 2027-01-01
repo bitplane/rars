@@ -3463,8 +3463,8 @@ fn repair(
     let source = archive_input(source, cancellation.map(|token| &token.inner))?;
     check_python_cancellation(cancellation)?;
     py.detach(|| {
-        let read_options = python_read_options(options, password);
-        let (data, report) = repair_core(source, read_options.as_read(), output.as_deref())?;
+        let options = python_read_options(options, password);
+        let (data, report) = repair_core(source, options, output.as_deref())?;
         Ok(RepairResult {
             data,
             report: report.into(),
@@ -3477,30 +3477,14 @@ fn repair(
 /// `None` comes back.
 fn repair_core(
     source: ArchiveInput,
-    options: rars_rs::ArchiveReadOptions<'_>,
+    options: rars_rs::ReadOptions<'_>,
     output: Option<&Path>,
 ) -> PyResult<(Option<Vec<u8>>, rars_rs::RecoveryRepairReport)> {
-    use rars_rs::ArchiveReader;
-    match (source, output) {
-        (ArchiveInput::Bytes(bytes), Some(output)) => {
-            ArchiveReader::repair_to_path_with_options(&bytes, output, options).map(|r| (None, r))
-        }
-        (ArchiveInput::Path(path), Some(output)) => {
-            ArchiveReader::repair_path_to_path_with_options(path, output, options)
-                .map(|report| (None, report))
-        }
-        (ArchiveInput::Reader(reader), Some(output)) => {
-            ArchiveReader::repair_reader_to_path_with_options(reader, output, options)
-                .map(|report| (None, report))
-        }
-        (ArchiveInput::Bytes(bytes), None) => ArchiveReader::repair_with_options(&bytes, options)
+    match output {
+        Some(output) => rars_rs::repair_to_path_with_options(source, output, options)
+            .map(|report| (None, report)),
+        None => rars_rs::repair_with_options(source, options)
             .map(|repaired| (Some(repaired.data), repaired.report)),
-        (ArchiveInput::Path(path), None) => ArchiveReader::repair_path_with_options(path, options)
-            .map(|repaired| (Some(repaired.data), repaired.report)),
-        (ArchiveInput::Reader(reader), None) => {
-            ArchiveReader::repair_reader_with_options(reader, options)
-                .map(|repaired| (Some(repaired.data), repaired.report))
-        }
     }
     .map_err(map_error)
 }
@@ -4911,7 +4895,7 @@ mod tests {
     fn repair_parse_cancellation_does_not_enter_damaged_header_fallback() {
         let token = CancellationToken::new();
         token.cancel();
-        let options = rars_rs::ArchiveReadOptions::default().with_cancellation(&token.inner);
+        let options = rars_rs::ReadOptions::new().cancellation(&token.inner);
         Python::initialize();
         let source = ArchiveInput::Bytes(b"not an archive".to_vec());
         let error = repair_core(source, options, None).unwrap_err();
