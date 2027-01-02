@@ -4,29 +4,20 @@ use crate::{ArchiveMember, ArchiveReadOptions, EntrySource, Error, ParsedFile, R
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Disk policy for [`ParsedFile::stage_rewrite_sources`].
-///
-/// The directory must already exist and be trusted: private files are reopened
-/// by path. Payloads are plaintext, even for encrypted input. Cleanup on drop is
-/// best effort, not secure erasure; process termination may leave files behind.
-/// The byte limit covers retained payloads only, not filesystem overhead,
-/// discarded solid dependencies, decoder workspace or writer output spools.
+/// Where payloads are staged, and the inclusive limit on how many of their bytes are at once.
 #[derive(Debug, Clone)]
-pub struct RewriteStaging {
-    /// Existing, trusted directory for private temporary payload files.
-    pub directory: PathBuf,
-    /// Inclusive limit on the sum of retained, uncompressed payload bytes.
-    pub max_staged_bytes: u64,
+pub(crate) struct RewriteStaging {
+    pub(crate) directory: PathBuf,
+    pub(crate) max_staged_bytes: u64,
 }
 
 /// Only a set's last part records a split member's whole size, so it is carried onto the first.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct VolumeSetMember {
+pub(crate) struct VolumeSetMember {
     /// Counting the set's first volume as 0.
-    pub volume_index: usize,
-    pub index_in_volume: usize,
-    pub member: ArchiveMember,
+    pub(crate) volume_index: usize,
+    pub(crate) index_in_volume: usize,
+    pub(crate) member: ArchiveMember,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -59,8 +50,10 @@ mod pipeline {
 
 impl ParsedFile {
     /// Set rewrites number members by this list, each counted once however many volumes it spans.
-    #[doc(hidden)]
-    pub fn volume_set_members(&self, later_volumes: &[ParsedFile]) -> Result<Vec<VolumeSetMember>> {
+    pub(crate) fn volume_set_members(
+        &self,
+        later_volumes: &[Arc<ParsedFile>],
+    ) -> Result<Vec<VolumeSetMember>> {
         let broken = |volume: usize| Error::InVolume {
             index: volume,
             source: Box::new(Error::InvalidHeader(
@@ -69,7 +62,10 @@ impl ParsedFile {
         };
         let mut members: Vec<VolumeSetMember> = Vec::new();
         let mut pending = false;
-        for (volume, archive) in std::iter::once(self).chain(later_volumes).enumerate() {
+        for (volume, archive) in std::iter::once(self)
+            .chain(later_volumes.iter().map(Arc::as_ref))
+            .enumerate()
+        {
             for (index_in_volume, member) in archive.members().enumerate() {
                 let split_after = member.meta.is_split_after;
                 if member.meta.is_split_before {
@@ -83,14 +79,16 @@ impl ParsedFile {
                         .ok_or_else(|| broken(volume))?;
                     if !split_after {
                         first.member.meta.unpacked_size = member.meta.unpacked_size;
+                        first.member.place.size_unknown = member.place.size_unknown;
                     }
                 } else if pending {
                     return Err(broken(volume));
                 } else {
+                    let index = members.len();
                     members.push(VolumeSetMember {
                         volume_index: volume,
                         index_in_volume,
-                        member,
+                        member: member.at(index, volume, index_in_volume),
                     });
                 }
                 pending = split_after;
@@ -106,14 +104,13 @@ impl ParsedFile {
     }
 
     /// Indices follow [`Self::volume_set_members`], so a split member stages whole.
-    #[doc(hidden)]
-    pub fn with_rewrite_sources_from_volumes<T>(
+    pub(crate) fn with_rewrite_sources_from_volumes<T>(
         &self,
-        later_volumes: &[ParsedFile],
+        later_volumes: &[Arc<ParsedFile>],
         indices: &[usize],
         options: ArchiveReadOptions<'_>,
         staging: &RewriteStaging,
-        progress: Option<Arc<dyn crate::WriteProgress>>,
+        progress: Option<&dyn crate::WriteProgress>,
         consume: impl FnOnce(Vec<EntrySource>) -> Result<T>,
     ) -> Result<T> {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -143,7 +140,7 @@ impl ParsedFile {
     }
 
     /// Members as a rewrite numbers them: this archive's own, or the set's when it continues.
-    fn rewrite_members(&self, later_volumes: &[ParsedFile]) -> Result<Vec<ArchiveMember>> {
+    fn rewrite_members(&self, later_volumes: &[Arc<ParsedFile>]) -> Result<Vec<ArchiveMember>> {
         if later_volumes.is_empty() {
             return Ok(self.members().collect());
         }
@@ -153,83 +150,22 @@ impl ParsedFile {
             .map(|member| member.member)
             .collect())
     }
-
-    /// Supply verified payloads on demand during one writer call. Decoding uses
-    /// one archive-order traversal, including required solid predecessors.
-    /// Sources belong to one write in this call only: assign each source to one
-    /// output member, and do not retain it after the call returns.
-    /// The staging limit covers simultaneously retained plaintext payloads.
-    /// Writers release compressed payload sources when no reread is needed;
-    /// stored fallback can retain sources through emission. Output streams may
-    /// contain a prefix on failure; use staged path publication for rollback.
-    pub fn with_rewrite_sources<T>(
-        &self,
-        indices: &[usize],
-        options: ArchiveReadOptions<'_>,
-        staging: &RewriteStaging,
-        progress: Option<Arc<dyn crate::WriteProgress>>,
-        consume: impl FnOnce(Vec<EntrySource>) -> Result<T>,
-    ) -> Result<T> {
-        self.with_rewrite_sources_from_volumes(&[], indices, options, staging, progress, consume)
-    }
-
-    /// Verify and stage selected payloads in one archive-order extraction pass.
-    ///
-    /// Indices count all members, including directories and redirections, but
-    /// selected indices must identify distinct, unsplit payload members. Results
-    /// follow the requested order. Metadata must be transferred separately.
-    /// Solid predecessors are decoded and verified even when not selected;
-    /// unrelated independent payloads and the suffix after the last selection
-    /// are not decoded. Read options apply to this entire traversal.
-    ///
-    /// No sources are returned on failure. Successful sources can be reopened
-    /// independently without reading the archive again. Temporary files survive
-    /// until the last source or open reader drops. This stages the entire
-    /// selection before returning, with an explicit disk limit; it is not a
-    /// total memory limit or an incremental writer pipeline. Bare WebAssembly
-    /// has no disk, so there the payloads are held in memory, under the same limit.
-    pub fn stage_rewrite_sources(
-        &self,
-        indices: &[usize],
-        options: ArchiveReadOptions<'_>,
-        staging: &RewriteStaging,
-    ) -> Result<Vec<EntrySource>> {
-        self.stage_rewrite_sources_with_progress(indices, options, staging, None)
-    }
-
-    /// Staging with a separate [`crate::WriteOperation::Staging`] progress phase.
-    /// Counts decoded bytes, including discarded solid predecessors. Entry indices
-    /// count decoded payloads in traversal order, not original archive indices.
-    /// Byte progress precedes integrity verification; finished events follow it.
-    /// Declared progress totals saturate at `u64::MAX`.
-    ///
-    /// Callback cancellation is checked around reports, between members and at
-    /// bounded output writes. Supply `options.cancellation` to also interrupt
-    /// decoder work that has not produced output. Blocked I/O cannot be preempted.
-    pub fn stage_rewrite_sources_with_progress(
-        &self,
-        indices: &[usize],
-        options: ArchiveReadOptions<'_>,
-        staging: &RewriteStaging,
-        progress: Option<Arc<dyn crate::WriteProgress>>,
-    ) -> Result<Vec<EntrySource>> {
-        native::stage(self, &[], indices, options, staging, progress, None)
-    }
 }
 
 mod native {
     use super::*;
     use crate::atomic64::AtomicU64;
     use crate::extraction_links::Links;
+    use crate::read_progress::{ReadProgress, ReadProgressEvent, ReadTracker};
     use crate::volume_extract::VolumeInput;
     use crate::{
-        streaming::Spool, Error, ExtractionDecision, WriteOperation, WriteProgress,
-        WriteProgressEvent, WriterResources,
+        streaming::Spool, Error, ExtractionDecision, ReadCancellation, WriteOperation,
+        WriteProgress, WriteProgressEvent, WriterResources,
     };
     use std::sync::atomic::Ordering;
     use std::{
-        cell::{Cell, RefCell},
-        collections::BTreeMap,
+        cell::RefCell,
+        collections::{BTreeMap, HashSet},
         io::Write,
         rc::Rc,
     };
@@ -290,16 +226,17 @@ mod native {
         }
     }
 
-    struct Progress {
-        callback: Arc<dyn WriteProgress>,
-        completed: Cell<u64>,
+    struct Progress<'a> {
+        callback: &'a dyn WriteProgress,
+        cancellation: &'a ReadCancellation,
         total: u64,
         entries: usize,
     }
 
-    impl Progress {
+    impl Progress<'_> {
         fn check(&self) -> Result<()> {
             if self.callback.is_cancelled() {
+                self.cancellation.cancel();
                 Err(Error::Cancelled)
             } else {
                 Ok(())
@@ -323,40 +260,30 @@ mod native {
         }
     }
 
-    struct ProgressSink {
-        inner: Box<dyn Write>,
-        progress: Rc<Progress>,
-    }
-
-    impl Write for ProgressSink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.progress.check().map_err(std::io::Error::other)?;
-            let written = self.inner.write(&bytes[..bytes.len().min(64 * 1024)])?;
-            let completed = self.progress.completed.get().saturating_add(written as u64);
-            self.progress.completed.set(completed);
-            self.progress
-                .report(WriteProgressEvent::Advanced {
+    impl ReadProgress for Progress<'_> {
+        fn report(&self, event: ReadProgressEvent<'_>) {
+            if let ReadProgressEvent::Advanced {
+                completed_bytes, ..
+            } = event
+            {
+                // Cancelling is how this stops the decoder.
+                let _ = self.report(WriteProgressEvent::Advanced {
                     operation: WriteOperation::Staging,
-                    completed_bytes: completed,
-                    total_bytes: self.progress.total,
+                    completed_bytes,
+                    total_bytes: self.total,
                     pass: 1,
-                })
-                .map_err(std::io::Error::other)?;
-            Ok(written)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.inner.flush()
+                });
+            }
         }
     }
 
     pub(super) fn stage(
         archive: &ParsedFile,
-        later_volumes: &[ParsedFile],
+        later_volumes: &[Arc<ParsedFile>],
         indices: &[usize],
         options: ArchiveReadOptions<'_>,
         staging: &RewriteStaging,
-        progress: Option<Arc<dyn WriteProgress>>,
+        progress: Option<&dyn WriteProgress>,
         delivery: Option<&super::pipeline::Delivery>,
     ) -> Result<Vec<EntrySource>> {
         options.check_cancelled()?;
@@ -423,13 +350,15 @@ mod native {
         if found != selected.len() {
             return Err(Error::EntryNotFound);
         }
-        let progress = progress.map(|callback| {
-            Rc::new(Progress {
-                callback,
-                completed: Cell::new(0),
-                total,
-                entries,
-            })
+        let cancellation = options
+            .cancellation
+            .map_or_else(ReadCancellation::new, ReadCancellation::child);
+        let options = options.with_cancellation(&cancellation);
+        let progress = progress.map(|callback| Progress {
+            callback,
+            cancellation: &cancellation,
+            total,
+            entries,
         });
         if let Some(progress) = &progress {
             progress.report(WriteProgressEvent::OperationStarted {
@@ -500,22 +429,25 @@ mod native {
             } else {
                 Box::new(std::io::sink())
             };
-            Ok(ExtractionDecision::Extract(
-                if let Some(progress) = &progress {
-                    Box::new(ProgressSink {
-                        inner: sink,
-                        progress: progress.clone(),
-                    })
-                } else {
-                    sink
-                },
-            ))
+            Ok(ExtractionDecision::Extract(sink))
+        };
+        let wanted: HashSet<_> = indices.iter().copied().collect();
+        let is_set = !later_volumes.is_empty();
+        let tracker = progress.as_ref().map(|progress| {
+            ReadTracker::start(progress, Some(&members), Some(&wanted), solid, is_set)
+                .in_pieces_of(64 * 1024)
+        });
+        let options = match &tracker {
+            Some(tracker) => options.tracked_by(tracker),
+            None => options,
         };
         if later_volumes.is_empty() {
             archive.extract_with_control(options, |_| visit())?;
         } else {
             archive.extract_volume_feed(
-                later_volumes.iter().cloned().map(Ok),
+                later_volumes
+                    .iter()
+                    .map(|volume| Ok(ParsedFile::clone(volume))),
                 options,
                 &mut |_| unreachable!("the selector supplies every writer"),
                 Links::AsPayload,
@@ -576,39 +508,6 @@ mod native {
         use super::*;
 
         #[test]
-        fn progress_sink_forwards_flush_failure() {
-            struct FailingFlush(Arc<AtomicU64>);
-
-            impl Write for FailingFlush {
-                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                    Ok(bytes.len())
-                }
-
-                fn flush(&mut self) -> std::io::Result<()> {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                    Err(std::io::Error::other("injected staging flush failure"))
-                }
-            }
-
-            let calls = Arc::new(AtomicU64::new(0));
-            let progress = Rc::new(Progress {
-                callback: Arc::new(|_: WriteProgressEvent<'_>| {}),
-                completed: Cell::new(0),
-                total: 0,
-                entries: 0,
-            });
-            let mut sink = ProgressSink {
-                inner: Box::new(FailingFlush(calls.clone())),
-                progress,
-            };
-            assert_eq!(
-                sink.flush().unwrap_err().to_string(),
-                "injected staging flush failure"
-            );
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
-        }
-
-        #[test]
         fn runtime_limit_counts_all_sinks_and_refuses_before_writing() {
             let root = crate::scratch::case("rewrite-runtime-limit");
             let resources = WriterResources::budgeting(0).with_temp_dir(&*root);
@@ -662,3 +561,6 @@ mod native {
         }
     }
 }
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod tests;

@@ -1,8 +1,9 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, EntrySource};
+use crate::rewriting::Rewriting;
 #[cfg(feature = "encryption")]
-use rars::{ErrorKind, ReadCancellation};
+use rars::{ArchiveReadOptions, ErrorKind, ReadCancellation};
+use rars::{ArchiveReader, ArchiveVersion, Builder, EntrySource, RewriteMode};
 
 #[test]
 fn unix_symlinks_round_trip_without_resolving_targets() {
@@ -35,7 +36,7 @@ fn unix_symlinks_round_trip_without_resolving_targets() {
                 .unwrap();
             builder.rename(b"link", b"renamed".to_vec()).unwrap();
             let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            assert!(archive.rewrite_preservation_issues().is_empty());
+            assert!(archive.rewrite_issues().is_empty());
             let members: Vec<_> = archive.members().collect();
             assert_eq!(
                 members[0].unix_symlink().unwrap().target_name,
@@ -242,7 +243,7 @@ fn preflight_rejects_unsupported_redirections_and_inconsistent_link_headers() {
             _ => file.file_flags |= 1,
         }
         assert!(archive.members().next().unwrap().unix_symlink().is_none());
-        assert!(!archive.rewrite_preservation_issues().is_empty());
+        assert!(!archive.rewrite_issues().is_empty());
     }
 }
 
@@ -268,8 +269,8 @@ fn zero_size_rar5_unix_link_header_preserves_its_target() {
 
     let member = source.members().next().unwrap();
     assert_eq!(member.unix_symlink().unwrap().target_name, b"target");
-    assert!(source.rewrite_preservation_issues().is_empty());
-    let mut rewritten = source.preserving_builder(None).unwrap();
+    assert!(source.rewrite_issues().is_empty());
+    let mut rewritten = source.kept_settings(None).unwrap();
     rewritten.add_archive_redirection(&member).unwrap();
     let output = ArchiveReader::read_owned(rewritten.to_bytes().unwrap()).unwrap();
     assert_eq!(
@@ -344,9 +345,9 @@ fn retains_windows_links_and_file_copy_records() {
         builder.add_archive_redirection(&member).unwrap();
         let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
         assert!(
-            output.rewrite_preservation_issues().is_empty(),
+            output.rewrite_issues().is_empty(),
             "{kind}: {:?}",
-            output.rewrite_preservation_issues()
+            output.rewrite_issues()
         );
         let actual = output.members().nth(1).unwrap();
         assert_eq!(
@@ -370,7 +371,7 @@ fn retains_windows_links_and_file_copy_records() {
             }
             assert!(
                 broken
-                    .rewrite_preservation_issues()
+                    .rewrite_issues()
                     .iter()
                     .any(|issue| issue
                         .contains("missing, forward or inconsistent redirection target"))
@@ -615,12 +616,13 @@ fn legacy_link_targets_over_64_kib_are_refused_before_decoding() {
             .add_bytes(b"link".to_vec(), vec![b'a'; size], None, Some(0o120777))
             .unwrap();
         let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let options = ArchiveReadOptions::new();
         for result in [
             archive.legacy_symlink_target_at(0, None).map(drop),
             archive.legacy_symlink_targets(None).map(drop),
-            archive.rewrite_builder(&[], options, false).map(drop),
-            archive.rewrite_builder(&[], options, true).map(drop),
+            archive
+                .rewrite(None, RewriteMode::Convert(ArchiveVersion::Rar50))
+                .map(drop),
+            archive.rewrite(None, RewriteMode::Recompress).map(drop),
         ] {
             match result {
                 Ok(()) => assert!(accepted),

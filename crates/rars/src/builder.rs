@@ -7,12 +7,17 @@
 //! are thin translations of the type below, which is the point of it living
 //! here rather than in one of them.
 
+mod rewrite;
+
+pub(crate) use rewrite::RewriteSource;
+
 use crate::write_progress::{check_cancelled, EmissionWriter, ProgressReporter, ResourceProgress};
 use crate::write_stream::CallerOutput;
 use crate::{
     rar13, rar15_40, rar50, ArchiveFamily, ArchiveVersion, EntrySource, Error, FeatureSet, Result,
     WriteProgress, WriterResources,
 };
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -35,7 +40,7 @@ const DOS_ARCHIVE_ATTR: u32 = 0x20;
 const RAR15_HOST_UNIX: u8 = 3;
 const RAR50_HOST_UNIX: u64 = 1;
 
-type PendingArchive =
+pub(crate) type PendingArchive =
     crate::pending_archive::PendingArchive<Option<crate::streaming::CapacityCharge>>;
 
 impl PendingArchive {
@@ -101,6 +106,25 @@ struct BuilderEntry {
     /// Packed data carried over from the archive being rewritten, which the
     /// writer copies instead of reading `source`.
     copied: Option<CopiedData>,
+    /// Set on a member that a rewrite brought over.
+    carried: Option<Carried>,
+}
+
+/// Where a rewrite found a member, which stays with it through edits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Carried {
+    /// Its place among the members of the archive or set.
+    pub(crate) index: usize,
+    /// Whether `source` only stands in for a payload that is still to be staged.
+    pub(crate) payload: bool,
+}
+
+/// A payload to decode before a builder can write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RewritePayload {
+    pub(crate) id: usize,
+    pub(crate) index: usize,
+    pub(crate) size: u64,
 }
 
 /// A member's packed data in the archive being rewritten, in the form its
@@ -308,6 +332,10 @@ pub struct Builder {
     positions: Vec<(usize, usize)>,
     next_entry_id: usize,
     allow_duplicate_names: bool,
+    /// The archive that carried members are of.
+    rewrite_source: Option<Arc<RewriteSource>>,
+    staging_directory: Option<std::path::PathBuf>,
+    max_staged_bytes: Option<u64>,
 }
 
 impl Builder {
@@ -338,6 +366,9 @@ impl Builder {
             positions: Vec::new(),
             next_entry_id: 0,
             allow_duplicate_names: false,
+            rewrite_source: None,
+            staging_directory: None,
+            max_staged_bytes: None,
         }
     }
 
@@ -536,6 +567,7 @@ impl Builder {
             ),
             legacy_host_os: None,
             copied: None,
+            carried: None,
         })
     }
 
@@ -568,6 +600,7 @@ impl Builder {
             ),
             legacy_host_os: None,
             copied: None,
+            carried: None,
         })
     }
 
@@ -594,6 +627,9 @@ impl Builder {
         entry.data = Arc::default();
         entry.source = Some(source);
         entry.copied = None;
+        if let Some(carried) = &mut entry.carried {
+            carried.payload = false;
+        }
         Ok(())
     }
 
@@ -639,6 +675,7 @@ impl Builder {
             }),
             legacy_host_os: None,
             copied: None,
+            carried: None,
         })
     }
 
@@ -701,6 +738,7 @@ impl Builder {
             attributes: EntryAttributes::Unix(0o120000 | (mode.unwrap_or(0o777) & 0o7777)),
             legacy_host_os: None,
             copied: None,
+            carried: None,
         })
     }
 
@@ -737,6 +775,7 @@ impl Builder {
             },
             legacy_host_os: None,
             copied: None,
+            carried: None,
         })
     }
 
@@ -835,6 +874,12 @@ impl Builder {
             ));
         }
         entry.copied = Some(copied);
+        Ok(())
+    }
+
+    pub(crate) fn set_carried_by_id(&mut self, id: usize, carried: Carried) -> Result<()> {
+        let index = self.index_by_id(id)?;
+        self.entries[index].carried = Some(carried);
         Ok(())
     }
 
@@ -1556,16 +1601,6 @@ impl Builder {
 
     /// As [`to_bytes`](Self::to_bytes), reporting progress as it goes.
     pub fn to_bytes_with_progress(&self, progress: Option<&dyn WriteProgress>) -> Result<Vec<u8>> {
-        self.check_single()?;
-        if self.streams_rar50() {
-            let mut output = Vec::new();
-            self.write_rar50(
-                SingleOutput::Stream(&mut output),
-                &WriterResources::default(),
-                progress,
-            )?;
-            return Ok(output);
-        }
         let mut output = Vec::new();
         self.write_to(&mut output, &WriterResources::default(), progress)?;
         Ok(output)
@@ -1621,6 +1656,17 @@ impl Builder {
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
         self.check_single()?;
+        Self::staged(Cow::Borrowed(self), resources, progress, |builder| {
+            builder.write_staged_single(output, resources, progress)
+        })
+    }
+
+    fn write_staged_single(
+        &self,
+        output: SingleOutput<'_>,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<()> {
         if self.streams_rar50() {
             return self.write_rar50(output, resources, progress);
         }
@@ -1676,8 +1722,18 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
+        self.write_pending(path, resources, progress)?.publish(path)
+    }
+
+    /// Writes beside `path`, leaving the caller to publish it there.
+    pub(crate) fn write_pending(
+        &self,
+        path: &Path,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<PendingArchive> {
         let resources = &resources.for_family(self.format.family());
-        let (mut pending, output) = PendingArchive::with_resources(path, resources)?;
+        let (pending, output) = PendingArchive::with_resources(path, resources)?;
         // Close before rename or cleanup on platforms that disallow removing
         // open files. Declaration order also closes it first during unwinding.
         {
@@ -1686,8 +1742,7 @@ impl Builder {
             crate::publish::sync_if_replacing(&output, path)?;
         }
         check_cancelled(progress.map(ProgressReporter))?;
-        pending.publish(path)?;
-        Ok(())
+        Ok(pending)
     }
 
     /// Encode the archive as a volume set, one `Vec` per volume.
@@ -1736,6 +1791,17 @@ impl Builder {
     /// the input nor the set is held. RAR 1.5-4.x sets hold any number of
     /// members, a RAR 1.3 set one.
     pub fn write_volumes_to(
+        &self,
+        sink: &mut dyn rar50::VolumeSink,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<()> {
+        Self::staged(Cow::Borrowed(self), resources, progress, |builder| {
+            builder.write_staged_volumes_to(sink, resources, progress)
+        })
+    }
+
+    fn write_staged_volumes_to(
         &self,
         sink: &mut dyn rar50::VolumeSink,
         resources: &WriterResources,
@@ -3085,6 +3151,40 @@ mod tests {
                 .unwrap()
                 .has_ext_time());
         }
+    }
+
+    #[test]
+    fn retained_legacy_comment_metadata_requires_the_comment_to_be_copied() {
+        let mut builder = Builder::new(ArchiveVersion::Rar30)
+            .store(true)
+            .comment(Some(b"archive note".to_vec()));
+        builder
+            .add_bytes(b"source".to_vec(), b"payload".to_vec(), None, None)
+            .unwrap();
+        let source = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        assert!(source.rewrite_preservation_issues().is_empty());
+
+        let mut preserving = source.preserving_builder(None).unwrap();
+        preserving
+            .add_bytes(b"source".to_vec(), b"payload".to_vec(), None, None)
+            .unwrap();
+        assert!(matches!(
+            preserving.to_bytes(),
+            Err(crate::Error::InvalidArgument(
+                "retained archive comment metadata requires a CMT archive comment"
+            ))
+        ));
+        let output = crate::ArchiveReader::read_owned(
+            preserving
+                .comment(Some(b"archive note".to_vec()))
+                .to_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            output.comment(None).unwrap(),
+            Some(b"archive note".to_vec())
+        );
     }
 
     #[test]

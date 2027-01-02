@@ -11,7 +11,7 @@ use rars::{
     Archive, ArchiveMember, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind,
     ExtractedLink, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, FeatureSet, Input,
     MemberCoding, MemberOutcome, MemberSink, MissingPart, Rar50Scratch, ReadCancellation,
-    ReadOptions, ReadProgressEvent, VolumeStart, WriterResources,
+    ReadOptions, ReadProgressEvent, RewriteMode, VolumeStart, WriterResources,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -267,6 +267,13 @@ fn extracted(archive: &Archive<'_>) -> rars::Result<Vec<Member>> {
     assert_eq!(archive.extract_to(&mut sink)?, ExtractionOutcome::Complete);
     assert_eq!(sink.finished.len(), sink.outputs.len());
     Ok(sink.members())
+}
+
+fn converted(archive: &Archive<'_>) -> Vec<Member> {
+    let rewrite = archive
+        .rewrite(RewriteMode::Convert(ArchiveVersion::Rar50))
+        .unwrap();
+    read_each(&Archive::open(rewrite.to_bytes().unwrap()).unwrap())
 }
 
 fn read_each(archive: &Archive<'_>) -> Vec<Member> {
@@ -809,7 +816,10 @@ fn a_missing_last_volume_fails_after_the_members_before_it() {
             assert!(is_missing(archive.test()), "{case}");
             let last = ArchiveReader::read(&set.volumes[there - 1]).unwrap();
             if last.has_next_volume() == Some(true) {
-                assert!(is_missing(archive.parsed_volumes()), "{case}");
+                assert!(
+                    is_missing(archive.rewrite(RewriteMode::Convert(ArchiveVersion::Rar50))),
+                    "{case}"
+                );
             }
         }
         let first = Archive::open(set.volumes[0].clone()).unwrap();
@@ -849,7 +859,7 @@ fn a_salvaged_set_that_ends_early_reads_the_members_it_has_whole() {
             assert_eq!(read_each(&archive), whole, "{case}");
             assert_eq!(extracted(&archive).unwrap(), whole, "{case}");
             archive.test().unwrap();
-            assert_eq!(archive.parsed_volumes().unwrap().len(), there, "{case}");
+            assert_eq!(converted(&archive), whole, "{case}");
         }
     }
 }
@@ -1383,7 +1393,10 @@ fn a_member_left_out_still_needs_the_volumes_it_goes_on_into() {
                 assert_eq!(left_out.len(), 1, "{case}");
                 assert_eq!(left_out[0].missing, MissingPart::Both, "{case}");
                 assert_eq!(archive.missing_volume().unwrap(), Some(2), "{case}");
-                assert!(is_missing(archive.parsed_volumes()), "{case}");
+                assert!(
+                    is_missing(archive.rewrite(RewriteMode::Convert(ArchiveVersion::Rar50))),
+                    "{case}"
+                );
                 let error = archive.test().unwrap_err();
                 assert_eq!(*error.root_cause(), Error::MissingVolume, "{case}");
                 assert_eq!(error.volume_index(), Some(2), "{case}");
@@ -1409,7 +1422,9 @@ fn rewriting_needs_the_start_of_a_member_cut_off_by_a_lost_volume() {
         let from = set.cut_volume();
         let (_, cut) = set.within(from..set.volumes.len());
         let archive = Archive::open(&set.volumes[from..]).unwrap();
-        let error = archive.parsed_volumes().unwrap_err();
+        let error = archive
+            .rewrite(RewriteMode::Convert(ArchiveVersion::Rar50))
+            .unwrap_err();
         assert_eq!(*error.root_cause(), Error::MissingVolume, "{}", set.label);
         let name = String::from_utf8_lossy(&cut[0].0).into_owned();
         assert!(error.to_string().contains(&name), "{}: {error}", set.label);
@@ -1458,14 +1473,7 @@ fn starting_here_leaves_out_what_began_before_whether_or_not_it_is_there() {
                 assert_eq!(read_each(archive), whole, "{case}");
                 assert_eq!(extracted(archive).unwrap(), whole, "{case}");
                 archive.test().unwrap();
-                let parsed = archive.parsed_volumes().unwrap();
-                let left = rars::volume_members(&parsed).unwrap();
-                assert!(
-                    left.iter()
-                        .map(|left| &left.meta.name)
-                        .eq(whole.iter().map(|(name, _)| name)),
-                    "{case}"
-                );
+                assert_eq!(converted(archive), whole, "{case}");
                 let members = archive.members().unwrap();
                 for skipped in 1..members.len() {
                     let read = archive.read_many(&members[skipped..]).unwrap();

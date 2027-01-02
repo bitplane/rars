@@ -116,6 +116,19 @@ impl Archive<'_> {
         Ok(skipped.collect())
     }
 
+    /// Whether any member is encrypted. One file isn't listed for it, as its list can be large.
+    #[doc(hidden)]
+    pub fn has_encrypted_members(&self) -> Result<bool> {
+        if self.set.is_set() {
+            return Ok(self
+                .members()?
+                .iter()
+                .any(|member| member.meta.is_encrypted));
+        }
+        let mut members = self.set.start_volume.members();
+        Ok(members.any(|member| member.meta.is_encrypted))
+    }
+
     /// Whether the password opens any member of the volumes there are. Undetermined without one.
     #[doc(hidden)]
     pub fn check_password(&self) -> Result<PasswordVerdict> {

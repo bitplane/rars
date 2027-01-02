@@ -2,11 +2,15 @@ mod extract;
 mod info;
 mod input;
 mod options;
+#[cfg(feature = "write")]
+mod rewrite;
 mod set;
 mod views;
 
 pub use input::{Input, ReadSeek, Source};
 pub use options::{ReadOptions, VolumeStart};
+#[cfg(feature = "write")]
+pub use rewrite::RewriteMode;
 
 use crate::extract_engine::read_segments;
 use crate::extraction_control::Select;

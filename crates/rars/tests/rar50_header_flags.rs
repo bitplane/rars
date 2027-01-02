@@ -1,8 +1,11 @@
 #![cfg(all(feature = "write", feature = "recovery"))]
 
+use crate::rewriting::Rewriting;
 use crate::scratch;
 use rars::rar50::{Archive, Block};
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, WriterResources};
+use rars::{
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, RewriteMode, WriterResources,
+};
 
 const SKIP_IF_UNKNOWN: u64 = 0x0004;
 const CHILD: u64 = 0x0020;
@@ -120,7 +123,7 @@ fn a_rewrite_marks_the_records_of_an_archive_written_without_the_flag() {
     assert_eq!(flagged, ["main", "RARS"]);
 
     let source = ArchiveReader::read_owned(bytes).unwrap();
-    let mut rewrite = source.preserving_builder(None).unwrap();
+    let mut rewrite = source.kept_settings(None).unwrap();
     rewrite
         .add_bytes(b"file".to_vec(), vec![42; 9000], None, None)
         .unwrap();
@@ -167,10 +170,10 @@ fn child_flags(bytes: &[u8]) -> Vec<(String, bool)> {
 fn rewritten(bytes: Vec<u8>) -> Vec<u8> {
     let options = ArchiveReadOptions::with_password(PASSWORD);
     let source = ArchiveReader::read_owned_with_options(bytes, options).unwrap();
-    assert_eq!(source.rewrite_preservation_issues(), [""; 0]);
-    let (builder, payloads) = source.rewrite_builder_copying(options).unwrap();
-    assert!(payloads.is_empty());
-    builder.to_bytes().unwrap()
+    assert_eq!(source.rewrite_issues(), [""; 0]);
+    let rewrite = source.rewrite(Some(PASSWORD), RewriteMode::Keep).unwrap();
+    // Nothing may be staged, so every file is copied.
+    rewrite.max_staged_bytes(Some(0)).to_bytes().unwrap()
 }
 
 fn assert_comments(bytes: &[u8], case: &str) {

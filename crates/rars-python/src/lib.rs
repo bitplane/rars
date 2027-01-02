@@ -2208,13 +2208,13 @@ impl RarFile {
         Ok(listing)
     }
 
-    /// The files a rewrite reads, the first volume leading.
-    fn rewrite_volumes(
+    fn rewrite(
         &self,
         py: Python<'_>,
         volumes: Option<&Bound<'_, PyAny>>,
         options: rars_rs::ReadOptions<'static>,
-    ) -> PyResult<Vec<rars_rs::ParsedFile>> {
+        mode: rars_rs::RewriteMode,
+    ) -> PyResult<rars_rs::Builder> {
         let is_volume = self.start_volume().is_volume();
         if is_volume && self.start == VolumeStart::OnlyThis {
             return Err(PyValueError::new_err(
@@ -2223,7 +2223,8 @@ impl RarFile {
         }
         let (archive, given) = self.set_with(volumes.filter(|_| is_volume), true, None)?;
         let archive = archive.with(|_| options);
-        py.detach(|| archive.parsed_volumes())
+        // Releases the GIL, which a file-object source takes from inside its lock.
+        py.detach(|| archive.rewrite(mode))
             .map_err(|error| self.raise(py, error, given.as_ref()))
     }
 
@@ -2608,64 +2609,13 @@ fn raise_unopened(py: Python<'_>, error: rars_rs::Error, given: Option<&Path>) -
 #[derive(Debug, Clone)]
 struct RarBuilder {
     inner: rars_rs::Builder,
-    rewrite: Option<RewriteInput>,
     resources: rars_rs::WriterResources,
-}
-
-/// Original identity follows edits; verified payload sources belong to one write.
-#[derive(Debug, Clone)]
-struct RewriteInput {
-    archive: rars_rs::ParsedFile,
-    later_volumes: Vec<rars_rs::ParsedFile>,
-    password: Option<Vec<u8>>,
-    options: Option<ReadOptions>,
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-    /// Payloads still to stage, by builder id.
-    members: HashMap<usize, rars_rs::RewritePayload>,
-    directory: Option<PathBuf>,
-    max_staged_bytes: Option<u64>,
-}
-
-impl RewriteInput {
-    fn prepare<T>(
-        &self,
-        builder: &mut rars_rs::Builder,
-        directory: &Path,
-        progress: Option<Arc<PythonProgress>>,
-        consume: impl FnOnce(&rars_rs::Builder) -> rars_rs::Result<T>,
-    ) -> rars_rs::Result<T> {
-        let payloads: Vec<_> = self.members.values().copied().collect();
-        let limit = match self.max_staged_bytes {
-            Some(limit) => limit,
-            None => rars_rs::rewrite_payload_bytes(&payloads)?,
-        };
-        let options = python_read_options(self.options.as_ref(), self.password.clone());
-        let mut options = options.as_read();
-        options.legacy_name_encoding = self.encoding;
-        if let Some(progress) = &progress {
-            options = options.with_cancellation(&progress.read_cancellation);
-        }
-        self.archive.with_rewrite_payloads(
-            &self.later_volumes,
-            &payloads,
-            options,
-            &rars_rs::RewriteStaging {
-                directory: self.directory.as_deref().unwrap_or(directory).to_path_buf(),
-                max_staged_bytes: limit,
-            },
-            progress
-                .clone()
-                .map(|progress| progress as Arc<dyn rars_rs::WriteProgress>),
-            builder,
-            consume,
-        )
-    }
 }
 
 fn python_progress(
     callback: Option<&Bound<'_, PyAny>>,
     cancellation: Option<&CancellationToken>,
-) -> PyResult<Option<Arc<PythonProgress>>> {
+) -> PyResult<Option<PythonProgress>> {
     let callback = callback
         .map(|callback| {
             if !callback.is_callable() {
@@ -2677,7 +2627,7 @@ fn python_progress(
     if callback.is_none() && cancellation.is_none() {
         return Ok(None);
     }
-    Ok(Some(Arc::new(PythonProgress::new(callback, cancellation))))
+    Ok(Some(PythonProgress::new(callback, cancellation)))
 }
 
 /// Preserve the established Python argument exceptions for builder refusals.
@@ -2821,7 +2771,6 @@ impl RarBuilder {
                 .comment(comment)
                 .recovery_percent(recovery_percent)
                 .volume_size(volume_size),
-            rewrite: None,
             resources: resources.map_or_else(rars_rs::WriterResources::default, |resources| {
                 resources.core()
             }),
@@ -2901,11 +2850,10 @@ impl RarBuilder {
                 )
             }
         };
-        let volume = archive.start_volume();
         if preserve {
-            let issues = volume.rewrite_preservation_issues();
+            let issues = archive.set.rewrite_preservation_issues();
             if !issues.is_empty() {
-                let way_through = if volume.is_volume() {
+                let way_through = if archive.set.is_volume() {
                     "use preserve=False to rewrite the volume set as one RAR5 archive"
                 } else {
                     "use preserve=False for explicit RAR5 conversion"
@@ -2917,37 +2865,20 @@ impl RarBuilder {
             }
         }
         let call = ReadOptions::for_call(settings.as_ref(), None, cancellation)?;
-        let read = python_read_options(call.as_ref(), password.clone()).salvage(archive.salvage);
-        let mut later_volumes = archive.rewrite_volumes(py, volumes, read.clone())?;
-        let volume = later_volumes.remove(0);
-        let mut read = read.as_read();
-        read.legacy_name_encoding = encoding;
-        // Releases the GIL, which a file-object source takes from inside its lock.
-        let (inner, payloads) = py
-            .detach(|| {
-                if preserve && later_volumes.is_empty() {
-                    volume.rewrite_builder_copying(read)
-                } else {
-                    volume.rewrite_builder(&later_volumes, read, preserve)
-                }
-            })
-            .map_err(map_builder_error)?;
+        let read = python_read_options(call.as_ref(), password)
+            .salvage(archive.salvage)
+            .legacy_name_encoding(encoding);
+        let mode = if preserve {
+            rars_rs::RewriteMode::Keep
+        } else {
+            rars_rs::RewriteMode::Convert(rars_rs::ArchiveVersion::Rar50)
+        };
         Ok(Self {
-            inner,
+            inner: archive
+                .rewrite(py, volumes, read, mode)?
+                .staging_directory(staging_dir.map(|path| py_path_buf(py, path)).transpose()?)
+                .max_staged_bytes(max_staged_bytes),
             resources: rars_rs::WriterResources::default(),
-            rewrite: Some(RewriteInput {
-                archive: volume,
-                later_volumes,
-                password,
-                options: settings,
-                encoding,
-                members: payloads
-                    .into_iter()
-                    .map(|payload| (payload.id, payload))
-                    .collect(),
-                directory: staging_dir.map(|path| py_path_buf(py, path)).transpose()?,
-                max_staged_bytes,
-            }),
         })
     }
 
@@ -3009,11 +2940,7 @@ impl RarBuilder {
 
     fn remove(&mut self, member: &Bound<'_, PyAny>) -> PyResult<()> {
         let id = self.edit_member_id(member)?;
-        self.inner.remove_by_id(id).map_err(map_builder_error)?;
-        if let Some(rewrite) = &mut self.rewrite {
-            rewrite.members.remove(&id);
-        }
-        Ok(())
+        self.inner.remove_by_id(id).map_err(map_builder_error)
     }
 
     fn rename(&mut self, member: &Bound<'_, PyAny>, new: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -3099,12 +3026,13 @@ impl RarBuilder {
                 "volume_size is set, so write the set to files with write()",
             ));
         }
+        let resources = self.resources.clone();
         let output = self.detached(
             py,
             progress,
             cancellation,
-            Path::new("."),
-            |builder, progress| builder.to_output(&self.resources, progress),
+            resources,
+            |builder, resources, progress| builder.to_output(resources, progress),
         )?;
         output
             .copy_with(|bytes| PyBytes::new(py, bytes).unbind())
@@ -3133,17 +3061,14 @@ impl RarBuilder {
         }
         refuse_existing(&path, overwrite)?;
         let directory = output_directory(&path);
+        let resources = self.resources.clone().with_temp_dir(directory);
         self.detached(
             py,
             progress,
             cancellation,
-            directory,
-            |builder, progress| {
-                builder.write_to_path_with_resources(
-                    &path,
-                    &self.resources.clone().with_temp_dir(directory),
-                    progress,
-                )
+            resources,
+            |builder, resources, progress| {
+                builder.write_to_path_with_resources(&path, resources, progress)
             },
         )?;
         Ok(vec![path])
@@ -3166,9 +3091,9 @@ impl RarBuilder {
             py,
             progress,
             cancellation,
-            directory,
-            |builder, progress| {
-                Ok(builder.write_volumes_to_path(&first_path, overwrite, &resources, progress))
+            resources,
+            |builder, resources, progress| {
+                Ok(builder.write_volumes_to_path(&first_path, overwrite, resources, progress))
             },
         )?;
         result.map_err(|error| {
@@ -3205,33 +3130,27 @@ impl RarBuilder {
         py: Python<'_>,
         callback: Option<&Bound<'_, PyAny>>,
         cancellation: Option<&CancellationToken>,
-        directory: &Path,
+        mut resources: rars_rs::WriterResources,
         run: F,
     ) -> PyResult<T>
     where
         T: Send,
-        F: FnOnce(&rars_rs::Builder, Option<&dyn rars_rs::WriteProgress>) -> rars_rs::Result<T>
+        F: FnOnce(
+                &rars_rs::Builder,
+                &rars_rs::WriterResources,
+                Option<&dyn rars_rs::WriteProgress>,
+            ) -> rars_rs::Result<T>
             + Send,
     {
         let progress = python_progress(callback, cancellation)?;
-        let rewrite = self.rewrite.clone();
-        let worker = progress.clone();
-        let result = py.detach(move || {
-            let consume = |builder: &rars_rs::Builder| {
-                run(
-                    builder,
-                    worker
-                        .as_deref()
-                        .map(|progress| progress as &dyn rars_rs::WriteProgress),
-                )
-            };
-            if let Some(rewrite) = rewrite {
-                let mut builder = self.inner.clone();
-                rewrite.prepare(&mut builder, directory, worker.clone(), consume)
-            } else {
-                consume(&self.inner)
-            }
-        });
+        let reports = progress
+            .as_ref()
+            .map(|progress| progress as &dyn rars_rs::WriteProgress);
+        if let Some(progress) = &progress {
+            // Reaches what a rewrite decodes between its reports.
+            resources = resources.with_cancellation(progress.read_cancellation.clone().into());
+        }
+        let result = py.detach(|| run(&self.inner, &resources, reports));
         if let Some(error) = progress.as_ref().and_then(|progress| progress.take_error()) {
             return Err(error);
         }

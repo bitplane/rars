@@ -50,18 +50,20 @@ impl IncompleteMember {
 /// as a break in the set: the member before it is missing its end, and the
 /// continuation its start. Archives that are not volumes are left alone.
 pub fn drop_incomplete_members(volumes: &mut [ParsedFile]) -> Vec<IncompleteMember> {
-    drop_incomplete(volumes, &[])
-}
-
-pub(crate) fn drop_incomplete(
-    volumes: &mut [ParsedFile],
-    after_gaps: &[usize],
-) -> Vec<IncompleteMember> {
-    let (incomplete, fragments) = find_incomplete_members(&*volumes, after_gaps);
+    let (incomplete, fragments) = find_incomplete_members(&*volumes, &[]);
     for (index, end) in fragments {
         remove_file(&mut volumes[index], end);
     }
     incomplete
+}
+
+/// [`drop_incomplete_members`], where no member goes on into a volume in `after_gaps`.
+#[cfg(feature = "write")]
+pub(crate) fn drop_incomplete(volumes: &mut [std::sync::Arc<ParsedFile>], after_gaps: &[usize]) {
+    let (_, fragments) = find_incomplete_members(volumes.iter().map(|v| &**v), after_gaps);
+    for (index, end) in fragments {
+        remove_file(std::sync::Arc::make_mut(&mut volumes[index]), end);
+    }
 }
 
 /// What [`drop_incomplete_members`] removes: the members, and the volume and end of each fragment.

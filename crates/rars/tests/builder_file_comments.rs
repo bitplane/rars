@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+use crate::rewriting::Rewriting;
 use rars::{
     ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile,
     ReadCancellation,
@@ -51,7 +52,7 @@ fn rar5_comment_before_first_file_belongs_to_archive() {
     assert_eq!(archive.comment(None).unwrap(), Some(b"note".to_vec()));
     assert_eq!(archive.member_comments(None).unwrap(), vec![None]);
     assert_eq!(archive.member_comment_encryption(), [false]);
-    assert!(archive.rewrite_preservation_issues().is_empty());
+    assert!(archive.rewrite_issues().is_empty());
 }
 
 #[test]
@@ -206,7 +207,7 @@ fn preflight_accepts_attached_comments_but_rejects_duplicates_and_read_checks_in
         .set_file_comment(b"file", Some(b"file note".to_vec()))
         .unwrap();
     let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(archive.rewrite_preservation_issues().is_empty());
+    assert!(archive.rewrite_issues().is_empty());
     assert_eq!(
         archive.member_comments(None).unwrap(),
         [Some(b"directory".to_vec()), Some(b"file note".to_vec())]
@@ -233,7 +234,7 @@ fn preflight_accepts_attached_comments_but_rejects_duplicates_and_read_checks_in
     };
     a.blocks[at] = original.clone();
     a.blocks.insert(at, original);
-    assert!(!archive.rewrite_preservation_issues().is_empty());
+    assert!(!archive.rewrite_issues().is_empty());
     assert!(archive.member_comments(None).is_err());
     assert!(archive.member_comment_at(1, None).is_err());
 }
@@ -262,9 +263,9 @@ fn legacy_archive_comment_encryption_is_independent_of_member_passwords() {
             Some(b"private comment".to_vec())
         );
         assert!(!source.members().next().unwrap().meta.is_encrypted);
-        assert!(source.rewrite_preservation_issues().is_empty());
+        assert!(source.rewrite_issues().is_empty());
         let mut editor = source
-            .preserving_builder(Some(password))
+            .kept_settings(Some(password))
             .unwrap()
             .comment(source.comment(Some(password)).unwrap());
         editor
@@ -409,16 +410,10 @@ fn encrypted_headers_encrypt_member_comments() {
                 archive
             };
             let archive = check(bytes);
-            let (mut rewritten, payloads) = archive
-                .rewrite_builder(&[], ArchiveReadOptions::with_password(b"secret"), true)
+            let rewrite = archive
+                .rewrite(Some(b"secret"), rars::RewriteMode::Recompress)
                 .unwrap();
-            for payload in payloads {
-                let data = archive.read_member_at(payload.index, secret).unwrap();
-                rewritten
-                    .set_source_by_id(payload.id, rars::EntrySource::from_bytes(data.unwrap()))
-                    .unwrap();
-            }
-            check(rewritten.to_bytes().unwrap());
+            check(rewrite.to_bytes().unwrap());
         }
     }
 }

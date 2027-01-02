@@ -5,13 +5,14 @@ use crate::cli::DeleteArgs;
 use crate::error::{CliError, CliResult};
 use crate::input;
 use crate::interrupt;
-use crate::password::{self, password_bytes};
+use crate::password::{self, PasswordCell};
 use crate::progress::CliProgress;
-use std::path::Path;
+use rars::RewriteMode;
 
 pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<()> {
     password::refuse_shared_stdin(args.files_from.as_deref(), &args.password)?;
-    let mut password = crate::resolve_password_args(&args.password)?;
+    let password = crate::resolve_password_args(&args.password)?;
+    let password = password.map_or_else(PasswordCell::new, PasswordCell::from);
     let mut paths = args.names;
     if let Some(list) = &args.files_from {
         paths.extend(input::read_files_from(list)?);
@@ -29,9 +30,14 @@ pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<(
     }
 
     progress.spinner("Reading archive");
-    let (mut existing, mut builder) =
-        append::open(&archive_path, &mut password, true, "delete from")?;
-    let unmatched = existing.remove_named(&mut builder, &names, args.legacy_name_encoding)?;
+    let mut builder = append::open(
+        &archive_path,
+        &password,
+        RewriteMode::Keep,
+        args.legacy_name_encoding,
+        "delete from",
+    )?;
+    let unmatched = builder.remove_named(&names)?;
     if unmatched.len() == names.len() {
         return Err(format!(
             "nothing deleted: no member of '{}' has the names given",
@@ -44,9 +50,14 @@ pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<(
     }
     if builder.is_empty() {
         // The archive is read before it goes, so a wrong password or an
-        // archive rars cannot carry over still leaves it alone.
+        // archive rars cannot carry over still leaves it alone. It is closed
+        // first: Windows will not delete a file that is open.
         drop(builder);
-        existing.delete().map_err(|error| {
+        let removed = match std::fs::read_link(&archive_path) {
+            Ok(_) => std::fs::canonicalize(&archive_path).and_then(std::fs::remove_file),
+            Err(_) => std::fs::remove_file(&archive_path),
+        };
+        removed.map_err(|error| {
             format!(
                 "failed to delete '{}', which has no members left: {error}",
                 archive_path.display()
@@ -67,13 +78,8 @@ pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<(
     }
     progress.spinner("Preparing archive");
     let _held = interrupt::hold();
-    existing.write_over(
-        builder,
-        password_bytes(&password),
-        temp_dir.unwrap_or(Path::new(".")),
-        |builder, path| builder.write_to_path_with_resources(path, &resources, Some(&progress)),
-        CliError::from,
-    )?;
+    let resources = resources.with_cancellation(interrupt::token().clone().into());
+    builder.write_over(&resources, Some(&progress))?;
     progress.finish("Archive written");
     eprintln!("updated {}", archive_path.display());
     Ok(())

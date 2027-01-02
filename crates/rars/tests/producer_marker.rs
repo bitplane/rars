@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+use crate::rewriting::Rewriting;
 use crate::volume_size;
 use rars::rar50::{Archive, Block};
 use rars::{ArchiveReader, ArchiveVersion, Builder};
@@ -69,7 +70,7 @@ fn producer_is_not_a_member_or_a_user_comment_including_empty_archives() {
                     Some(b"user comment".to_vec())
                 );
                 archive.test(None).unwrap();
-                assert!(archive.rewrite_preservation_issues().is_empty());
+                assert!(archive.rewrite_issues().is_empty());
             }
         }
     }
@@ -112,7 +113,7 @@ fn encrypted_headers_keep_producer_payload_public_and_rewritable() {
         let archive = Archive::parse_with_password(&bytes, Some(b"secret")).unwrap();
         assert_marker(&archive);
         assert!(rars::ParsedFile::Rar50Plus(archive)
-            .preserving_builder(Some(b"secret"))
+            .kept_settings(Some(b"secret"))
             .is_ok());
         for (index, volume) in volume_size::sized_for_payload(16, |size| {
             builder.clone().volume_size(Some(size)).build_volumes(None)
@@ -161,7 +162,7 @@ fn rewrite_replaces_old_producer_and_rejects_unknown_or_damaged_records() {
         }
     });
     let source = ArchiveReader::read_owned(old).unwrap();
-    let mut rewrite = source.preserving_builder(None).unwrap();
+    let mut rewrite = source.kept_settings(None).unwrap();
     rewrite
         .add_bytes(b"new".to_vec(), b"new data".to_vec(), None, None)
         .unwrap();
@@ -178,7 +179,7 @@ fn rewrite_replaces_old_producer_and_rejects_unknown_or_damaged_records() {
     });
     assert!(ArchiveReader::read_owned(unknown)
         .unwrap()
-        .preserving_builder(None)
+        .kept_settings(None)
         .is_err());
     let mut damaged = bytes;
     let archive = Archive::parse(&damaged).unwrap();
@@ -186,7 +187,7 @@ fn rewrite_replaces_old_producer_and_rejects_unknown_or_damaged_records() {
     damaged[offset] ^= 1;
     assert!(ArchiveReader::read_owned(damaged)
         .unwrap()
-        .preserving_builder(None)
+        .kept_settings(None)
         .is_err());
 
     let mut duplicate = rewritten.clone();
@@ -194,5 +195,5 @@ fn rewrite_replaces_old_producer_and_rejects_unknown_or_damaged_records() {
         unreachable!()
     };
     raw.blocks.insert(0, raw.blocks[0].clone());
-    assert!(duplicate.preserving_builder(None).is_err());
+    assert!(duplicate.kept_settings(None).is_err());
 }

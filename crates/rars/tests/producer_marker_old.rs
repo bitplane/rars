@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+use crate::rewriting::Rewriting;
 use crate::volume_size;
 use rars::{ArchiveReader, ArchiveVersion, Builder};
 
@@ -57,7 +58,7 @@ fn old_producer_preserves_files_comments_and_rewrites() {
             for previous in [vec![], record(b"rars/0.1.0\nmarker-schema=1\n")] {
                 let old = ArchiveReader::read_owned(replace(&bytes, &previous)).unwrap();
                 let mut rewrite = old
-                    .preserving_builder(None)
+                    .kept_settings(None)
                     .unwrap()
                     .comment(old.comment(None).unwrap());
                 rewrite
@@ -99,7 +100,7 @@ fn old_rewrite_refuses_unknown_damaged_and_duplicate_records() {
             b"unknown".to_vec(),
         ] {
             let archive = ArchiveReader::read_owned(replace(&bytes, &extra)).unwrap();
-            assert!(archive.preserving_builder(None).is_err());
+            assert!(archive.kept_settings(None).is_err());
         }
     }
 }
@@ -148,6 +149,6 @@ fn marker_must_follow_a_complete_comment_and_cannot_mask_authenticity() {
     authenticity[6] |= 0x20;
     for bytes in [misplaced, truncated_comment, authenticity] {
         let archive = ArchiveReader::read_owned(bytes).unwrap();
-        assert!(archive.preserving_builder(None).is_err());
+        assert!(archive.kept_settings(None).is_err());
     }
 }

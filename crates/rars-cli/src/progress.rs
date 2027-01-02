@@ -265,6 +265,13 @@ impl rars::ReadProgress for ReadProgress {
 impl WriteProgress for CliProgress {
     fn report(&self, event: WriteProgressEvent<'_>) {
         match event {
+            // Overlaps the compression, which is what the bar shows.
+            WriteProgressEvent::OperationStarted { operation, .. }
+            | WriteProgressEvent::EntryStarted { operation, .. }
+            | WriteProgressEvent::EntryFinished { operation, .. }
+            | WriteProgressEvent::Advanced { operation, .. }
+            | WriteProgressEvent::OperationFinished { operation, .. }
+                if operation == WriteOperation::Staging => {}
             WriteProgressEvent::OperationStarted {
                 operation,
                 total_bytes,

@@ -276,7 +276,10 @@ impl ParsedFile {
 
     /// Configure a builder with supported source format, solid and encryption settings.
     /// Member data/comment passwords are retained separately when entries are copied.
-    pub fn preserving_builder(&self, password: Option<&[u8]>) -> crate::Result<crate::Builder> {
+    pub(crate) fn preserving_builder(
+        &self,
+        password: Option<&[u8]>,
+    ) -> crate::Result<crate::Builder> {
         let issues = self.rewrite_preservation_issues();
         if !issues.is_empty() {
             return Err(crate::Error::InvalidArgument(
@@ -453,7 +456,7 @@ impl ParsedFile {
     /// ordinary unpacker-29 files with supported native metadata and encryption.
     /// Parsed unknown/incomplete RAR5 extras remain visible to this check even
     /// though ordinary extraction tolerates them. Source files must stay stable.
-    pub fn rewrite_preservation_issues(&self) -> Vec<String> {
+    pub(crate) fn rewrite_preservation_issues(&self) -> Vec<String> {
         let mut issues = Vec::new();
         if self.sfx_offset() != 0 {
             issues.push("SFX executable prefix".into());

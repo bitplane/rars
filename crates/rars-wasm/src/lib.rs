@@ -1299,17 +1299,6 @@ impl RarBuilder {
 pub struct RarBuilder {
     inner: Builder,
     resources: rars_rs::WriterResources,
-    rewrite: Option<Rewrite>,
-}
-
-/// An archive being written again: where its members' payloads come from.
-struct Rewrite {
-    archives: Vec<rars_rs::ParsedFile>,
-    password: Option<Vec<u8>>,
-    settings: JsValue,
-    /// Payloads still to stage, by builder member id.
-    payloads: std::collections::HashMap<usize, rars_rs::RewritePayload>,
-    max_staged_bytes: Option<u64>,
 }
 
 #[wasm_bindgen]
@@ -1335,7 +1324,6 @@ impl RarBuilder {
         }
         Ok(Self {
             resources,
-            rewrite: None,
             inner: Builder::new(format)
                 .compression_level(Some(compression))
                 .store(opt_bool(&options, "store")?)
@@ -1443,17 +1431,12 @@ impl RarBuilder {
                 "an archive opened with start: \"only_this\" can't rewrite its volume set; open it without that",
             ));
         }
-        let password = password_bytes(password)?.or_else(|| archive.opening.password.clone());
-        let reading = archive.reading(password.clone(), &settings, None)?;
-        let archives = reading.archive.parsed_volumes().map_err(js_error)?;
-        let options = read_options(password.clone(), &settings)?;
-        let options = options.legacy_name_encoding(reading.encoding);
-        let options = options.as_read();
-        let (first, later) = archives.split_first().expect("a file has a first volume");
+        let reading = archive.reading(password_bytes(password)?, &settings, None)?;
+        let archive = &reading.archive;
         if preserve {
-            let issues = first.rewrite_preservation_issues();
+            let issues = archive.rewrite_preservation_issues();
             if !issues.is_empty() {
-                let way_through = if first.is_volume() {
+                let way_through = if archive.is_volume() {
                     "use preserve: false to rewrite the volume set as one RAR5 archive"
                 } else {
                     "use preserve: false for explicit RAR5 conversion"
@@ -1467,25 +1450,17 @@ impl RarBuilder {
                 ));
             }
         }
-        let (inner, payloads) = if preserve && later.is_empty() {
-            first.rewrite_builder_copying(options)
+        let mode = if preserve {
+            rars_rs::RewriteMode::Keep
         } else {
-            first.rewrite_builder(later, options, preserve)
-        }
-        .map_err(js_error)?;
+            rars_rs::RewriteMode::Convert(ArchiveVersion::Rar50)
+        };
         Ok(Self {
-            inner,
+            inner: archive
+                .rewrite(mode)
+                .map_err(js_error)?
+                .max_staged_bytes(max_staged_bytes.map(|limit| limit as u64)),
             resources: rars_rs::WriterResources::default(),
-            rewrite: Some(Rewrite {
-                archives,
-                password,
-                settings,
-                payloads: payloads
-                    .into_iter()
-                    .map(|payload| (payload.id, payload))
-                    .collect(),
-                max_staged_bytes: max_staged_bytes.map(|limit| limit as u64),
-            }),
         })
     }
 
@@ -1505,11 +1480,7 @@ impl RarBuilder {
     /// Drop the member with id `id`.
     #[wasm_bindgen(js_name = removeId)]
     pub fn remove_id(&mut self, id: u32) -> Result<(), JsValue> {
-        self.inner.remove_by_id(id as usize).map_err(js_error)?;
-        if let Some(rewrite) = &mut self.rewrite {
-            rewrite.payloads.remove(&(id as usize));
-        }
-        Ok(())
+        self.inner.remove_by_id(id as usize).map_err(js_error)
     }
 
     /// Rename the member with id `id` to the exact bytes `name`.
@@ -1555,18 +1526,14 @@ impl RarBuilder {
         &self,
         progress: Option<js_sys::Function>,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        progress::watching(progress, || {
-            self.with_payloads(|builder| self.to_bytes_reporting(builder))
-        })
+        progress::watching(progress, || self.to_bytes_reporting())
     }
 
     /// Encode the archive as a volume set, one `Uint8Array` per volume.
     /// Requires `volumeSize`.
     #[wasm_bindgen(js_name = toVolumes, unchecked_return_type = "Uint8Array[]")]
     pub fn to_volumes(&self, progress: Option<js_sys::Function>) -> Result<js_sys::Array, JsValue> {
-        progress::watching(progress, || {
-            self.with_payloads(|builder| self.to_volumes_reporting(builder))
-        })
+        progress::watching(progress, || self.to_volumes_reporting())
     }
 }
 
@@ -1575,54 +1542,9 @@ impl RarBuilder {
         progress::active().then_some(&progress::WriteReporter as &dyn rars_rs::WriteProgress)
     }
 
-    /// Runs `write` on the builder, with a rewrite's payloads staged into a copy of it.
-    fn with_payloads<T>(
-        &self,
-        write: impl FnOnce(&Builder) -> Result<T, JsValue>,
-    ) -> Result<T, JsValue> {
-        let Some(rewrite) = &self.rewrite else {
-            return write(&self.inner);
-        };
-        let payloads: Vec<_> = rewrite.payloads.values().copied().collect();
-        let limit = match rewrite.max_staged_bytes {
-            Some(limit) => limit,
-            None => rars_rs::rewrite_payload_bytes(&payloads).map_err(js_error)?,
-        };
-        let options = read_options(rewrite.password.clone(), &rewrite.settings)?;
-        let mut builder = self.inner.clone();
-        let raised = std::cell::RefCell::new(None);
-        let (first, later) = rewrite
-            .archives
-            .split_first()
-            .expect("a set has a first volume");
-        let staged = first.with_rewrite_payloads(
-            later,
-            &payloads,
-            options.as_read(),
-            &rars_rs::RewriteStaging {
-                directory: std::path::PathBuf::new(),
-                max_staged_bytes: limit,
-            },
-            progress::active().then(|| {
-                std::sync::Arc::new(progress::WriteReporter)
-                    as std::sync::Arc<dyn rars_rs::WriteProgress>
-            }),
-            &mut builder,
-            |builder| {
-                write(builder).map_err(|error| {
-                    *raised.borrow_mut() = Some(error);
-                    rars_rs::Error::WriterFailure("rewrite output failed")
-                })
-            },
-        );
-        if let Some(error) = raised.into_inner() {
-            return Err(error);
-        }
-        staged.map_err(js_error)
-    }
-
-    fn to_bytes_reporting(&self, builder: &Builder) -> Result<js_sys::Uint8Array, JsValue> {
-        let output = builder
+    fn to_bytes_reporting(&self) -> Result<js_sys::Uint8Array, JsValue> {
+        let output = self
+            .inner
             .to_output(&self.resources, Self::reporter())
             .map_err(js_error)?;
         output
@@ -1630,16 +1552,18 @@ impl RarBuilder {
             .map_err(js_error)
     }
 
-    fn to_volumes_reporting(&self, builder: &Builder) -> Result<js_sys::Array, JsValue> {
-        if builder.format().family() != rars_rs::ArchiveFamily::Rar50Plus {
-            return Ok(builder
+    fn to_volumes_reporting(&self) -> Result<js_sys::Array, JsValue> {
+        if self.inner.format().family() != rars_rs::ArchiveFamily::Rar50Plus {
+            return Ok(self
+                .inner
                 .build_volumes_with_resources(&self.resources, Self::reporter())
                 .map_err(js_error)?
                 .iter()
                 .map(|volume| js_sys::Uint8Array::from(volume.as_slice()))
                 .collect());
         }
-        let volumes = builder
+        let volumes = self
+            .inner
             .to_volume_output(&self.resources, Self::reporter())
             .map_err(js_error)?;
         volumes

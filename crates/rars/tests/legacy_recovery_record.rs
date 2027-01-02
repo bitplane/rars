@@ -3,10 +3,9 @@
 #![cfg(all(feature = "write", feature = "recovery"))]
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
+use crate::rewriting::Rewriting;
 use rars::rar15_40::{self, NewSubKind};
-use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ParsedFile, RewriteStaging,
-};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ParsedFile, RewriteMode};
 
 use crate::data;
 use crate::fixtures;
@@ -166,30 +165,14 @@ fn volumes_and_formats_without_a_record_refuse_one() {
 
 #[test]
 fn a_rewrite_rebuilds_the_record_at_the_source_percentage() {
-    let root = scratch::case("legacy-recovery-rewrite");
     let source_bytes = builder(ArchiveVersion::Rar40, 7).to_bytes().unwrap();
     let source = ArchiveReader::read_owned(source_bytes.clone()).unwrap();
-    assert_eq!(source.rewrite_preservation_issues(), Vec::<String>::new());
-    let options = ArchiveReadOptions::new;
-    let (mut builder, payloads) = source.rewrite_builder_copying(options()).unwrap();
-    builder
+    assert_eq!(source.rewrite_issues(), Vec::<String>::new());
+    let mut rewrite = source.rewrite(None, RewriteMode::Keep).unwrap();
+    rewrite
         .add_bytes(b"added.bin".to_vec(), noise(40_000, 3), None, None)
         .unwrap();
-    let staging = RewriteStaging {
-        directory: root.to_path_buf(),
-        max_staged_bytes: rars::rewrite_payload_bytes(&payloads).unwrap(),
-    };
-    let bytes = source
-        .with_rewrite_payloads(
-            &[],
-            &payloads,
-            options(),
-            &staging,
-            None,
-            &mut builder,
-            |builder| builder.to_bytes(),
-        )
-        .unwrap();
+    let bytes = rewrite.to_bytes().unwrap();
 
     let ParsedFile::Rar15To40(output) = ArchiveReader::read_owned(bytes.clone()).unwrap() else {
         panic!("a legacy source stays legacy");
@@ -213,38 +196,22 @@ fn a_rewrite_rebuilds_the_record_at_the_source_percentage() {
         reread.read_member(b"added.bin", None).unwrap().unwrap(),
         noise(40_000, 3)
     );
-    assert!(reread.rewrite_preservation_issues().is_empty());
+    assert!(reread.rewrite_issues().is_empty());
 }
 
 #[test]
 fn a_rar250_protect_head_archive_rewrites_with_a_fresh_one() {
-    let root = scratch::case("legacy-recovery-rar250");
     let source = ArchiveReader::read_path(fixture("rar15_40/rar250_protect_head_rr5.rar")).unwrap();
-    assert_eq!(source.rewrite_preservation_issues(), Vec::<String>::new());
+    assert_eq!(source.rewrite_issues(), Vec::<String>::new());
     let ParsedFile::Rar15To40(input) = &source else {
         unreachable!()
     };
     let (source_offset, source_parity, _) = record(input);
-    let options = ArchiveReadOptions::new;
-    let (mut builder, payloads) = source.rewrite_builder_copying(options()).unwrap();
-    builder
+    let mut rewrite = source.rewrite(None, RewriteMode::Keep).unwrap();
+    rewrite
         .add_bytes(b"ADDED.BIN".to_vec(), noise(20_000, 4), None, None)
         .unwrap();
-    let staging = RewriteStaging {
-        directory: root.to_path_buf(),
-        max_staged_bytes: rars::rewrite_payload_bytes(&payloads).unwrap(),
-    };
-    let bytes = source
-        .with_rewrite_payloads(
-            &[],
-            &payloads,
-            options(),
-            &staging,
-            None,
-            &mut builder,
-            |builder| builder.to_bytes(),
-        )
-        .unwrap();
+    let bytes = rewrite.to_bytes().unwrap();
     let ParsedFile::Rar15To40(output) = ArchiveReader::read_owned(bytes.clone()).unwrap() else {
         panic!("a legacy source stays legacy");
     };

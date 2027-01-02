@@ -14,6 +14,9 @@ mod fixtures;
 #[cfg(feature = "write")]
 #[path = "support/golden.rs"]
 mod golden;
+#[cfg(feature = "write")]
+#[path = "support/rewriting.rs"]
+mod rewriting;
 #[path = "support/scratch.rs"]
 mod scratch;
 #[path = "support/sinks.rs"]
@@ -31,6 +34,7 @@ mod volume_size;
 
 mod archive_extract;
 mod archive_info;
+mod archive_rewrite;
 mod archive_sets;
 mod builder_directories;
 mod builder_file_comments;
@@ -110,6 +114,7 @@ mod refused_volumes;
 mod repair;
 mod repair_cancellation;
 mod repair_streaming;
+mod rewrite_bytes;
 mod rewrite_header_encrypted_quick_open;
 mod rewrite_rar7_sources;
 mod rewrite_settings;

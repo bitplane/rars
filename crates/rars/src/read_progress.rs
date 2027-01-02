@@ -93,6 +93,8 @@ pub(crate) struct ReadTracker<'a> {
     wanted: Option<&'a HashSet<usize>>,
     is_set: bool,
     total: Option<u64>,
+    /// How many bytes to report after, when writes are to be cut to that many too.
+    pieces: Option<u64>,
     state: Mutex<State>,
 }
 
@@ -136,8 +138,20 @@ impl<'a> ReadTracker<'a> {
             wanted,
             is_set,
             total,
+            pieces: None,
             state: Mutex::default(),
         }
+    }
+
+    /// Reports every `bytes`, even within what is written at once, for one who may cancel.
+    #[cfg(feature = "write")]
+    pub(crate) fn in_pieces_of(mut self, bytes: u64) -> Self {
+        self.pieces = Some(bytes);
+        self
+    }
+
+    fn every(&self) -> u64 {
+        self.pieces.unwrap_or(REPORT_EVERY)
     }
 
     pub(crate) fn finish(self) {
@@ -180,7 +194,7 @@ impl<'a> ReadTracker<'a> {
                 .completed
                 .saturating_add(position.saturating_sub(running.counted));
             running.counted = running.counted.max(position);
-            self.advance(state, REPORT_EVERY);
+            self.advance(state, self.every());
         }
     }
 
@@ -338,9 +352,17 @@ impl<W: Write> Counted<'_, W> {
 
 impl<W: Write> Write for Counted<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let (mut bytes, mut every) = (bytes, REPORT_EVERY);
+        if let Some(tracking) = self.tracking {
+            every = tracking.tracker.every();
+            if let Some(piece) = tracking.tracker.pieces {
+                let left = piece - (self.position - self.told).min(piece - 1);
+                bytes = &bytes[..bytes.len().min(left as usize)];
+            }
+        }
         let written = self.writer.write(bytes)?;
         self.position += written as u64;
-        if self.position - self.told >= REPORT_EVERY {
+        if self.position - self.told >= every {
             self.tell();
         }
         Ok(written)

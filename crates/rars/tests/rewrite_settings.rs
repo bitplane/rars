@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+use crate::rewriting::Rewriting;
 use rars::{ArchiveReader, ArchiveVersion, Builder};
 
 #[test]
@@ -15,17 +16,17 @@ fn preserving_builder_accepts_native_unix_directories() {
             .unwrap();
         let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
         assert!(
-            source.rewrite_preservation_issues().is_empty(),
+            source.rewrite_issues().is_empty(),
             "{version:?}: {:?}",
-            source.rewrite_preservation_issues()
+            source.rewrite_issues()
         );
 
-        let mut preserving = source.preserving_builder(None).unwrap();
+        let mut preserving = source.kept_settings(None).unwrap();
         preserving
             .add_directory(b"renamed".to_vec(), None, Some(0o750))
             .unwrap();
         let output = ArchiveReader::read_owned(preserving.to_bytes().unwrap()).unwrap();
-        assert!(output.rewrite_preservation_issues().is_empty());
+        assert!(output.rewrite_issues().is_empty());
         let directory = output.members().next().unwrap();
         assert!(directory.meta.is_directory);
         assert_eq!(directory.meta.attr_source(), rars::AttrSource::Unix);
@@ -50,14 +51,14 @@ fn preserving_builder_refuses_unix_device_entries() {
         assert!(!member.meta.is_directory);
         assert!(
             source
-                .rewrite_preservation_issues()
+                .rewrite_issues()
                 .iter()
                 .any(|issue| issue.contains("special entry type or directory contents")),
             "{version:?}: attr={:o}, issues={:?}",
             member.meta.file_attr,
-            source.rewrite_preservation_issues()
+            source.rewrite_issues()
         );
-        assert!(source.preserving_builder(None).is_err());
+        assert!(source.kept_settings(None).is_err());
     }
 }
 
@@ -85,10 +86,10 @@ fn preserving_builder_refuses_directory_flag_with_unix_device_mode() {
     assert!(meta.is_directory);
     assert_eq!(meta.attr_source(), rars::AttrSource::Unix);
     assert!(source
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .iter()
         .any(|issue| issue.contains("special entry type or directory contents")));
-    assert!(source.preserving_builder(None).is_err());
+    assert!(source.kept_settings(None).is_err());
 }
 
 #[test]
@@ -109,11 +110,11 @@ fn preserving_builder_accepts_rar13_family_and_rar7_sources() {
             .unwrap();
         let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
         assert!(
-            source.rewrite_preservation_issues().is_empty(),
+            source.rewrite_issues().is_empty(),
             "{version:?}: {:?}",
-            source.rewrite_preservation_issues()
+            source.rewrite_issues()
         );
-        let mut preserving = source.preserving_builder(None).unwrap();
+        let mut preserving = source.kept_settings(None).unwrap();
         preserving
             .add_bytes(
                 b"source".to_vec(),
@@ -126,7 +127,7 @@ fn preserving_builder_accepts_rar13_family_and_rar7_sources() {
             .add_bytes(b"added".to_vec(), b"new payload".to_vec(), None, None)
             .unwrap();
         let output = ArchiveReader::read_owned(preserving.to_bytes().unwrap()).unwrap();
-        assert!(output.rewrite_preservation_issues().is_empty());
+        assert!(output.rewrite_issues().is_empty());
         assert_eq!(
             output.read_member_at(0, None).unwrap().unwrap(),
             b"payload payload payload".repeat(8)
@@ -158,9 +159,9 @@ fn preserving_builder_keeps_rar20_unpacker_26() {
     bytes[start..start + 2].copy_from_slice(&crc);
 
     let source = ArchiveReader::read_owned(bytes).unwrap();
-    assert!(source.rewrite_preservation_issues().is_empty());
+    assert!(source.rewrite_issues().is_empty());
     assert_eq!(source.read_member_at(0, None).unwrap().unwrap(), payload);
-    let mut preserving = source.preserving_builder(None).unwrap();
+    let mut preserving = source.kept_settings(None).unwrap();
     preserving
         .add_bytes(b"source".to_vec(), payload.clone(), None, None)
         .unwrap();
@@ -190,10 +191,10 @@ fn rar29_comment_and_header_encryption_rewrite_as_rar29() {
             rars::ArchiveReadOptions::with_optional_password(password.as_deref()),
         )
         .unwrap();
-        assert!(source.rewrite_preservation_issues().is_empty());
+        assert!(source.rewrite_issues().is_empty());
 
         let mut preserving = source
-            .preserving_builder(password.as_deref())
+            .kept_settings(password.as_deref())
             .unwrap()
             .comment(Some(b"archive note".to_vec()));
         assert_eq!(
@@ -233,40 +234,6 @@ fn rar29_comment_and_header_encryption_rewrite_as_rar29() {
 }
 
 #[test]
-fn retained_legacy_comment_metadata_requires_the_comment_to_be_copied() {
-    let mut builder = Builder::new(ArchiveVersion::Rar30)
-        .store(true)
-        .comment(Some(b"archive note".to_vec()));
-    builder
-        .add_bytes(b"source".to_vec(), b"payload".to_vec(), None, None)
-        .unwrap();
-    let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(source.rewrite_preservation_issues().is_empty());
-
-    let mut preserving = source.preserving_builder(None).unwrap();
-    preserving
-        .add_bytes(b"source".to_vec(), b"payload".to_vec(), None, None)
-        .unwrap();
-    assert!(matches!(
-        preserving.to_bytes(),
-        Err(rars::Error::InvalidArgument(
-            "retained archive comment metadata requires a CMT archive comment"
-        ))
-    ));
-    let output = ArchiveReader::read_owned(
-        preserving
-            .comment(Some(b"archive note".to_vec()))
-            .to_bytes()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        output.comment(None).unwrap(),
-        Some(b"archive note".to_vec())
-    );
-}
-
-#[test]
 #[cfg(feature = "encryption")]
 fn preserving_builder_requires_password_for_encrypted_legacy_archive_comment() {
     let mut builder = Builder::new(ArchiveVersion::Rar30)
@@ -277,14 +244,14 @@ fn preserving_builder_requires_password_for_encrypted_legacy_archive_comment() {
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
     let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(source.rewrite_preservation_issues().is_empty());
+    assert!(source.rewrite_issues().is_empty());
     assert!(matches!(
-        source.preserving_builder(None),
+        source.kept_settings(None),
         Err(rars::Error::NeedPassword)
     ));
 
     let mut preserving = source
-        .preserving_builder(Some(b"secret"))
+        .kept_settings(Some(b"secret"))
         .unwrap()
         .store(true)
         .comment(Some(b"private note".to_vec()));
@@ -330,7 +297,7 @@ fn preserving_builder_keeps_rar7_compression_version() {
         unreachable!()
     };
     assert_eq!(archive.files().next().unwrap().compression_info & 0x3f, 1);
-    let mut preserving = source.preserving_builder(None).unwrap();
+    let mut preserving = source.kept_settings(None).unwrap();
     assert_eq!(preserving.format(), ArchiveVersion::Rar70);
     preserving
         .add_bytes(b"source".to_vec(), payload.clone(), None, None)
@@ -359,19 +326,16 @@ fn preserving_builder_requires_password_for_encrypted_legacy_members() {
             .add_bytes(b"encrypted".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
         let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        assert!(
-            source.rewrite_preservation_issues().is_empty(),
-            "{version:?}"
-        );
+        assert!(source.rewrite_issues().is_empty(), "{version:?}");
         assert!(matches!(
-            source.preserving_builder(None),
+            source.kept_settings(None),
             Err(rars::Error::NeedPassword)
         ));
         assert!(matches!(
-            source.preserving_builder(Some(b"")),
+            source.kept_settings(Some(b"")),
             Err(rars::Error::NeedPassword)
         ));
-        let mut preserving = source.preserving_builder(Some(b"secret")).unwrap();
+        let mut preserving = source.kept_settings(Some(b"secret")).unwrap();
         preserving
             .add_bytes(b"encrypted".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
@@ -394,11 +358,11 @@ fn preserving_builder_refuses_an_sfx_prefix_it_cannot_preserve() {
     prefixed.extend(builder.to_bytes().unwrap());
     let source = ArchiveReader::read_owned(prefixed).unwrap();
     assert!(source
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .iter()
         .any(|issue| issue == "SFX executable prefix"));
     assert!(matches!(
-        source.preserving_builder(None),
+        source.kept_settings(None),
         Err(rars::Error::InvalidArgument(
             "archive has unsupported preservation settings"
         ))
@@ -419,18 +383,18 @@ fn preservation_preflight_refuses_metadata_it_cannot_rewrite() {
         unreachable!()
     };
     assert!(ParsedFile::Rar50Plus(seed.clone())
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .is_empty());
     let check = |mutate: fn(&mut rar50::Archive), expected: &str| {
         let mut candidate = seed.clone();
         mutate(&mut candidate);
         let archive = ParsedFile::Rar50Plus(candidate);
-        let issues = archive.rewrite_preservation_issues();
+        let issues = archive.rewrite_issues();
         assert!(
             issues.iter().any(|issue| issue.contains(expected)),
             "missing {expected:?}: {issues:?}"
         );
-        assert!(archive.preserving_builder(None).is_err());
+        assert!(archive.kept_settings(None).is_err());
     };
     check(
         |archive| archive.main.archive_flags |= 1 << 20,
@@ -653,7 +617,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
         unreachable!()
     };
     assert!(ParsedFile::Rar50Plus(seed.clone())
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .is_empty());
 
     let mut invalid_service = seed.clone();
@@ -667,7 +631,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
         .unwrap();
     service.attributes = 1;
     assert!(ParsedFile::Rar50Plus(invalid_service)
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .iter()
         .any(|issue| issue.contains("unsupported derived service")));
 
@@ -676,7 +640,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
         .blocks
         .retain(|block| !matches!(block, rar50::Block::Service(service) if service.name == b"QO"));
     assert!(ParsedFile::Rar50Plus(missing_service)
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .iter()
         .any(|issue| issue.contains("locator refers to a missing service")));
 
@@ -684,7 +648,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
     missing_recovery
         .blocks
         .retain(|block| !matches!(block, rar50::Block::Service(service) if service.name == b"RR"));
-    let issues = ParsedFile::Rar50Plus(missing_recovery).rewrite_preservation_issues();
+    let issues = ParsedFile::Rar50Plus(missing_recovery).rewrite_issues();
     assert!(issues
         .iter()
         .any(|issue| issue.contains("recovery flag and service disagree")));
@@ -697,7 +661,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
     let mut encrypted_headers = seed;
     encrypted_headers.main.encrypted_headers = true;
     assert!(!ParsedFile::Rar50Plus(encrypted_headers)
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .iter()
         .any(|issue| issue.contains("quick-open")));
 }
@@ -732,7 +696,7 @@ fn preservation_preflight_checks_every_derived_service_field() {
             })
             .unwrap();
         mutate(service);
-        let issues = ParsedFile::Rar50Plus(candidate).rewrite_preservation_issues();
+        let issues = ParsedFile::Rar50Plus(candidate).rewrite_issues();
         assert!(
             issues
                 .iter()
@@ -770,7 +734,7 @@ fn preservation_preflight_checks_every_derived_service_field() {
         .clone();
     duplicate.blocks.push(service);
     assert!(ParsedFile::Rar50Plus(duplicate)
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .iter()
         .any(|issue| issue.contains("unsupported derived service")));
 }
@@ -792,7 +756,7 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
         unreachable!()
     };
     assert!(ParsedFile::Rar50Plus(seed.clone())
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .is_empty());
     let check = |mutate: fn(&mut rar50::FileHeader)| {
         let mut candidate = seed.clone();
@@ -805,7 +769,7 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
             })
             .unwrap();
         mutate(service);
-        let issues = ParsedFile::Rar50Plus(candidate).rewrite_preservation_issues();
+        let issues = ParsedFile::Rar50Plus(candidate).rewrite_issues();
         assert!(
             issues.iter().any(|issue| issue.contains("service record")),
             "{issues:?}"
@@ -838,7 +802,7 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
     let service = duplicate.blocks[index].clone();
     duplicate.blocks.insert(index + 1, service);
     assert!(ParsedFile::Rar50Plus(duplicate)
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .iter()
         .any(|issue| issue.contains("service record")));
 }
@@ -895,13 +859,13 @@ fn preserving_builder_retains_encrypted_rar5_archive_comment_settings() {
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
     let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(archive.rewrite_preservation_issues().is_empty());
+    assert!(archive.rewrite_issues().is_empty());
     assert!(matches!(
-        archive.preserving_builder(None),
+        archive.kept_settings(None),
         Err(rars::Error::NeedPassword)
     ));
     let mut preserving = archive
-        .preserving_builder(Some(b"secret"))
+        .kept_settings(Some(b"secret"))
         .unwrap()
         .comment(Some(b"private comment".to_vec()));
     preserving
@@ -930,10 +894,10 @@ fn preservation_preflight_refuses_volume_layout() {
     assert!(parts.len() > 1);
     let first = ArchiveReader::read_owned(parts[0].clone()).unwrap();
     assert!(first
-        .rewrite_preservation_issues()
+        .rewrite_issues()
         .iter()
         .any(|issue| issue.contains("volume layout")));
-    assert!(first.preserving_builder(None).is_err());
+    assert!(first.kept_settings(None).is_err());
 }
 
 #[test]
@@ -962,9 +926,9 @@ fn mixed_data_and_comment_encryption_are_independent() {
         assert!(!members[0].meta.is_encrypted);
         assert!(members[1].meta.is_encrypted);
         assert_eq!(archive.member_comment_encryption(), [true, false]);
-        assert!(archive.rewrite_preservation_issues().is_empty());
-        assert!(archive.preserving_builder(None).is_err());
-        assert!(archive.preserving_builder(Some(b"secret")).is_ok());
+        assert!(archive.rewrite_issues().is_empty());
+        assert!(archive.kept_settings(None).is_err());
+        assert!(archive.kept_settings(Some(b"secret")).is_ok());
         assert_eq!(
             archive.read_member_at(1, Some(b"secret")).unwrap().unwrap(),
             b"payload".repeat(100)
@@ -1023,9 +987,9 @@ fn metadata_lock_indexes_and_recovery_are_retained_and_regenerated() {
             .unwrap();
         let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
         assert!(
-            source.rewrite_preservation_issues().is_empty(),
+            source.rewrite_issues().is_empty(),
             "{:?}",
-            source.rewrite_preservation_issues()
+            source.rewrite_issues()
         );
         if flags == 3 {
             let mut invalid = source.clone();
@@ -1037,19 +1001,19 @@ fn metadata_lock_indexes_and_recovery_are_retained_and_regenerated() {
                 }
             }
             assert!(invalid
-                .rewrite_preservation_issues()
+                .rewrite_issues()
                 .iter()
                 .any(|issue| issue.contains("unsupported archive metadata")));
         }
-        let mut rewritten = source.preserving_builder(None).unwrap();
+        let mut rewritten = source.kept_settings(None).unwrap();
         rewritten
             .add_bytes(b"renamed".to_vec(), b"new payload".to_vec(), None, None)
             .unwrap();
         let output = ArchiveReader::read_owned(rewritten.to_bytes().unwrap()).unwrap();
         assert!(
-            output.rewrite_preservation_issues().is_empty(),
+            output.rewrite_issues().is_empty(),
             "{:?}",
-            output.rewrite_preservation_issues()
+            output.rewrite_issues()
         );
         let rars::ParsedFile::Rar50Plus(output) = output else {
             unreachable!()
