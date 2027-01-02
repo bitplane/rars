@@ -219,7 +219,7 @@ pub struct IoError {
     pub message: String,
     source: Arc<std::io::Error>,
     writing: bool,
-    refused_name: bool,
+    refused: bool,
 }
 
 impl IoError {
@@ -507,7 +507,7 @@ impl From<std::io::Error> for Error {
             message: error.to_string(),
             source: Arc::new(error),
             writing: false,
-            refused_name: false,
+            refused: false,
         })
     }
 }
@@ -588,13 +588,13 @@ impl Error {
     /// Whether a member that failed with this is a reason to stop, rather
     /// than carry on to the next: an I/O error, the caller's own output
     /// included, or a password not known to open anything in the archive. A
-    /// name the file system refuses, such as one that is too long, isn't: it
-    /// is an I/O error, but the next member's name may do. A
+    /// name or symbolic link the file system refuses isn't: it is an I/O
+    /// error, but the next member may do. A
     /// [member error handler](crate::ArchiveReadOptions::with_member_error_handler)
     /// can abort on it.
     pub fn ends_extraction(&self) -> bool {
         match self.kind() {
-            ErrorKind::Io => !matches!(self.root_cause(), Self::Io(error) if error.refused_name),
+            ErrorKind::Io => !matches!(self.root_cause(), Self::Io(error) if error.refused),
             ErrorKind::BadPassword => !matches!(self.root_cause(), Self::WrongMemberPassword),
             _ => false,
         }
@@ -632,28 +632,37 @@ impl Error {
     /// Marks a failure to write the data of an output already created, for
     /// [`Self::is_write_failure`] to find once `error` is one of these.
     pub(crate) fn writing(error: std::io::Error) -> std::io::Error {
+        Self::marked(error, |error| error.writing = true)
+    }
+
+    /// Marks the failure to make a symlink the file system refuses, for [`Self::ends_extraction`].
+    pub(crate) fn making_symlink(error: std::io::Error) -> std::io::Error {
+        if !crate::output_tree::refuses_symlinks(&error) {
+            return error;
+        }
+        Self::marked(error, |error| error.refused = true)
+    }
+
+    fn marked(error: std::io::Error, mark: impl FnOnce(&mut IoError)) -> std::io::Error {
         let kind = error.kind();
-        std::io::Error::new(
-            kind,
-            match Self::from(error) {
-                Self::Io(error) => Self::Io(IoError {
-                    writing: true,
-                    ..error
-                }),
-                other => other,
-            },
-        )
+        let mut error = Self::from(error);
+        if let Self::Io(error) = &mut error {
+            mark(error);
+        }
+        std::io::Error::new(kind, error)
     }
 
     /// Marks the failure to create an output as the file system refusing its
-    /// name, if that is what it is, for [`Self::ends_extraction`].
-    pub(crate) fn mark_refused_name(self) -> (Self, bool) {
+    /// name, if that is what it is, for [`Self::ends_extraction`]. Returns
+    /// whether it is, or is one [`Self::making_symlink`] marked.
+    pub(crate) fn mark_refused(self) -> (Self, bool) {
         let refused = match self.root_cause() {
+            Self::Io(error) if error.refused => return (self, true),
             Self::Io(error)
                 if !error.writing && crate::output_tree::refuses_name(&error.source) =>
             {
                 Self::Io(IoError {
-                    refused_name: true,
+                    refused: true,
                     ..error.clone()
                 })
             }

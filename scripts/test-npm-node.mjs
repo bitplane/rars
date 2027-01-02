@@ -303,6 +303,36 @@ try {
   }
   console.log("npm Node extraction and output work without hard links");
 
+  {
+    const unlinked = path.join(temporary, "no-symlinks");
+    const node = await stageNodeAdapter(unlinked, `
+      {
+        const fs = require("node:fs");
+        const refuse = (syscall) => { throw Object.assign(new Error("refused"), { code: "EPERM", errno: -1, syscall }); };
+        fs.symlinkSync = () => refuse("symlink");
+        const { mkdirSync } = fs;
+        fs.mkdirSync = (file, options) => path.basename(file) === "refused" ? refuse("mkdir") : mkdirSync(file, options);
+      }
+      ${await readFile(new URL("node-worker.cjs", sources), "utf8")}
+    `);
+    await writeFile(path.join(node, "wasm", "rars_wasm.js"),
+      `module.exports = require(${JSON.stringify(fileURLToPath(builtWasm))});\n`);
+    const { RarArchive, RarWriter: Writer } = await import(pathToFileURL(path.join(node, "index.js")));
+    const archive = await RarArchive.open(await new Writer({ level: 0 })
+      .add("a.txt", "a").addSymlink("link", "a.txt").add("b.txt", "b").add("refused/c.txt", "c").bytes());
+    const out = path.join(unlinked, "out");
+    const failed = [];
+    const onMemberError = (error) => failed.push([error.member, error.code, error.details.systemCode]);
+    const refused = (syscall) => (error) => error.code === "IO" && error.details.syscall === syscall;
+    assert.deepEqual(await archive.extractAll(out, { members: ["a.txt", "link", "b.txt"], onMemberError }),
+      ["a.txt", "b.txt"].map((name) => path.join(out, name)));
+    assert.deepEqual(failed.splice(0), [["link", "IO", "EPERM"]]);
+    await assert.rejects(archive.extractAll(out, { members: ["link"] }), refused("symlink"));
+    await assert.rejects(archive.extractAll(out, { members: ["refused/c.txt"], onMemberError }), refused("mkdir"));
+    assert.deepEqual(failed, [], "only the symlink is gone past");
+  }
+  console.log("npm Node extraction goes on past a refused symlink");
+
   // 255 bytes is the longest name most file systems allow.
   const long = path.join(temporary, "long");
   const longNode = await stageNodeAdapter(path.join(temporary, "long-names"));

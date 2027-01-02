@@ -131,9 +131,9 @@ impl<'a> DirExtraction<'a> {
         }
     }
 
-    /// See [`ExtractEngine::fail_refused_names_alone`]. For a run with a member error handler.
-    pub fn fail_refused_names_alone(&mut self) {
-        self.engine.fail_refused_names_alone();
+    /// See [`ExtractEngine::fail_refused_alone`]. For a run with a member error handler.
+    pub fn fail_refused_alone(&mut self) {
+        self.engine.fail_refused_alone();
     }
 
     /// Keeps nothing of a member that failed, even of a salvaged one.

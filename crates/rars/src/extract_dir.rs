@@ -27,8 +27,8 @@ pub struct ExtractDirOptions<'a> {
     /// fails is offered to the handler, and when it carries on, the member's
     /// output is dropped. An error that [`Error::ends_extraction`], such as an
     /// existing file `overwrite` refuses or a password that opens nothing in
-    /// the archive, still ends the call without reaching the handler. A name
-    /// the file system refuses, such as one that is too long, does reach it.
+    /// the archive, still ends the call without reaching the handler. A name or
+    /// symbolic link the file system refuses does reach it.
     /// With [`ArchiveReadOptions::salvage`] as well, a
     /// member the handler carries on past keeps what was delivered for it,
     /// under its own name, unless it failed on its password.
@@ -464,9 +464,9 @@ impl ParsedFile {
     /// [`ExtractDirOptions::symlinks`] says, by default only when their target
     /// stays inside `dir`, else they are left out and listed in
     /// [`ExtractedDir::skipped_links`]. A hard link or file copy whose
-    /// target was not extracted earlier fails as its own member. On a file
-    /// system without hard links, a copy of the target is made instead. Where
-    /// the platform can't create a symbolic link, the call fails.
+    /// target was not extracted earlier fails as its own member, as does a
+    /// symbolic link the file system refuses. On a file system without hard
+    /// links, a copy of the target is made instead.
     ///
     /// A member that fails ends the call with its error, leaving the members
     /// before it in place, unless `options.read` has a member error handler;
@@ -615,7 +615,7 @@ pub(crate) fn write_into(
     let mut extraction = DirExtraction::new(dir, source.family(), read.legacy_name_encoding, mode);
     extraction.mark_of_the_web(source, options.mark_of_the_web);
     if caller.is_some() {
-        extraction.fail_refused_names_alone();
+        extraction.fail_refused_alone();
     }
     if !options.keep_broken {
         extraction.drop_broken();

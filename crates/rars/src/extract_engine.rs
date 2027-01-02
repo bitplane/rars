@@ -167,8 +167,8 @@ pub struct ExtractEngine<'a> {
     warn: Option<Box<Warn<'a>>>,
     /// See [`Self::go_past_uncreated`].
     past_uncreated: Option<std::sync::Arc<UncreatedReport>>,
-    /// See [`Self::fail_refused_names_alone`].
-    refused_names_alone: bool,
+    /// See [`Self::fail_refused_alone`].
+    refused_alone: bool,
     /// Names the file system took, of those it might not have.
     accepted_names: HashSet<std::ffi::OsString>,
     /// Members gone past as they opened.
@@ -251,7 +251,7 @@ impl<'a> ExtractEngine<'a> {
             selected: None,
             warn: None,
             past_uncreated: None,
-            refused_names_alone: false,
+            refused_alone: false,
             accepted_names: HashSet::new(),
             unopened: 0,
             exists_hint: "",
@@ -362,16 +362,17 @@ impl<'a> ExtractEngine<'a> {
 
     /// A file whose name the file system refuses is decoded into nothing, so a
     /// solid stream stays in step, and fails as it settles, with an error that
-    /// doesn't [end the extraction](crate::Error::ends_extraction).
-    pub fn fail_refused_names_alone(&mut self) {
-        self.refused_names_alone = true;
+    /// doesn't [end the extraction](crate::Error::ends_extraction). A symlink
+    /// it refuses fails with one too.
+    pub fn fail_refused_alone(&mut self) {
+        self.refused_alone = true;
     }
 
     /// Tries out the names in `relative` that the file system may refuse, in
     /// the staging storage: publishing would find out only once later members
     /// have been opened.
     fn try_names(&mut self, relative: &Path) -> crate::Result<()> {
-        if !self.refused_names_alone || self.in_place {
+        if !self.refused_alone || self.in_place {
             return Ok(());
         }
         for name in relative.iter() {
@@ -553,8 +554,8 @@ impl<'a> ExtractEngine<'a> {
             OutputKind::File
         };
         let opened = match self.open_entry(meta) {
-            Err(error) if self.refused_names_alone => {
-                let (error, refused) = error.mark_refused_name();
+            Err(error) if self.refused_alone => {
+                let (error, refused) = error.mark_refused();
                 let error = if refused {
                     staged::refused_path(error, &meta.name)
                 } else {
@@ -875,10 +876,10 @@ impl<'a> ExtractEngine<'a> {
             _ => OutputKind::Symlink,
         };
         self.stage_link(meta, link).or_else(|error| {
-            if !self.refused_names_alone {
+            if !self.refused_alone {
                 return self.go_past(meta, kind, error);
             }
-            let (error, refused) = error.mark_refused_name();
+            let (error, refused) = error.mark_refused();
             Err(if refused {
                 staged::refused_path(error, &meta.name)
             } else {
