@@ -2690,7 +2690,7 @@ fn archive_encryption_record(
     ))
 }
 
-/// None for an all-zero value: WinRAR 5.21 and earlier wrote that, and it proves nothing.
+/// None for a value that proves nothing: a damaged one, or the zeros WinRAR 5.21 and earlier wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PasswordCheckValue {
     salt: [u8; 16],
@@ -2701,7 +2701,7 @@ pub(crate) struct PasswordCheckValue {
 impl PasswordCheckValue {
     fn new(salt: [u8; 16], kdf_count: u8, value: Option<[u8; 12]>) -> Option<Self> {
         value
-            .filter(|value| value[..8] != [0; 8])
+            .filter(crate::crypto::rar50::password_check_proves)
             .map(|value| Self {
                 salt,
                 kdf_count,
@@ -5840,7 +5840,8 @@ mod tests {
         assert!(!file.wrong_password);
         let mut bad_check = file.clone();
         bad_check.crypto = None;
-        bad_check.encryption.as_mut().unwrap().check_value = Some([1; 12]);
+        let other = Rar50Keys::derive(b"other", [0; 16], 0).unwrap();
+        bad_check.encryption.as_mut().unwrap().check_value = Some(other.password_check_record());
         attach_file_crypto(&mut bad_check, Some(b"pw"), &KeyCache::default()).unwrap();
         assert!(bad_check.crypto.is_none() && bad_check.wrong_password);
     }

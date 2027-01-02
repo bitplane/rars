@@ -100,6 +100,11 @@ impl Rar50Keys {
 }
 
 #[cfg(not(feature = "encryption"))]
+pub(crate) fn password_check_proves(stored: &[u8; 12]) -> bool {
+    stored[..8] != [0; 8]
+}
+
+#[cfg(not(feature = "encryption"))]
 impl Rar50Keys {
     pub fn derive(_password: &[u8], _salt: [u8; 16], _kdf_count_log: u8) -> Result<Self> {
         Err(Error::FeatureDisabled)

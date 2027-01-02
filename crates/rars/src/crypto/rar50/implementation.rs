@@ -66,31 +66,23 @@ impl Rar50Keys {
     }
 
     /// Verifies the password against a stored check record, unless the record
-    /// is the all-zero one WinRAR 5.21 and earlier wrote.
+    /// is all zero or fails its own trailing checksum.
     ///
-    /// Those versions set the check-present flag and then left the eight bytes
-    /// zero, so verifying rejects the correct password and the archive cannot
-    /// be opened at all. Treat all-zero as "no check available" and let the
+    /// WinRAR 5.21 and earlier set the check-present flag and then left the
+    /// eight bytes zero, and a record that fails its checksum is damaged.
+    /// Verifying against either rejects the correct password and the archive
+    /// cannot be opened at all. Treat both as "no check available" and let the
     /// data checksum decide instead.
     ///
     /// The reference readers do the same. Zeroing the field in a WinRAR 7.12
-    /// archive leaves the right password working, and changes what a wrong one
-    /// reports from "Incorrect password" to a checksum error, which is the
-    /// explicit check dropping out and detection falling through. Zeroing the
-    /// record's own trailing checksum or leaving it stale makes no difference
-    /// to that, so the all-zero test comes first here too.
+    /// archive, or damaging it or its checksum in a RAR 7.00 one, leaves the
+    /// right password working, and changes what a wrong one reports from
+    /// "Incorrect password" to a checksum error, which is the explicit check
+    /// dropping out and detection falling through.
     pub fn check_password(&self, stored: &[u8; 12]) -> Result<()> {
-        if stored[..8] == [0u8; 8] {
-            return Ok(());
-        }
-        let checksum = sha256(&stored[..8]);
-        let checksum_matches = constant_time_eq(
-            checksum.first_chunk::<4>().unwrap(),
-            stored.last_chunk::<4>().unwrap(),
-        );
-        let password_matches =
-            constant_time_eq(&self.password_check, stored.first_chunk::<8>().unwrap());
-        if !(checksum_matches & password_matches) {
+        if password_check_proves(stored)
+            && !constant_time_eq(&self.password_check, stored.first_chunk::<8>().unwrap())
+        {
             return Err(Error::BadPassword);
         }
         Ok(())
@@ -301,6 +293,11 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     hmac.finalize().into_bytes().into()
 }
 
+/// Whether a stored check record says anything about a password.
+pub(crate) fn password_check_proves(stored: &[u8; 12]) -> bool {
+    stored[..8] != [0; 8] && sha256(&stored[..8])[..4] == stored[8..]
+}
+
 fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
@@ -332,16 +329,19 @@ mod tests {
     #[test]
     fn password_check_uses_the_check_value_and_its_checksum() {
         let keys = Rar50Keys::derive(b"secret", [7; 16], 4).unwrap();
-        let mut record = keys.password_check_record();
-
+        let record = keys.password_check_record();
+        assert!(password_check_proves(&record));
         assert_eq!(keys.check_password(&record), Ok(()));
 
-        record[0] ^= 0x01;
-        assert_eq!(keys.check_password(&record), Err(Error::BadPassword));
+        let wrong = Rar50Keys::derive(b"wrong", [7; 16], 4).unwrap();
+        assert_eq!(wrong.check_password(&record), Err(Error::BadPassword));
 
-        let mut record = keys.password_check_record();
-        record[11] ^= 0x01;
-        assert_eq!(keys.check_password(&record), Err(Error::BadPassword));
+        for at in [0, 11] {
+            let mut damaged = record;
+            damaged[at] ^= 0x01;
+            assert!(!password_check_proves(&damaged));
+            assert_eq!(keys.check_password(&damaged), Ok(()));
+        }
     }
 
     #[test]
