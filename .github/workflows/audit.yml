@@ -1,0 +1,39 @@
+name: Audit
+
+# New advisories come without a change here, hence the weekly run.
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  pull_request:
+    paths: ["**/Cargo.lock", ".github/workflows/audit.yml"]
+  push:
+    branches: [master]
+    paths: ["**/Cargo.lock", ".github/workflows/audit.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: cargo-audit
+      # Unmaintained and yanked crates are only warnings by default.
+      - name: Check every lock file
+        run: |
+          status=0
+          for lock in $(git ls-files '*Cargo.lock'); do
+            cargo audit --deny warnings --file "$lock" || status=1
+          done
+          exit "$status"
