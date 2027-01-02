@@ -6416,6 +6416,9 @@ mod emission_ledger_tests {
     #[cfg(feature = "encryption")]
     #[cfg(feature = "recovery")]
     fn encrypted_recovery_releases_late_preparation_refusals() {
+        // Another test's window can turn nesting off between runs, and with it the
+        // parity task lists, so a refusal would land on a different growth.
+        let _one = crate::parallel::ThreadCap::set(Some(1));
         let entries = [ArchiveEntry::new(
             b"payload".to_vec(),
             crate::EntrySource::from_bytes(b"contents".to_vec()),
