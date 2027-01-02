@@ -13,6 +13,8 @@ const HEADER_PREFIX: u64 = 18;
 const ENCRYPTED_PREFIX: u64 = 32;
 // How far past an unparsed header offered bytes are held, so a header split across pieces needs no re-offer.
 const LOOKAHEAD: u64 = 4096;
+// The most asked for at a time past zeros, where an old volume may end at any byte.
+const MAX_ZEROS_NEEDED: u64 = 64 << 10;
 // How often volumes placed may be left out after all, as each time moves data already placed.
 const MAX_OUSTED: u32 = 8;
 
@@ -342,6 +344,8 @@ pub(crate) struct VolumeMap {
     any_member: bool,
     // How often a volume placed was left out after all.
     ousted: u32,
+    // A volume of the set shows that its volumes have end blocks, so zeros are a lost one.
+    has_end_blocks: bool,
 }
 
 // Each volume's unknown ranges and where its file parts start, to tell what a change placed.
@@ -380,6 +384,10 @@ struct Volume {
     // For each entry that is a file part, once known, its member and the offset of its data in it.
     starts: Vec<Option<(MemberId, u64)>>,
     ended: bool,
+    // How many zeros were read at the cursor, which an old volume can be padded with.
+    zeros: u64,
+    // Its headers are of RAR 3 or 4, which end each volume with a block.
+    is_rar3: bool,
     // The length of the header at the cursor, when it is damaged.
     damaged: Option<u64>,
     header_crypt: Option<HeaderCrypt>,
@@ -460,7 +468,7 @@ impl VolumeMap {
         // RAR 5 volumes always have one, and in older sets all do or none does.
         let ended = self.of_set().any(|volume| volume.ended);
         let volume = &self.volumes[volume.0];
-        volume.family == Some(Family::Rar15) && !ended && volume.cursor == len
+        volume.family == Some(Family::Rar15) && !ended && volume.cursor + volume.zeros == len
     }
 
     // Where the damaged header or missing signature that keeps the volume from being read on starts, if it has one.
@@ -469,16 +477,33 @@ impl VolumeMap {
         (volume.damaged.is_some() || volume.unsigned).then_some(volume.cursor)
     }
 
-    // Where the header that keeps the volume from being read on starts, once any of it has come, or
-    // the signature before it that may be at fault.
-    pub(crate) fn begun(&self, volume: VolumeId) -> Option<u64> {
+    // Where bytes that keep the volume from being read on may have been repaired since.
+    pub(crate) fn begun(&self, volume: VolumeId) -> Vec<u64> {
         let volume = &self.volumes[volume.0];
-        let begun = !volume.ended && contiguous(&volume.pending, volume.cursor, 1).is_some();
-        begun.then_some(if volume.is_unproven() {
+        if volume.ended {
+            return Vec::new();
+        }
+        if volume.zeros > 0 {
+            return vec![volume.cursor, volume.cursor + volume.zeros];
+        }
+        if contiguous(&volume.pending, volume.cursor, 1).is_none() {
+            return Vec::new();
+        }
+        vec![if volume.is_unproven() {
             0
         } else {
             volume.cursor
-        })
+        }]
+    }
+
+    // Whether other bytes than `bytes` may have been read there, as two writes can come at once.
+    pub(crate) fn may_have_misread(&self, volume: VolumeId, offset: u64, bytes: &[u8]) -> bool {
+        let volume = &self.volumes[volume.0];
+        let damage = volume.cursor + volume.zeros;
+        let is_damage = volume.zeros > 0
+            && volume.damaged.is_some()
+            && (offset..offset + bytes.len() as u64).contains(&damage);
+        is_damage || volume.overwritten_zero(offset, bytes).is_some()
     }
 
     // Whether `next`, going by its first member, can't be the volume after `before`, whose headers are all read.
@@ -714,7 +739,11 @@ impl VolumeMap {
             }
             let skip = target.cursor.saturating_sub(offset);
             if skip < bytes.len() as u64 {
-                insert(&mut target.pending, offset + skip, &bytes[skip as usize..]);
+                let (at, bytes) = (offset + skip, &bytes[skip as usize..]);
+                if let Some(from) = target.overwritten_zero(at, bytes) {
+                    target.unread_zeros(from);
+                }
+                insert(&mut target.pending, at, bytes);
             }
         }
         self.progress(volume);
@@ -759,6 +788,7 @@ impl VolumeMap {
         self.advance(volume);
         self.check_size(volume);
         self.reorder();
+        self.note_end_blocks();
         self.resolve();
         self.stop_if_refused();
         if self.stopped.is_some() {
@@ -888,6 +918,22 @@ impl VolumeMap {
         (entry.data.end, place)
     }
 
+    // Zeros read before this changes were taken for what they no longer are.
+    fn note_end_blocks(&mut self) {
+        let has_end_blocks = self.of_set().any(|volume| volume.ended || volume.is_rar3);
+        if has_end_blocks == self.has_end_blocks {
+            return;
+        }
+        self.has_end_blocks = has_end_blocks;
+        for index in 0..self.volumes.len() {
+            let volume = &mut self.volumes[index];
+            if volume.zeros > 0 || volume.damaged.is_some() {
+                volume.unread_zeros(volume.cursor);
+                self.advance(VolumeId(index));
+            }
+        }
+    }
+
     // Parses every header of `id` that its pending bytes complete.
     fn advance(&mut self, id: VolumeId) {
         while self.stopped.is_none() {
@@ -902,6 +948,9 @@ impl VolumeMap {
                 }
                 continue;
             };
+            if !self.has_end_blocks && volume.reads_zeros() {
+                return;
+            }
             let at = volume.cursor;
             let len = match volume.header_len(&self.header_keys) {
                 Err(need) => {
@@ -1081,6 +1130,8 @@ impl VolumeMap {
                         volume.header_crypt = Some(HeaderCrypt::Rar30);
                     }
                 }
+                // Its first-volume flag shows nothing, as rars sets it in RAR 2 volumes too.
+                volume.is_rar3 = main.uses_new_numbering();
                 let solid = main.is_solid() && !any_member;
                 if !main.is_volume() || main.is_first_volume() {
                     volume.recorded = Some(0);
@@ -1106,6 +1157,8 @@ impl VolumeMap {
                         file.is_stored(),
                     )?;
                 }
+                // RAR 3 gives a stored member the version of RAR 2, but extended times.
+                volume.is_rar3 |= file.unp_ver >= 29 || file.has_ext_time();
                 let last_part = !file.is_split_after();
                 let part = FilePart {
                     name: file.name.clone(),
@@ -1127,7 +1180,11 @@ impl VolumeMap {
                 };
                 (u64_range(&file.packed_range), Kind::File(Box::new(part)))
             }
-            rar15_40::Block::NewSub(sub) => (u64_range(&sub.file.packed_range), Kind::Service),
+            rar15_40::Block::NewSub(sub) => {
+                // rars puts one of its own in the RAR 2 archives it writes.
+                volume.is_rar3 |= !matches!(sub.kind, rar15_40::NewSubKind::Unknown(_));
+                (u64_range(&sub.file.packed_range), Kind::Service)
+            }
             rar15_40::Block::Protect(protect) => (u64_range(&protect.data_range), Kind::Service),
             rar15_40::Block::End(end) => {
                 volume.ended = true;
@@ -1391,6 +1448,44 @@ impl Volume {
         self.damaged = None;
     }
 
+    // An old volume can end in zeros, which only what follows tells from a damaged header. False if a header is to be read.
+    fn reads_zeros(&mut self) -> bool {
+        let at = self.cursor + self.zeros;
+        let read = contiguous(&self.pending, at, usize::MAX as u64).unwrap_or_default();
+        let more = read.iter().take_while(|&&byte| byte == 0).count();
+        let goes_on = more < read.len();
+        let zeros = self.zeros + more as u64;
+        if zeros == 0 || self.family != Some(Family::Rar15) {
+            return false;
+        }
+        // As the archive walk has it, zeros are the end only after a member.
+        if !self.entries.iter().any(|entry| entry.file_part().is_some()) {
+            return false;
+        }
+        if goes_on && zeros < MIN_HEADER {
+            self.unread_zeros(self.cursor);
+            return false;
+        }
+        self.zeros = zeros;
+        self.damaged = goes_on.then_some(MIN_HEADER);
+        true
+    }
+
+    // Where `bytes` first differ from the zeros already read.
+    fn overwritten_zero(&self, offset: u64, bytes: &[u8]) -> Option<u64> {
+        let read = self.cursor..self.cursor + self.zeros;
+        let mut at = (offset..read.end).zip(bytes);
+        at.find(|(at, &byte)| read.contains(at) && byte != 0)
+            .map(|(at, _)| at)
+    }
+
+    // What was read has been let go of, so the zeros that the next header may need are put back.
+    fn unread_zeros(&mut self, from: u64) {
+        let again = (self.cursor + self.zeros - from).min(LOOKAHEAD);
+        insert(&mut self.pending, from, &vec![0; again as usize]);
+        self.zeros = from - self.cursor;
+    }
+
     // None until its headers say.
     fn format(&self) -> Option<Format> {
         let encrypted = self.header_crypt.is_some();
@@ -1478,6 +1573,13 @@ impl Volume {
         }
         if self.family.is_none() {
             return 0..RAR50_SIGNATURE.len() as u64;
+        }
+        if self.zeros > 0 {
+            let start = self.cursor + self.zeros;
+            // Few zeros can yet be the start of a header.
+            let len = self.zeros.clamp(MIN_HEADER, MAX_ZEROS_NEEDED);
+            let size = self.size.unwrap_or(u64::MAX);
+            return start..size.clamp(start, start.saturating_add(len));
         }
         let len = self.damaged.unwrap_or_else(|| match self.header_len(keys) {
             Ok(HeaderLen::Len(len) | HeaderLen::Need(len)) => len,

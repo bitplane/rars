@@ -161,14 +161,26 @@ impl Set {
         change: impl FnOnce(&mut MappedOptions),
     ) -> (MappedExtraction, Vec<MappedVolume>) {
         let extraction = self.extraction_with(change);
-        let volumes = (0..self.volumes.len())
-            .map(|index| {
+        let volumes = self.add_volumes(&extraction, false);
+        (extraction, volumes)
+    }
+
+    fn open_sized(&self, sized: bool) -> (MappedExtraction, Vec<MappedVolume>) {
+        let extraction = self.extraction();
+        let volumes = self.add_volumes(&extraction, sized);
+        (extraction, volumes)
+    }
+
+    fn add_volumes(&self, extraction: &MappedExtraction, sized: bool) -> Vec<MappedVolume> {
+        let volumes = self.volumes.iter().enumerate();
+        volumes
+            .map(|(index, volume)| {
+                let size = sized.then_some(volume.len() as u64);
                 extraction
-                    .volume(self.path(index), None, None, None)
+                    .volume(self.path(index), None, size, None)
                     .unwrap()
             })
-            .collect();
-        (extraction, volumes)
+            .collect()
     }
 
     fn write(&self, mapped: &[MappedVolume], order: &[(usize, u64, usize)]) {
@@ -9704,4 +9716,560 @@ fn a_member_is_not_taken_for_an_earlier_one_of_its_name() {
     let options = crate::ExtractDirOptions::default();
     let refused = crate::extract_volumes_to_dir(&archives, set.root.join("expected"), &options);
     assert!(refused.is_err());
+}
+
+fn rar2_archive(pad: &[u8]) -> Vec<u8> {
+    let volumes = build(ArchiveVersion::Rar20, &members(), 1 << 20, |builder| {
+        builder
+    });
+    assert_eq!(volumes.len(), 1);
+    [&volumes[0][..], pad].concat()
+}
+
+fn member_headers(volume: &[u8]) -> Vec<usize> {
+    let mut map = VolumeMap::of_any_member();
+    let id = map.add_volume(None);
+    map.offer(id, 0, volume);
+    let members = map.members();
+    let headers = members.iter().map(|member| member.id.header_offset());
+    headers.map(|header| header as usize).collect()
+}
+
+fn needs_within(extraction: &MappedExtraction, volumes: &[Vec<u8>]) -> bool {
+    let needed = extraction.status().needed;
+    needed
+        .iter()
+        .all(|(id, range)| range.end <= volumes[id.index()].len() as u64)
+}
+
+#[test]
+fn zeros_after_an_archive_without_an_end_block_are_its_end() {
+    for zeros in [1, 2, 3, 4, 5, 6, 7, 8, 40, 5000, 200_000] {
+        let bytes = rar2_archive(&vec![0; zeros]);
+        let len = bytes.len();
+        for (sized, piece) in [(true, len), (true, 997), (false, len), (false, 997)] {
+            let case = format!("{zeros} zeros, sized {sized}, pieces of {piece}");
+            let set = Set::new(
+                "mapped-zero-tail",
+                vec![bytes.clone()],
+                vec!["a.rar".into()],
+            );
+            let (extraction, mapped) = set.open_sized(sized);
+            for &piece in &shuffled(pieces(&set.volumes, piece), zeros as u64) {
+                assert!(!sized || needs_within(&extraction, &set.volumes), "{case}");
+                set.write(&mapped, &[piece]);
+                let status = extraction.status();
+                assert_ne!(status.state, SetState::NeedsRepair, "{case}");
+                assert_eq!(status.stop, None, "{case}");
+            }
+            assert_eq!(extraction.status().state, SetState::Waiting, "{case}");
+            assert_eq!(extraction.status().needed.is_empty(), sized, "{case}");
+
+            let status = extraction.finish().unwrap();
+
+            assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+            assert_eq!(tree(&set.out()), set.expected(), "{case}");
+            assert!(extraction
+                .events()
+                .iter()
+                .all(|event| matches!(event, MappedEvent::MemberVerified { .. })));
+        }
+    }
+}
+
+#[test]
+fn a_size_given_after_the_zeros_that_end_an_archive_leaves_nothing_needed() {
+    let bytes = rar2_archive(&[0; 40]);
+    let set = Set::new(
+        "mapped-zero-size",
+        vec![bytes.clone()],
+        vec!["a.rar".into()],
+    );
+    let (extraction, mapped) = set.open();
+    mapped[0].write_at(0, &bytes).unwrap();
+    assert!(!extraction.status().needed.is_empty());
+
+    mapped[0].set_size(bytes.len() as u64).unwrap();
+
+    assert_eq!(extraction.status().needed, []);
+    assert_eq!(extraction.finish().unwrap().state, SetState::Complete);
+}
+
+#[test]
+fn a_zero_tail_that_has_not_all_come_is_waited_for() {
+    let bytes = rar2_archive(&[0; 5000]);
+    let hole = bytes.len() - 2000..bytes.len() - 1000;
+    for finish in [false, true] {
+        let set = Set::new(
+            "mapped-zero-hole",
+            vec![bytes.clone()],
+            vec!["a.rar".into()],
+        );
+        let (extraction, mapped) = set.open_sized(true);
+        mapped[0].write_at(0, &bytes[..hole.start]).unwrap();
+        mapped[0]
+            .write_at(hole.end as u64, &bytes[hole.end..])
+            .unwrap();
+        let status = extraction.status();
+        assert_eq!(status.state, SetState::Waiting);
+        let missing = hole.start as u64..hole.end as u64;
+        assert_eq!(status.needed, [(mapped[0].id(), missing)]);
+        if finish {
+            let status = extraction.finish().unwrap();
+            assert_eq!(status.state, SetState::NeedsRepair);
+        }
+
+        mapped[0]
+            .write_at(hole.start as u64, &bytes[hole.clone()])
+            .unwrap();
+
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Complete, "{finish}");
+    }
+}
+
+#[test]
+fn a_zero_tail_with_another_byte_in_it_needs_repair_until_it_is_zero() {
+    let good = rar2_archive(&vec![0; 100_000]);
+    let start = good.len() - 100_000;
+    for at in [7, 8, 39, 5000, 70_000, 99_999] {
+        for (sized, piece) in [(true, good.len()), (true, 997), (false, 997)] {
+            let case = format!("byte {at}, sized {sized}, pieces of {piece}");
+            let mut bad = good.clone();
+            bad[start + at] = 1;
+            let set = Set::new("mapped-zero-byte", vec![bad], vec!["a.rar".into()]);
+            let (extraction, mapped) = set.open_sized(sized);
+            set.write(&mapped, &shuffled(pieces(&set.volumes, piece), at as u64));
+            for status in [extraction.status(), extraction.finish().unwrap()] {
+                assert_eq!(status.state, SetState::NeedsRepair, "{case}: {status:?}");
+                let stop = StopReason::HeaderChecksum {
+                    volume: mapped[0].id(),
+                    offset: start as u64,
+                };
+                assert_eq!(status.stop, Some(stop), "{case}");
+            }
+
+            mapped[0].write_at((start + at) as u64, &[0]).unwrap();
+
+            let status = extraction.status();
+            assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+        }
+    }
+}
+
+#[test]
+fn zeros_where_a_header_was_are_read_again_once_it_is_repaired() {
+    let good = rar2_archive(&[0; 40]);
+    let header = *member_headers(&good).last().unwrap();
+    for sized in [false, true] {
+        let mut lost = good.clone();
+        lost[header..].fill(0);
+        let set = Set::new("mapped-zero-header", vec![lost], vec!["a.rar".into()]);
+        let extraction = set.extraction_with(|options| options.keep_journals = true);
+        let size = sized.then_some(good.len() as u64 + 1);
+        let volume = extraction.volume(set.path(0), None, size, None).unwrap();
+        set.write(std::slice::from_ref(&volume), &pieces(&set.volumes, 997));
+        assert_eq!(extraction.status().state, SetState::Waiting);
+
+        for at in (header..good.len()).rev() {
+            volume.write_at(at as u64, &good[at..at + 1]).unwrap();
+        }
+        volume.write_at(good.len() as u64, &[0]).unwrap();
+
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
+        assert_eq!(status.members.len(), members().len());
+    }
+}
+
+#[test]
+fn zero_tails_do_not_end_a_set_whose_member_goes_on() {
+    let volumes: Vec<Vec<u8>> = build(ArchiveVersion::Rar20, &members(), 4000, |builder| builder)
+        .into_iter()
+        .zip([3, 40, 7, 1].into_iter().cycle())
+        .map(|(volume, zeros)| [&volume[..], &vec![0; zeros]].concat())
+        .collect();
+    assert!(volumes.len() > 2);
+    let last = volumes.len() - 1;
+    for sized in [false, true] {
+        let set = Set::new("mapped-zero-set", volumes.clone(), old_names(&volumes));
+        let (extraction, mapped) = set.open_sized(sized);
+        let (late, first): (Vec<_>, Vec<_>) = shuffled(pieces(&volumes, 700), 3)
+            .into_iter()
+            .partition(|&(volume, ..)| volume == last);
+        set.write(&mapped, &first);
+        let status = extraction.status();
+        assert_eq!(status.state, SetState::Waiting, "{status:?}");
+        if sized {
+            assert!(status.needed.iter().all(|&(id, _)| id == mapped[last].id()));
+        }
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
+
+        set.write(&mapped, &late);
+
+        let status = extraction.status();
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
+        assert_eq!(tree(&set.out()), set.expected());
+    }
+}
+
+#[test]
+fn an_end_block_lost_to_zeros_is_to_be_repaired() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar40] {
+        let volumes = build(version, &members(), 4000, |builder| builder);
+        let names = old_names(&volumes);
+        for lost in 0..volumes.len() {
+            for sized in [false, true] {
+                let case = format!("{version:?}, volume {lost}, sized {sized}");
+                let end = end_block(&volumes[lost]);
+                let mut damaged = volumes.clone();
+                damaged[lost][end.start as usize..].fill(0);
+                let set = Set::new("mapped-zero-end", damaged, names.clone());
+                let (extraction, mapped) = set.open_sized(sized);
+                // The damaged volume comes first, when no other has shown an end block.
+                mapped[lost].write_at(0, &set.volumes[lost]).unwrap();
+                for index in (0..volumes.len()).filter(|&index| index != lost) {
+                    mapped[index].write_at(0, &volumes[index]).unwrap();
+                }
+                for status in [extraction.status(), extraction.finish().unwrap()] {
+                    assert_eq!(status.state, SetState::NeedsRepair, "{case}: {status:?}");
+                    let stop = StopReason::HeaderChecksum {
+                        volume: mapped[lost].id(),
+                        offset: end.start,
+                    };
+                    assert_eq!(status.stop, Some(stop), "{case}");
+                }
+
+                mapped[lost]
+                    .write_at(end.start, &volumes[lost][end.start as usize..])
+                    .unwrap();
+
+                let status = extraction.status();
+                assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_compressed_archive_that_ends_in_zeros_is_extracted() {
+    for zeros in [3, 40, 5000] {
+        for sized in [false, true] {
+            let case = format!("{zeros} zeros, sized {sized}");
+            let volumes = build(
+                ArchiveVersion::Rar20,
+                &mixed_members(),
+                1 << 20,
+                |builder| builder.store(false).volume_size(None),
+            );
+            let bytes = [&volumes[0][..], &vec![0; zeros]].concat();
+            let set = Set::new("mapped-zero-rest", vec![bytes], vec!["a.rar".into()]);
+            let (extraction, mapped) = set.open_sized(sized);
+            set.write(&mapped, &shuffled(pieces(&set.volumes, 997), 5));
+            let status = extraction.finish().unwrap();
+            assert_eq!(status.state, SetState::Stopped, "{case}: {status:?}");
+            extraction.extract_rest().unwrap();
+            assert_eq!(extraction.status().state, SetState::Complete, "{case}");
+            assert_eq!(tree(&set.out()), set.expected(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_byte_far_into_the_zeros_past_a_stop_is_read_again_once_repaired() {
+    let volumes = build(
+        ArchiveVersion::Rar20,
+        &mixed_members(),
+        1 << 20,
+        |builder| builder.store(false).volume_size(None),
+    );
+    let good = [&volumes[0][..], &vec![0; 200_000]].concat();
+    let at = good.len() - 1000;
+    let mut bad = good.clone();
+    bad[at] = 1;
+    let set = Set::new(
+        "mapped-zero-rest-byte",
+        vec![bad.clone()],
+        vec!["a.rar".into()],
+    );
+    let (extraction, mapped) = set.open();
+    mapped[0].write_at(0, &bad).unwrap();
+    extraction.finish().unwrap();
+    assert!(extraction.extract_rest().is_err());
+
+    mapped[0].write_at(at as u64, &[0]).unwrap();
+
+    extraction.extract_rest().unwrap();
+    assert_eq!(extraction.status().state, SetState::Complete);
+}
+
+fn assert_zeros_are_a_lost_end_block(case: &str, volume: &[u8]) {
+    let end = end_block(volume).start;
+    let mut lost = volume.to_vec();
+    lost[end as usize..].fill(0);
+    let set = Set::new("mapped-zero-lone", vec![lost.clone()], vec!["a.rar".into()]);
+    let (extraction, mapped) = set.open_sized(true);
+    mapped[0].write_at(0, &lost).unwrap();
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::NeedsRepair, "{case}: {status:?}");
+
+    mapped[0].write_at(end, &volume[end as usize..]).unwrap();
+
+    let status = extraction.status();
+    assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+}
+
+fn rewrite_header(volume: &mut [u8], at: usize, change: impl FnOnce(&mut [u8])) {
+    let size = u16::from_le_bytes([volume[at + 5], volume[at + 6]]);
+    let header = &mut volume[at..at + usize::from(size)];
+    change(header);
+    let crc = crc32(&header[2..]) as u16;
+    header[..2].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn zeros_after_a_lone_archive_that_shows_it_has_end_blocks_are_a_lost_one() {
+    // Each of RAR 3 shows it in one way, as it gives a stored member version 20.
+    let build = |times: Option<Vec<u8>>, comment: Option<&[u8]>, version| {
+        let builder = Builder::new(ArchiveVersion::Rar40).store(true);
+        let mut builder = builder.comment(comment.map(<[u8]>::to_vec));
+        let time = crate::Timestamp::from_unix_seconds(1_600_000_000);
+        builder
+            .add_bytes(b"one.bin".to_vec(), contents(3000, 1), Some(time), None)
+            .unwrap();
+        builder
+            .set_legacy_extended_times(b"one.bin", times)
+            .unwrap();
+        let mut volume = builder.to_bytes().unwrap();
+        let member = member_headers(&volume)[0];
+        rewrite_header(&mut volume, member, |header| header[24] = version);
+        volume
+    };
+    assert_zeros_are_a_lost_end_block("extended times", &build(Some(vec![0, 0x80]), None, 20));
+    assert_zeros_are_a_lost_end_block("comment", &build(None, Some(b"note"), 20));
+    assert_zeros_are_a_lost_end_block("version", &build(None, None, 29));
+    let mut part_style = build(None, None, 20);
+    rewrite_header(&mut part_style, 7, |header| header[3] |= 0x10);
+    assert_zeros_are_a_lost_end_block("part-style names", &part_style);
+
+    let rar5 = self::build(ArchiveVersion::Rar50, &members(), 1 << 20, |builder| {
+        builder
+    })
+    .remove(0);
+    assert_zeros_are_a_lost_end_block("RAR 5", &rar5);
+
+    // Nothing else tells it from RAR 2, which has no end block to lose.
+    let mut plain = build(None, None, 20);
+    let end = end_block(&plain).start as usize;
+    plain[end..].fill(0);
+    let set = Set::new(
+        "mapped-zero-plain",
+        vec![plain.clone()],
+        vec!["a.rar".into()],
+    );
+    let (extraction, mapped) = set.open_sized(true);
+    mapped[0].write_at(0, &plain).unwrap();
+    assert_eq!(extraction.finish().unwrap().state, SetState::Complete);
+}
+
+#[test]
+fn a_byte_written_over_zeros_already_read_is_not_missed() {
+    let good = rar2_archive(&vec![0; 200_000]);
+    let start = good.len() - 200_000;
+    for at in [0, 3, 7, 5000, 100_000, 199_999] {
+        for sized in [false, true] {
+            let case = format!("byte {at}, sized {sized}");
+            let set = Set::new("mapped-zero-over", vec![good.clone()], vec!["a.rar".into()]);
+            let (extraction, mapped) = set.open_sized(sized);
+            mapped[0].write_at(0, &good).unwrap();
+
+            mapped[0].write_at((start + at) as u64, &[1]).unwrap();
+
+            let status = extraction.finish().unwrap();
+            assert_eq!(status.state, SetState::NeedsRepair, "{case}: {status:?}");
+            mapped[0].write_at((start + at) as u64, &[0]).unwrap();
+            let status = extraction.status();
+            assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+        }
+    }
+}
+
+#[test]
+fn a_header_repaired_while_the_one_before_it_is_is_not_taken_for_zeros() {
+    let members = [
+        ("one.bin", contents(3000, 1)),
+        ("two.bin", contents(90_000, 2)),
+        ("three.bin", contents(9000, 3)),
+    ];
+    let good = build(ArchiveVersion::Rar20, &members, 1 << 20, |builder| builder).remove(0);
+    let headers = member_headers(&good);
+    let (two, three) = (headers[1], headers[2]);
+    let mut zeroed = good.clone();
+    zeroed[two..].fill(0);
+    let set = Set::new(
+        "mapped-zero-race",
+        vec![zeroed.clone()],
+        vec!["a.rar".into()],
+    );
+    let (extraction, mapped) = set.open_sized(true);
+    mapped[0].write_at(0, &zeroed).unwrap();
+    let (other, bytes) = (Arc::clone(&extraction.shared), good[two..three].to_vec());
+    let (volume, (started, writing)) = (mapped[0].clone(), std::sync::mpsc::channel());
+    *extraction.shared.during_write.lock().unwrap() = Some(Box::new(move || {
+        // Once its header has come in part, the map lets go of what it was offered further on.
+        let (part, rest) = bytes.split_at(10);
+        volume.write_at(two as u64, part).unwrap();
+        let rest = rest.to_vec();
+        // It ends only after the write it is during, which its copies wait for.
+        let writes = std::thread::spawn(move || volume.write_at(two as u64 + 10, &rest).unwrap());
+        until("read", || other.lock().map.members().len() > 1);
+        started.send(writes).unwrap();
+    }));
+
+    mapped[0].write_at(three as u64, &good[three..]).unwrap();
+    writing.recv().unwrap().join().unwrap();
+
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
+    assert_eq!(status.members.len(), members.len());
+    for (name, data) in &members {
+        assert_eq!(fs::read(set.out().join(name)).unwrap(), *data, "{name}");
+    }
+}
+
+#[test]
+fn a_stray_with_an_end_block_does_not_say_that_the_set_has_them() {
+    let mut volumes = build(ArchiveVersion::Rar20, &members(), 4000, |builder| builder);
+    for volume in &mut volumes {
+        volume.extend_from_slice(&[0; 40]);
+    }
+    let mut stray = Builder::new(ArchiveVersion::Rar40).store(true);
+    stray
+        .add_bytes(b"stray.bin".to_vec(), contents(300, 9), None, None)
+        .unwrap();
+    let stray = stray.to_bytes().unwrap();
+    assert!(!end_block(&stray).is_empty());
+    let set = Set::new("mapped-zero-stray", volumes.clone(), old_names(&volumes));
+    let (extraction, mapped, other) = open_with_stray(&set, volumes.len());
+    other.write_at(0, &stray).unwrap();
+
+    for (volume, bytes) in mapped.iter().zip(&volumes) {
+        volume.write_at(0, bytes).unwrap();
+        assert_eq!(extraction.status().stop, None);
+    }
+
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
+    assert_eq!(status.left_out, [(other.id(), LeftOutReason::OtherFormat)]);
+}
+
+#[test]
+fn a_header_whose_checksum_starts_with_zeros_is_not_taken_for_the_end() {
+    let good = rar2_archive(&[]);
+    let last = *member_headers(&good).last().unwrap();
+    for (zeros, mask) in [(1, 0xff), (2, 0xffff)] {
+        // Its time, which nothing here depends on, is what makes the checksum.
+        let volume = (0..u32::MAX).find_map(|time| {
+            let mut volume = good.clone();
+            rewrite_header(&mut volume, last, |header| {
+                header[20..24].copy_from_slice(&time.to_le_bytes())
+            });
+            let crc = u16::from_le_bytes([volume[last], volume[last + 1]]);
+            (crc & mask == 0).then_some(volume)
+        });
+        let volume = volume.unwrap();
+        for piece in [volume.len(), 1] {
+            let set = Set::new(
+                "mapped-zero-crc",
+                vec![volume.clone()],
+                vec!["a.rar".into()],
+            );
+            let (extraction, mapped) = set.open();
+            set.write(&mapped, &pieces(&set.volumes, piece));
+            let status = extraction.finish().unwrap();
+            let case = format!("{zeros} zeros, pieces of {piece}: {status:?}");
+            assert_eq!(status.state, SetState::Complete, "{case}");
+            assert_eq!(status.members.len(), members().len(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_header_zeroed_past_a_stop_is_read_again_once_repaired() {
+    let volumes = build(
+        ArchiveVersion::Rar20,
+        &mixed_members(),
+        1 << 20,
+        |builder| builder.store(false),
+    );
+    let good = [&volumes[0][..], &[0; 40]].concat();
+    let header = *member_headers(&good).last().unwrap();
+    let mut lost = good.clone();
+    lost[header..].fill(0);
+    let set = Set::new(
+        "mapped-zero-rest-header",
+        vec![good.clone()],
+        vec!["a.rar".into()],
+    );
+    let (extraction, mapped) = set.open();
+    mapped[0].write_at(0, &lost).unwrap();
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Stopped, "{status:?}");
+
+    mapped[0].write_at(header as u64, &good[header..]).unwrap();
+
+    extraction.extract_rest().unwrap();
+    assert_eq!(extraction.status().state, SetState::Complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn of_two_writes_at_once_into_a_zero_tail_the_newer_is_read() {
+    let good = rar2_archive(&vec![0; 200_000]);
+    let at = good.len() - 100_000;
+    let set = Set::new(
+        "mapped-zero-newer",
+        vec![good.clone()],
+        vec!["a.rar".into()],
+    );
+    let (extraction, mapped) = set.open_sized(true);
+    mapped[0].write_at(0, &good[..at]).unwrap();
+    mapped[0].write_at(at as u64 + 1, &good[at + 1..]).unwrap();
+    let volume = mapped[0].clone();
+    *extraction.shared.during_write.lock().unwrap() =
+        Some(Box::new(move || volume.write_at(at as u64, &[0]).unwrap()));
+
+    mapped[0].write_at(at as u64, &[1]).unwrap();
+
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
+}
+
+#[test]
+fn a_zero_written_while_the_header_before_it_comes_is_not_missed() {
+    let good = rar2_archive(&vec![0; 200_000]);
+    let at = good.len() - 100_000;
+    // Its member is empty, so no copy waits for the write this one is during.
+    let header = *member_headers(&good).last().unwrap();
+    let end = good.len() - 200_000;
+    let mut bad = good.clone();
+    bad[at] = 1;
+    let set = Set::new(
+        "mapped-zero-older",
+        vec![good.clone()],
+        vec!["a.rar".into()],
+    );
+    let (extraction, mapped) = set.open_sized(true);
+    mapped[0].write_at(0, &bad[..header]).unwrap();
+    mapped[0].write_at(end as u64, &bad[end..]).unwrap();
+    let (volume, bytes) = (mapped[0].clone(), good[header..end].to_vec());
+    *extraction.shared.during_write.lock().unwrap() = Some(Box::new(move || {
+        volume.write_at(header as u64, &bytes).unwrap();
+    }));
+
+    mapped[0].write_at(at as u64, &[0]).unwrap();
+
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
 }
