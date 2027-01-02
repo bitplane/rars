@@ -12,6 +12,23 @@ pub(crate) fn read_exact_at(
     Ok(data)
 }
 
+/// Old SFX archives can be padded with zeros, which no RAR 1.3 to 4 header is.
+pub(crate) fn zeros_to_end(file: &mut (impl Read + Seek), offset: usize, len: u64) -> Result<bool> {
+    let mut left = len.saturating_sub(offset as u64);
+    file.seek(SeekFrom::Start(offset as u64))?;
+    // A header usually follows, so the first read takes no more than the shortest one.
+    let mut bytes = vec![0; left.min(7) as usize];
+    while left > 0 {
+        file.read_exact(&mut bytes)?;
+        if bytes.iter().any(|&byte| byte != 0) {
+            return Ok(false);
+        }
+        left -= bytes.len() as u64;
+        bytes.resize(left.min(64 << 10) as usize, 0);
+    }
+    Ok(true)
+}
+
 pub(crate) fn read_u16(input: &[u8], offset: usize) -> Result<u16> {
     let end = offset.checked_add(2).ok_or(Error::TooShort)?;
     let bytes = input.get(offset..end).ok_or(Error::TooShort)?;

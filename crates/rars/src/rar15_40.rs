@@ -12,7 +12,7 @@ use crate::crypto::rar30::Error as Rar30Error;
 use crate::crypto::rar30::Rar30Cipher;
 use crate::detect::{find_archive_start, ArchiveSignature, RAR15_SIGNATURE, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};
-use crate::io_util::{read_exact_at, read_u32};
+use crate::io_util::{read_exact_at, read_u32, zeros_to_end};
 use crate::key_cache::KeyCache;
 use crate::member_batches::{self, Plan};
 pub(crate) use crate::source::ArchiveSource;
@@ -1122,6 +1122,18 @@ impl Archive {
 
         while ((sfx_offset + pos) as u64) < file_len {
             let remaining = file_len - (sfx_offset + pos) as u64;
+            // The sizes of a damaged header can lead into the zeros past other members.
+            if salvage.resync.suspect.is_none()
+                && zeros_to_end(&mut file, sfx_offset + pos, file_len)?
+                && blocks.iter().any(|block| matches!(block, Block::File(_)))
+            {
+                if options.salvage {
+                    // An end block may have been here.
+                    let error = Error::InvalidHeader("RAR 1.5 block header is too short");
+                    unreadable(&budget.control, sfx_offset + pos, &error);
+                }
+                break;
+            }
             let (block, header, total) = if main.has_encrypted_headers() {
                 crate::crypto::require_encryption()?;
                 let password = password.ok_or(Error::NeedPassword)?;
@@ -2941,7 +2953,13 @@ fn check_rev3_volume(bytes: &[u8]) -> (VolumeCheck, usize) {
         Block::End(end) => Some(end),
         _ => None,
     }) else {
-        return (VolumeCheck::Unchecked, bytes.len());
+        // Only salvage reports zeros where an end block may have been.
+        let salvaged = Archive::parse_with_options(bytes, options.with_salvage(true));
+        let check = match salvaged {
+            Ok(archive) if archive.damage.is_empty() => VolumeCheck::Unchecked,
+            _ => VolumeCheck::Damaged,
+        };
+        return (check, bytes.len());
     };
     // Successful parsing admitted this end block and its full physical extent.
     let start = archive.sfx_offset + end.block.offset;
@@ -4553,6 +4571,8 @@ mod tests {
             let rev = |index: usize| (index, parity[index].as_slice());
             let mut bad = good[1].clone();
             bad[1024] ^= 0x20;
+            let mut zeroed = good[1].clone();
+            zeroed[refs[1].len() - 20..].fill(0);
             let checkable = style == "newstyle";
             let given = |second, last| [Some(refs[0]), second, Some(refs[2]), last];
             let expect = |states: [VolumeRepairState; 4]| -> Repaired {
@@ -4578,8 +4598,18 @@ mod tests {
             assert_eq!(repair_rev3(&damaged, 2, &[rev(0), rev(1)]), rebuilt);
             assert_eq!(
                 repair_rev3(&damaged, 2, &[rev(1)]),
-                if checkable { rebuilt } else { disagree.clone() }
+                if checkable {
+                    rebuilt.clone()
+                } else {
+                    disagree.clone()
+                }
             );
+
+            // One whose end block never came.
+            if checkable {
+                let volumes = given(Some(&zeroed), Some(refs[3]));
+                assert_eq!(repair_rev3(&volumes, 2, &[rev(1)]), rebuilt);
+            }
 
             // One damaged and one missing.
             let both = given(Some(&bad), None);
@@ -6398,6 +6428,12 @@ mod tests {
             check_rev3_volume(&without_end),
             unchecked(without_end.len())
         );
+
+        for zeros in [1, 7, 40] {
+            let mut zeroed = without_end.clone();
+            zeroed.resize(without_end.len() + zeros, 0);
+            assert_eq!(check_rev3_volume(&zeroed).0, VolumeCheck::Damaged);
+        }
 
         without_end = bytes;
         without_end.extend_from_slice(b"not padding");

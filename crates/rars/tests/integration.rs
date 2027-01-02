@@ -131,6 +131,7 @@ mod writer_aggregate_limit;
 mod writer_memory_limit;
 mod writer_memory_spools;
 mod writer_stored_residency;
+mod zero_tails;
 
 // With `autotests = false`, cargo builds a test file only if something names
 // it, so one added without a `mod` line here would silently never run.

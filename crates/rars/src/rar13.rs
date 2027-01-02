@@ -25,7 +25,7 @@ use crate::codec::workspace::Allowance;
 use crate::crypto::rar13::{Rar13Cipher, Rar13DecryptReader};
 use crate::detect::{find_archive_start, ArchiveSignature, RAR13_SIGNATURE, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};
-use crate::io_util::{read_exact_at, read_u16, read_u32};
+use crate::io_util::{read_exact_at, read_u16, read_u32, zeros_to_end};
 use crate::member_batches;
 pub(crate) use crate::source::ArchiveSource;
 use crate::truncation::{TruncatedBlock, Truncation};
@@ -724,9 +724,23 @@ impl Archive {
         let mut entries = Vec::new();
         let mut truncation = None;
 
-        while (sfx_offset + pos) as u64 + FILE_HEAD_BASE_SIZE as u64 <= file_len {
+        while ((sfx_offset + pos) as u64) < file_len {
             let remaining = file_len - (sfx_offset + pos) as u64;
-            let prefix = read_exact_at(&mut file, sfx_offset + pos, FILE_HEAD_BASE_SIZE)?;
+            let prefix_len = remaining.min(FILE_HEAD_BASE_SIZE as u64) as usize;
+            let prefix = read_exact_at(&mut file, sfx_offset + pos, prefix_len)?;
+            if !entries.is_empty()
+                && prefix.iter().all(|&byte| byte == 0)
+                && zeros_to_end(&mut file, sfx_offset + pos, file_len)?
+            {
+                break;
+            }
+            if prefix_len < FILE_HEAD_BASE_SIZE {
+                // Only a file header can follow, but this is too little of one to
+                // tell from a few bytes that are no header at all.
+                let cut = TruncatedBlock::Unknown;
+                truncation = Some(Truncation::new(sfx_offset + pos, cut, true));
+                break;
+            }
             let parsed = admit_header(&prefix, remaining, false, &mut budget, pos)
                 .and_then(|()| read_header(&mut file, sfx_offset + pos, &prefix, 10, remaining))
                 .and_then(|bytes| FileHeader::parse(&bytes));
@@ -773,15 +787,6 @@ impl Archive {
                 cut_short: false,
             });
             pos = data_end;
-        }
-        if truncation.is_none() && ((sfx_offset + pos) as u64) < file_len {
-            // Only a file header can follow, but this is too little of one to
-            // tell from a few bytes that are no header at all.
-            truncation = Some(Truncation::new(
-                sfx_offset + pos,
-                TruncatedBlock::Unknown,
-                true,
-            ));
         }
 
         options.check_cancelled()?;
