@@ -15,6 +15,10 @@
   belongs in the commit message or PR.
 - Clean room: never read or copy UnRAR's source, or 7-Zip's `Rar*` code. Learn
   behaviour by running the tools and from bitplane/rar-research when needed.
+- The Python and npm packages and the command use the public API of `rars`, as
+  any other caller would. If they need something it lacks, add it there, or ask,
+  rather than reach for another `#[doc(hidden)]` item. Those they still use are
+  to be replaced, not added to.
 - `unsafe` goes only in the `src/unsafe_code/` of `crates/rars` and `crates/rars-python`,
   behind safe functions; a test enforces where.
 - Parallel work uses rayon, not a hand-rolled thread pool or queue.
