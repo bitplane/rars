@@ -21,6 +21,9 @@ updates:
       - "/scripts/reader-consumer"
     schedule:
       interval: "monthly"
+    # By default only the crates in the manifests are updated.
+    allow:
+      - dependency-type: "all"
     open-pull-requests-limit: 5
     groups:
       cargo:
