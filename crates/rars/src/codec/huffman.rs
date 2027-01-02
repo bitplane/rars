@@ -15,7 +15,7 @@ use super::Result;
 /// already complete, so this only adjusts the degenerate single-symbol case (and
 /// the rare uniform-length fallback), padding with phantom codes that are never
 /// emitted.
-#[cfg(test)]
+#[cfg(any(test, feature = "write"))]
 pub(crate) fn complete_lengths_for_frequencies(frequencies: &[usize], max_bits: u8) -> Vec<u8> {
     complete_lengths_with_allowance(frequencies, max_bits, &Allowance::default())
         .expect("unlimited Huffman allocation")

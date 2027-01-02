@@ -381,6 +381,7 @@ fn should_lazy_emit_literal(
     .0
 }
 
+use super::table_lengths_for_frequencies;
 use super::{
     apply_standard_filter, audio_encode, best_match, best_ppmd_match, canonical_codes,
     encode_level_tokens_against, encode_ppmd_hybrid, encode_table_level_tokens,
@@ -2553,6 +2554,54 @@ fn lz_encoder_uses_weighted_rar29_huffman_tables() {
 
     assert!(nonzero_lengths.len() > 1);
     assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
+}
+
+fn assert_codes_complete(table: &[u8]) {
+    for alphabet in [
+        0..MAIN_COUNT,
+        MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT,
+        MAIN_COUNT + OFFSET_COUNT..TABLE_COUNT - LENGTH_COUNT,
+        TABLE_COUNT - LENGTH_COUNT..TABLE_COUNT,
+    ] {
+        let space: u32 = table[alphabet.clone()]
+            .iter()
+            .filter(|&&length| length != 0)
+            .map(|&length| 1 << (15 - length))
+            .sum();
+        assert!(
+            space == 0 || space == 1 << 15,
+            "{alphabet:?} uses {space} of 32768"
+        );
+    }
+}
+
+/// libarchive refuses an archive with an incomplete code.
+#[test]
+fn a_lone_symbol_in_any_alphabet_gets_a_complete_code() {
+    for symbol in 0..TABLE_COUNT {
+        let mut frequencies = [0; TABLE_COUNT];
+        frequencies[symbol] = 3;
+        let table = table_lengths_for_frequencies(frequencies);
+        assert_ne!(table[symbol], 0);
+        assert_codes_complete(&table);
+    }
+}
+
+#[test]
+fn lz_members_are_written_with_complete_codes() {
+    for input in [
+        vec![b'a'; 4000],
+        b"ab".repeat(4000),
+        (0u8..=255).collect(),
+        b"lorem ipsum dolor sit amet ".repeat(2000),
+    ] {
+        let packed = unpack29_encode(&input).unwrap();
+        let mut decoder = Unpack29::new();
+        decoder.bits.append(&packed).unwrap();
+        decoder.read_tables().unwrap();
+        assert_codes_complete(&decoder.levels);
+        assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
+    }
 }
 
 #[test]
@@ -4994,9 +5043,9 @@ fn block_parsed_members_code_to_the_serial_parse_bytes() {
     assert_eq!(super::unpack29_decode(&ppmd, input.len()).unwrap(), input);
 
     // Captured from the serial parse, one block after another on one finder.
-    assert_eq!(packed_fingerprint(&plain), (148_381, 3_735_200_713));
-    assert_eq!(packed_fingerprint(&continued), (74_257, 1_312_368_026));
-    assert_eq!(packed_fingerprint(&filtered), (239_799, 1_353_944_033));
+    assert_eq!(packed_fingerprint(&plain), (148_395, 436_755_987));
+    assert_eq!(packed_fingerprint(&continued), (74_266, 2_236_072_191));
+    assert_eq!(packed_fingerprint(&filtered), (239_856, 1_269_691_385));
     // The PPMd search keys on whole matches; it must not lose to a four-byte
     // key, which packs this member to 109,636 bytes.
     assert!(ppmd.len() <= 109_636, "{}", ppmd.len());
@@ -5024,8 +5073,8 @@ fn members_parsed_in_segments_code_to_the_serial_parse_bytes() {
             .unwrap()
     };
     assert_eq!(one_thread, plain);
-    assert_eq!(packed_fingerprint(&plain), (146_951, 4_071_059_742));
-    assert_eq!(packed_fingerprint(&continued), (73_398, 3_211_860_258));
+    assert_eq!(packed_fingerprint(&plain), (146_967, 993_492_087));
+    assert_eq!(packed_fingerprint(&continued), (73_408, 3_823_425_891));
 }
 
 /// Chains keyed on four bytes fill with the newest positions sharing a
@@ -5520,7 +5569,7 @@ fn a_member_read_in_segments_codes_to_the_in_memory_bytes() {
 
     assert_eq!(flow, std::ops::ControlFlow::Continue(()));
     assert_eq!(blocks, input.len().div_ceil(4096));
-    assert_eq!(packed_fingerprint(&streamed), (146_951, 4_071_059_742));
+    assert_eq!(packed_fingerprint(&streamed), (146_967, 993_492_087));
 }
 
 #[test]

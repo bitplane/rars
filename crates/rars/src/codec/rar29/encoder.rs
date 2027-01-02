@@ -2155,6 +2155,8 @@ fn count_match(encoded: EncodedMatch, frequencies: &mut [usize; TABLE_COUNT]) {
 }
 
 /// The code-length table for a block's symbol counts, end of block included.
+/// Every code in use is complete: libarchive refuses a one-symbol code without
+/// a second, unused one beside it, which WinRAR writes too.
 fn table_lengths_for_frequencies(mut frequencies: [usize; TABLE_COUNT]) -> [u8; TABLE_COUNT] {
     let low_offsets = &mut frequencies[LOW_OFFSET_TABLE..LENGTH_TABLE];
     if low_offsets.iter().all(|&frequency| frequency == 0) {
@@ -2167,10 +2169,9 @@ fn table_lengths_for_frequencies(mut frequencies: [usize; TABLE_COUNT]) -> [u8; 
         LOW_OFFSET_TABLE..LENGTH_TABLE,
         LENGTH_TABLE..TABLE_COUNT,
     ] {
-        table_lengths[alphabet.clone()].copy_from_slice(&huffman::lengths_for_frequencies(
-            &frequencies[alphabet],
-            15,
-        ));
+        table_lengths[alphabet.clone()].copy_from_slice(
+            &huffman::complete_lengths_for_frequencies(&frequencies[alphabet], 15),
+        );
     }
     table_lengths
 }
