@@ -1144,6 +1144,13 @@ impl MappedVolume {
         }
         ledger.finish(landing);
         for range in unplaced {
+            // Another write may have had the map read what was here before, or be newer than this.
+            if state
+                .map
+                .may_have_misread(id, range.start, bytes_of(&range))
+            {
+                state.offer_kept(shared, id, &range, todo);
+            }
             // An offer may have made it placeable since this write placed it.
             state.claim_placeable(id, range, todo);
         }
@@ -2436,23 +2443,33 @@ impl State {
         self.learn(shared, changed, todo);
     }
 
+    // Offers the bytes held or journaled from the start of `range`, if there are any.
+    fn offer_kept(
+        &mut self,
+        shared: &Shared,
+        id: VolumeId,
+        range: &Range<u64>,
+        todo: &mut Todo,
+    ) -> bool {
+        let ledger = &mut self.volumes[id.index()].ledger;
+        let Some(kept) = ledger.readable_run(range.start, range.end) else {
+            return false;
+        };
+        let mut bytes = vec![0; (kept.end - kept.start) as usize];
+        if ledger.read(kept.clone(), &mut bytes).is_err() {
+            return false;
+        }
+        self.offer(shared, id, kept.start, &bytes, todo);
+        true
+    }
+
     // Offers what the map needs from bytes already held or journaled, until it needs none of them.
     fn settle(&mut self, shared: &Shared, todo: &mut Todo) {
         // Which volumes are the set's is settled once their journals are gone.
         while self.phase.has_journals() {
             let mut offered = false;
             for (id, range) in self.map.needed() {
-                let ledger = &mut self.volumes[id.index()].ledger;
-                let Some(held) = ledger.readable_run(range.start, range.end) else {
-                    continue;
-                };
-                let mut bytes = vec![0; (held.end - held.start) as usize];
-                if ledger.read(held.clone(), &mut bytes).is_err() {
-                    continue;
-                }
-                let changed = self.map.offer(id, held.start, &bytes);
-                self.learn(shared, changed, todo);
-                offered = true;
+                offered |= self.offer_kept(shared, id, &range, todo);
             }
             if !offered {
                 return;

@@ -64,14 +64,13 @@ impl SetHeaders {
         self.volumes = state.volumes.len();
         for id in (0..self.volumes).map(VolumeId::from_index) {
             // It may have been repaired since. A damaged length has it wait for bytes that never come.
-            let Some(at) = self.map.begun(id) else {
-                continue;
-            };
-            let ledger = &mut state.volumes[id.index()].ledger;
-            if let Some(held) = ledger.readable_run(at, at + REPAIRED_HEADER) {
-                let mut bytes = vec![0; (held.end - held.start) as usize];
-                ledger.read(held.clone(), &mut bytes)?;
-                self.map.offer(id, held.start, &bytes);
+            for at in self.map.begun(id) {
+                let ledger = &mut state.volumes[id.index()].ledger;
+                if let Some(held) = ledger.readable_run(at, at + REPAIRED_HEADER) {
+                    let mut bytes = vec![0; (held.end - held.start) as usize];
+                    ledger.read(held.clone(), &mut bytes)?;
+                    self.map.offer(id, held.start, &bytes);
+                }
             }
         }
         while offer_headers(&mut self.map, &mut state.volumes, shared)? {}
