@@ -68,6 +68,9 @@ const HFL_SPLIT_AFTER: u64 = 0x0010;
 /// quick-open or recovery record that lacks it when it updates an archive.
 #[cfg(any(feature = "write", feature = "recovery"))]
 pub(crate) const HFL_SKIP_IF_UNKNOWN: u64 = 0x0004;
+/// Without it RAR keeps a file's service, such as its comment, when it deletes the file.
+#[cfg(feature = "write")]
+pub(crate) const HFL_CHILD: u64 = 0x0020;
 
 /// Set on the end-of-archive block of every volume that is not the last, so a
 /// reader knows to look for the next one rather than stopping where the file

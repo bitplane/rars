@@ -515,7 +515,7 @@ impl ParsedFile {
                     issues.push("volume layout".into());
                 }
 
-                use crate::rar50::HFL_SKIP_IF_UNKNOWN;
+                use crate::rar50::{HFL_CHILD, HFL_SKIP_IF_UNKNOWN};
                 // Service headers are written again with the writer's host,
                 // so the source's Windows or Unix host is not metadata to keep.
                 let known_host = |host: u64| matches!(host, 0 | 1);
@@ -626,7 +626,7 @@ impl ParsedFile {
                                 || service.modification_time().is_some()
                                 || service.file_times.is_some()
                                 || service.file_flags & !4 != 0
-                                || service.block.flags & !(3 | HFL_SKIP_IF_UNKNOWN) != 0
+                                || service.block.flags & !(3 | HFL_SKIP_IF_UNKNOWN | HFL_CHILD) != 0
                                 || service.attributes != 0
                                 || !known_host(service.host_os)
                                 || service.compression_info & !0x7fff != 0

@@ -2,9 +2,10 @@
 
 use crate::scratch;
 use rars::rar50::{Archive, Block};
-use rars::{ArchiveReader, ArchiveVersion, Builder, WriterResources};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, WriterResources};
 
 const SKIP_IF_UNKNOWN: u64 = 0x0004;
+const CHILD: u64 = 0x0020;
 const PASSWORD: &[u8] = b"secret";
 
 fn builder(version: ArchiveVersion, encrypted: bool) -> Builder {
@@ -50,6 +51,13 @@ fn assert_skip_flags(bytes: &[u8], services: &[&str], case: &str) {
         let count = found.iter().filter(|(name, _)| name == service).count();
         assert_eq!(count, 1, "{case}: {service}");
     }
+}
+
+fn clear_flag(bytes: &mut [u8], header: std::ops::Range<usize>, flag: u64) {
+    // A CRC32, the size, the type and the flags.
+    bytes[header.start + 6] &= !(flag as u8);
+    let crc = rars::crc32::crc32(&bytes[header.start + 4..header.end]);
+    bytes[header.start..header.start + 4].copy_from_slice(&crc.to_le_bytes());
 }
 
 #[test]
@@ -103,10 +111,7 @@ fn a_rewrite_marks_the_records_of_an_archive_written_without_the_flag() {
         .map(|service| service.block.offset..service.block.data_range.start);
     let end = bytes.len() - 8..bytes.len();
     for header in services.chain([end]) {
-        // A CRC32, the size, the type and the flags.
-        bytes[header.start + 6] &= !(SKIP_IF_UNKNOWN as u8);
-        let crc = rars::crc32::crc32(&bytes[header.start + 4..header.end]);
-        bytes[header.start..header.start + 4].copy_from_slice(&crc.to_le_bytes());
+        clear_flag(&mut bytes, header, SKIP_IF_UNKNOWN);
     }
     let flagged: Vec<_> = skip_flags(&bytes)
         .into_iter()
@@ -120,4 +125,104 @@ fn a_rewrite_marks_the_records_of_an_archive_written_without_the_flag() {
         .add_bytes(b"file".to_vec(), vec![42; 9000], None, None)
         .unwrap();
     assert_skip_flags(&rewrite.to_bytes().unwrap(), &["QO", "RR"], "rewritten");
+}
+
+fn commented(version: ArchiveVersion, encrypted: bool) -> Builder {
+    let mut builder = builder(version, encrypted).quick_open(true);
+    for name in [b"second", b"remark"] {
+        builder
+            .add_bytes(name.to_vec(), b"payload".to_vec(), None, None)
+            .unwrap();
+    }
+    for name in [&b"file"[..], b"remark"] {
+        builder.set_file_comment(name, Some(name.to_vec())).unwrap();
+    }
+    builder
+}
+
+fn child_flags(bytes: &[u8]) -> Vec<(String, bool)> {
+    let archive = Archive::parse_with_password(bytes, Some(PASSWORD)).unwrap();
+    let mut owner = "archive".to_string();
+    let mut found = Vec::new();
+    for block in &archive.blocks {
+        match block {
+            Block::File(file) => {
+                assert_eq!(file.block.flags & CHILD, 0);
+                owner = String::from_utf8(file.name.clone()).unwrap();
+            }
+            Block::Service(service) => {
+                let flagged = service.block.flags & CHILD != 0;
+                if service.name == b"CMT" {
+                    found.push((owner.clone(), flagged));
+                } else {
+                    assert!(!flagged, "{:?}", String::from_utf8_lossy(&service.name));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn rewritten(bytes: Vec<u8>) -> Vec<u8> {
+    let options = ArchiveReadOptions::with_password(PASSWORD);
+    let source = ArchiveReader::read_owned_with_options(bytes, options).unwrap();
+    assert_eq!(source.rewrite_preservation_issues(), [""; 0]);
+    let (builder, payloads) = source.rewrite_builder_copying(options).unwrap();
+    assert!(payloads.is_empty());
+    builder.to_bytes().unwrap()
+}
+
+fn assert_comments(bytes: &[u8], case: &str) {
+    let owners = [("archive", false), ("file", true), ("remark", true)];
+    let owners = owners.map(|(owner, flagged)| (owner.to_string(), flagged));
+    assert_eq!(child_flags(bytes), owners, "{case}");
+
+    let options = ArchiveReadOptions::with_password(PASSWORD);
+    let archive = ArchiveReader::read_owned_with_options(bytes.to_vec(), options).unwrap();
+    assert_eq!(
+        archive.comment(Some(PASSWORD)).unwrap().as_deref(),
+        Some(&b"note"[..]),
+        "{case}"
+    );
+    assert_eq!(
+        archive.member_comments(Some(PASSWORD)).unwrap(),
+        [Some(b"file".to_vec()), None, Some(b"remark".to_vec())],
+        "{case}"
+    );
+}
+
+#[test]
+fn file_comments_are_tied_to_their_file_and_the_archive_comment_is_not() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
+        for (password, headers) in [(false, false), (true, false), (true, true)] {
+            if password && !cfg!(feature = "encryption") {
+                continue;
+            }
+            let case = format!("{version:?}, password {password}, headers {headers}");
+            let bytes = commented(version, password)
+                .header_encryption(headers)
+                .to_bytes()
+                .unwrap();
+            assert_comments(&bytes, &case);
+            assert_comments(&rewritten(bytes), &format!("{case}, rewritten"));
+        }
+    }
+}
+
+#[test]
+fn a_rewrite_ties_the_comments_of_an_archive_written_without_the_flag() {
+    let mut bytes = commented(ArchiveVersion::Rar50, false).to_bytes().unwrap();
+    let archive = Archive::parse(&bytes).unwrap();
+    let headers: Vec<_> = archive
+        .services()
+        .filter(|service| service.block.flags & CHILD != 0)
+        .map(|service| service.block.offset..service.block.data_range.start)
+        .collect();
+    assert_eq!(headers.len(), 2);
+    for header in headers {
+        clear_flag(&mut bytes, header, CHILD);
+    }
+    assert!(child_flags(&bytes).iter().all(|(_, flagged)| !flagged));
+    assert_comments(&rewritten(bytes), "rewritten");
 }
