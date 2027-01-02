@@ -1,6 +1,7 @@
 #![cfg(feature = "write")]
 
 #[cfg(unix)]
+use crate::rewriting::Rewriting;
 use crate::scratch;
 use crate::sinks;
 use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
@@ -101,8 +102,8 @@ fn seekable_sources_cover_families_encryption_sfx_and_parallel_extraction() {
             // Both parsers bound the walk by where the archive ends, so they
             // agree on what a rewrite would lose.
             assert_eq!(
-                archive.rewrite_preservation_issues(),
-                parsed.rewrite_preservation_issues(),
+                archive.rewrite_issues(),
+                parsed.rewrite_issues(),
                 "{version:?} stored={stored} encrypted={encrypted}"
             );
             let clone = archive.clone();

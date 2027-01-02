@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Default aggregate compression workspace budget at one thread (256 MiB).
@@ -283,17 +283,24 @@ impl SourceFactory for PathSource {
 /// Cancellation is cooperative: it is checked between chunks and during resource
 /// waits; it cannot interrupt a caller's blocked I/O or an individual codec step.
 #[derive(Clone, Debug, Default)]
-pub struct WriteCancellation(Arc<AtomicBool>);
+pub struct WriteCancellation(crate::ReadCancellation);
+
+/// Cancelled with `token`, so that one signal can stop reads and writes.
+impl From<crate::ReadCancellation> for WriteCancellation {
+    fn from(token: crate::ReadCancellation) -> Self {
+        Self(token)
+    }
+}
 
 impl WriteCancellation {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.cancel();
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.is_cancelled()
     }
 }
 
@@ -494,6 +501,12 @@ impl WriterResources {
 
     pub(crate) fn has_cancellation(&self) -> bool {
         self.cancellation.is_some()
+    }
+
+    /// For what a write reads as it goes.
+    #[cfg(feature = "write")]
+    pub(crate) fn read_cancellation(&self) -> Option<crate::ReadCancellation> {
+        Some(self.cancellation.as_ref()?.0.clone())
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {

@@ -4,8 +4,7 @@ use super::{Archive, Input, ReadOptions, VolumeStart};
 use crate::extraction_links::Links;
 use crate::output_links::{settle_in_order, Settled};
 use crate::read_session::close_file;
-use crate::volume_extract::CutStart;
-use crate::{drop_leading_fragment, Error, ExtractedEntryMeta, ExtractedLink, ParsedFile, Result};
+use crate::{ExtractedEntryMeta, ExtractedLink, ParsedFile, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -87,36 +86,6 @@ impl<'a> Archive<'a> {
     #[doc(hidden)]
     pub fn start_volume(&self) -> &ParsedFile {
         &self.set.start_volume
-    }
-
-    /// The files of the whole set, without the members [`Self::incomplete_members`] lists.
-    #[doc(hidden)]
-    pub fn parsed_volumes(&self) -> Result<Vec<ParsedFile>> {
-        let read = self.options.as_read();
-        self.set.check_history(read)?;
-        let volumes = self.set.every_volume(read)?;
-        let mut volumes: Vec<_> = volumes.into_iter().map(Arc::unwrap_or_clone).collect();
-        if self.set.is_partial() {
-            crate::partial_volumes::drop_incomplete(&mut volumes, &self.set.after_gaps);
-            return Ok(volumes);
-        }
-        let cut = volumes[0].members().next();
-        let Some(cut) = cut.filter(|member| member.meta.is_split_before) else {
-            return Ok(volumes);
-        };
-        match self.set.cut_start() {
-            CutStart::Damage => {}
-            CutStart::Missing => {
-                let error = Error::MissingVolume.at_entry(cut.meta.name, "decoding");
-                return Err(error.in_volume(0));
-            }
-            CutStart::LeftOut => {
-                if volumes.iter_mut().all(drop_leading_fragment) {
-                    return Err(Error::MissingVolume.in_volume(volumes.len()));
-                }
-            }
-        }
-        Ok(volumes)
     }
 
     /// A later read opens them again.

@@ -168,11 +168,11 @@ impl Drop for StopOnDrop {
 
 pub(super) fn run<T>(
     archive: &ParsedFile,
-    later_volumes: &[ParsedFile],
+    later_volumes: &[Arc<ParsedFile>],
     indices: &[usize],
     options: ArchiveReadOptions<'_>,
     staging: &RewriteStaging,
-    progress: Option<Arc<dyn crate::WriteProgress>>,
+    progress: Option<&dyn crate::WriteProgress>,
     consume: impl FnOnce(Vec<EntrySource>) -> Result<T>,
 ) -> Result<T> {
     options.check_cancelled()?;
@@ -494,7 +494,7 @@ mod tests {
             &[0],
             ArchiveReadOptions::default(),
             &staging,
-            Some(progress.clone()),
+            Some(&*progress),
             |sources| {
                 let error = sources[0].open().err().expect("staging should cancel");
                 assert_eq!(error.kind(), crate::ErrorKind::Cancelled, "{error:?}");

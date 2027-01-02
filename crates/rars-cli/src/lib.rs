@@ -31,8 +31,8 @@ use output::{
     PassedLines,
 };
 use password::{
-    classify_rars_error, error_is_password_class, open_alone, open_set, password_bytes,
-    refuse_wrong_password, resolve_password, unlock, Password, PasswordCell,
+    classify_rars_error, error_is_password_class, open_alone, open_set, refuse_wrong_password,
+    resolve_password, unlock, Password, PasswordCell,
 };
 use progress::{CliProgress, ReadProgress};
 use rars::filename::LegacyNameEncoding;
@@ -1237,7 +1237,7 @@ const RAR13_VOLUME_INPUTS: &str = "RAR 1.3 volume sets hold one regular input fi
 
 fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     let AddCommand {
-        mut password,
+        password,
         target,
         format_asked,
         store,
@@ -1298,14 +1298,27 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
             ("--volume-size", volume_size.is_some()),
         ])?;
     }
-    let (existing, kept_builder) = if appending {
+    let password = password.map_or_else(PasswordCell::new, PasswordCell::from);
+    let kept_builder = if appending {
         // Turning an archive solid codes its kept members again; otherwise
         // they keep their packed data where they can.
-        let (existing, builder) = append::open(&archive_path, &mut password, !solid, "add to")?;
-        (Some(existing), Some(builder))
+        let mode = if solid {
+            rars::RewriteMode::Recompress
+        } else {
+            rars::RewriteMode::Keep
+        };
+        let encoding = legacy_name_encoding;
+        Some(append::open(
+            &archive_path,
+            &password,
+            mode,
+            encoding,
+            "add to",
+        )?)
     } else {
-        (None, None)
+        None
     };
+    let password = password.get().map(|password| password.as_slice());
     // The archive keeps its own format. Within a family the version is the
     // one its members need, so --format rar40 adds to an archive read as rar29.
     let target = match &kept_builder {
@@ -1456,7 +1469,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     if let Some(size) = dictionary_size {
         builder = builder.dictionary_size(Some(size as u64));
     }
-    if let Some(password) = &password {
+    if let Some(password) = password {
         // A kept member's own encryption is set on it, so this reaches only
         // the members added now.
         builder = builder.password(Some(password.to_vec()));
@@ -1488,7 +1501,6 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         count => format!("Found {count} entries"),
     });
     if let Some(comment) = file_comment {
-        let password = password_bytes(&password);
         let ids: Vec<_> = builder.member_ids().skip(kept).collect();
         for id in ids {
             builder.set_file_comment_by_id(id, Some(comment.clone()))?;
@@ -1522,23 +1534,16 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     });
 
     let _held = interrupt::hold();
-    if let Some(mut existing) = existing {
-        existing.replace_same_named(&mut builder, legacy_name_encoding)?;
-        existing.write_over(
-            builder,
-            password_bytes(&password),
-            temp_dir
-                .as_deref()
-                .or(default_temp)
-                .unwrap_or(Path::new(".")),
-            |builder, path| builder.write_to_path_with_resources(path, &resources, Some(&progress)),
-            |error| match error {
-                rars::Error::UnsupportedWriterOption { .. } => {
-                    add_plan::map_write_error(error, &request)
-                }
-                other => other.into(),
-            },
-        )?;
+    if appending {
+        builder.replace_same_named()?;
+        let resources = resources.with_cancellation(interrupt::token().clone().into());
+        let written = builder.write_over(&resources, Some(&progress));
+        written.map_err(|error| match error {
+            rars::Error::UnsupportedWriterOption { .. } => {
+                add_plan::map_write_error(error, &request)
+            }
+            other => other.into(),
+        })?;
         progress.finish("Archive written");
         eprintln!("updated {}", archive_path.display());
         return Ok(());

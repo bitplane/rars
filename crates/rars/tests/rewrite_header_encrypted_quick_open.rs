@@ -10,12 +10,12 @@
 #![cfg(all(feature = "write", feature = "encryption"))]
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
+use crate::rewriting::Rewriting;
 use rars::crypto::rar50::{Rar50Cipher, Rar50Keys};
 use rars::rar50::{Archive as Rar50Archive, Block};
-use rars::{ArchiveReadOptions, ArchiveReader, ParsedFile, RewriteStaging};
+use rars::{Archive, ArchiveReadOptions, ArchiveReader, ParsedFile, ReadOptions, RewriteMode};
 
 use crate::fixtures::fixture;
-use crate::scratch;
 
 const ARCHIVE: &str = "rar50/rar723_unix_hp_qo_rr.rar";
 const PASSWORD: &[u8] = b"rars";
@@ -116,34 +116,19 @@ fn rar7_header_encrypted_archive_with_quick_open_passes_the_preflight() {
     let archive =
         ArchiveReader::read_with_options(&source, ArchiveReadOptions::with_password(PASSWORD))
             .unwrap();
-    let issues = archive.rewrite_preservation_issues();
+    let issues = archive.rewrite_issues();
     assert!(issues.is_empty(), "{issues:?}");
 }
 
 /// Rewrite `source` with `edit` applied, as a caller that keeps every
 /// property does: the packed data of each file is copied as it is.
 fn rewritten(source: &[u8], edit: impl FnOnce(&mut rars::Builder)) -> Vec<u8> {
-    let root = scratch::case("header-encrypted-quick-open");
-    let options = || ArchiveReadOptions::with_password(PASSWORD);
-    let archive = ArchiveReader::read_with_options(source, options()).unwrap();
-    let (mut builder, payloads) = archive.rewrite_builder_copying(options()).unwrap();
-    assert!(payloads.is_empty(), "every file is copied");
-    edit(&mut builder);
-    let staging = RewriteStaging {
-        directory: root.to_path_buf(),
-        max_staged_bytes: 0,
-    };
-    archive
-        .with_rewrite_payloads(
-            &[],
-            &payloads,
-            options(),
-            &staging,
-            None,
-            &mut builder,
-            |builder| builder.to_bytes(),
-        )
-        .unwrap()
+    let options = ReadOptions::new().password(PASSWORD);
+    let archive = Archive::open_with_options(source.to_vec(), options).unwrap();
+    let mut rewrite = archive.rewrite(RewriteMode::Keep).unwrap();
+    edit(&mut rewrite);
+    // Nothing may be staged, so every file is copied.
+    rewrite.max_staged_bytes(Some(0)).to_bytes().unwrap()
 }
 
 fn assert_keeps_everything(bytes: &[u8], members: &[(&[u8], usize, u32)]) {
@@ -183,7 +168,7 @@ fn assert_keeps_everything(bytes: &[u8], members: &[(&[u8], usize, u32)]) {
         assert_eq!(crc32fast::hash(&data), *crc);
     }
     // What was written can be rewritten again.
-    let issues = reader.rewrite_preservation_issues();
+    let issues = reader.rewrite_issues();
     assert!(issues.is_empty(), "{issues:?}");
 }
 
@@ -222,7 +207,7 @@ fn rar7_header_encrypted_archive_rewrites_with_its_quick_open_record() {
         .unwrap();
     let block = misplaced.blocks.remove(producer);
     misplaced.blocks.insert(1, block);
-    let issues = ParsedFile::Rar50Plus(misplaced).rewrite_preservation_issues();
+    let issues = ParsedFile::Rar50Plus(misplaced).rewrite_issues();
     assert!(
         issues
             .iter()

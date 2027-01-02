@@ -50,6 +50,8 @@ mod archive;
 // Shared with the CLI and bindings; not part of the supported archive API.
 #[doc(hidden)]
 pub mod atomic64;
+#[cfg(feature = "write")]
+pub use archive::RewriteMode;
 pub use archive::{Archive, Input, MemberSink, ReadOptions, ReadSeek, Source, VolumeStart};
 #[cfg(feature = "write")]
 pub mod builder;
@@ -136,6 +138,13 @@ pub use extract_dir::{
 mod extraction_control;
 mod extraction_links;
 mod file_times;
+mod local_zone;
+mod memory_limit;
+mod motw;
+#[cfg(any(feature = "write", feature = "recovery"))]
+#[doc(hidden)]
+pub mod old_volumes;
+mod output_pipeline;
 pub mod rar13;
 pub mod rar15_40;
 pub mod rar50;
@@ -148,18 +157,7 @@ mod rewrite;
 #[cfg(feature = "write")]
 mod rewrite_plan;
 #[cfg(feature = "write")]
-pub use rewrite_plan::{rewrite_payload_bytes, RewritePayload};
-#[cfg(feature = "write")]
 mod rewrite_staging;
-#[cfg(feature = "write")]
-pub use rewrite_staging::RewriteStaging;
-mod local_zone;
-mod memory_limit;
-mod motw;
-#[cfg(any(feature = "write", feature = "recovery"))]
-#[doc(hidden)]
-pub mod old_volumes;
-mod output_pipeline;
 mod source;
 mod stored_copy;
 #[cfg(feature = "write")]

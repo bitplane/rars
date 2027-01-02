@@ -242,6 +242,41 @@ impl<'a> ReadOptions<'a> {
         self
     }
 
+    /// Without salvage, as what a member is missing would be missing from the new archive.
+    #[cfg(feature = "write")]
+    pub(super) fn for_rewrite(&self) -> ReadOptions<'static> {
+        let read = self.read;
+        ReadOptions {
+            password: self
+                .password
+                .as_deref()
+                .map(|password| Cow::Owned(password.to_vec())),
+            cancellation: None,
+            rar50_scratch: self.rar50_scratch.clone(),
+            start: self.start,
+            file_name: None,
+            leave_out_incomplete: false,
+            keys: Arc::clone(&self.keys),
+            progress: None,
+            read: ArchiveReadOptions {
+                legacy_name_encoding: read.legacy_name_encoding,
+                max_header_count: read.max_header_count,
+                max_header_bytes: read.max_header_bytes,
+                rar50_buffered_decode_limit: read.rar50_buffered_decode_limit,
+                rar50_dictionary_size_limit: read.rar50_dictionary_size_limit,
+                rar50_decode_workers: read.rar50_decode_workers,
+                threads: read.threads,
+                max_member_output_bytes: read.max_member_output_bytes,
+                max_total_output_bytes: read.max_total_output_bytes,
+                solid_skip_budget: read.solid_skip_budget,
+                max_reader_workspace_bytes: read.max_reader_workspace_bytes,
+                allow_rar3_vm_programs: read.allow_rar3_vm_programs,
+                strict_member_sizes: read.strict_member_sizes,
+                ..ArchiveReadOptions::default()
+            },
+        }
+    }
+
     /// For what takes [`ArchiveReadOptions`].
     #[doc(hidden)]
     pub fn as_read(&self) -> ArchiveReadOptions<'_> {

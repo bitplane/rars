@@ -1,5 +1,7 @@
 #![cfg(feature = "write")]
 
+#[cfg(feature = "encryption")]
+use crate::rewriting::Rewriting;
 use rars::{
     ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile,
     ReadCancellation,
@@ -157,7 +159,7 @@ fn encrypted_headers_encrypt_the_archive_comment() {
             }
             let archive = check(&builder.to_bytes().unwrap(), label);
 
-            let mut kept = archive.preserving_builder(password).unwrap();
+            let mut kept = archive.kept_settings(password).unwrap();
             kept.add_bytes(b"other".to_vec(), b"payload".to_vec(), None, None)
                 .unwrap();
             let kept = kept.comment(archive.comment(password).unwrap());

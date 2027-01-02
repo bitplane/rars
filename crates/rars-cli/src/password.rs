@@ -1,8 +1,6 @@
 use crate::{CliError, CliResult};
-use rars::password_check::{fits_any_member, PasswordVerdict};
-use rars::{
-    Archive, ArchiveReadOptions, ArchiveReader, Error, ParsedFile, ReadOptions, VolumeStart,
-};
+use rars::password_check::PasswordVerdict;
+use rars::{Archive, Error, ReadOptions, VolumeStart};
 use std::cell::OnceCell;
 use std::fs;
 use std::io::IsTerminal;
@@ -13,10 +11,6 @@ pub(crate) type Password = Zeroizing<Vec<u8>>;
 
 /// The password of a command that reads, given or typed, which what it opens borrows.
 pub(crate) type PasswordCell = OnceCell<Password>;
-
-pub(crate) fn password_bytes(password: &Option<Password>) -> Option<&[u8]> {
-    password.as_deref().map(Vec::as_slice)
-}
 
 pub(crate) fn resolve_password(
     inline: Option<&str>,
@@ -158,10 +152,7 @@ pub(crate) fn unlock<'p>(
     password: &'p PasswordCell,
 ) -> CliResult<Archive<'p>> {
     // A set that can't be listed fails as it is read.
-    let locked = archive
-        .members()
-        .is_ok_and(|members| members.iter().any(|member| member.meta.is_encrypted));
-    if !locked || password.get().is_some() {
+    if password.get().is_some() || !archive.has_encrypted_members().unwrap_or(false) {
         return Ok(archive);
     }
     let Some(typed) = prompt_password_if_tty()? else {
@@ -174,12 +165,8 @@ pub(crate) fn unlock<'p>(
 /// Fails, before anything is read or written, on a password that opens no
 /// member. Only RAR 5 members can tell; one that opens some goes on to those.
 pub(crate) fn refuse_wrong_password(paths: &[PathBuf], archive: &Archive<'_>) -> CliResult<()> {
-    refuse_if_wrong(paths, archive.check_password())
-}
-
-fn refuse_if_wrong(paths: &[PathBuf], verdict: rars::Result<PasswordVerdict>) -> CliResult<()> {
     // An error here is the member's own, for reading it to report.
-    if let Ok(PasswordVerdict::Wrong) = verdict {
+    if let Ok(PasswordVerdict::Wrong) = archive.check_password() {
         return Err(CliError::password(format!(
             "failed to open archive '{}': {}",
             crate::display_paths(paths),
@@ -187,31 +174,6 @@ fn refuse_if_wrong(paths: &[PathBuf], verdict: rars::Result<PasswordVerdict>) ->
         )));
     }
     Ok(())
-}
-
-/// Reads an archive to write it again. Unlike the readers above, this sets no
-/// member error handler, so an archive cut short inside a member is refused
-/// rather than read up to the damage and written again without the rest.
-pub(crate) fn read_archive_to_rewrite(
-    path: &Path,
-    password: &mut Option<Password>,
-) -> CliResult<ParsedFile> {
-    let archive = with_password_prompt(password, |password| {
-        ArchiveReader::read_path_with_options(
-            path,
-            ArchiveReadOptions::with_optional_password(password),
-        )
-    })?
-    .map_err(|error| read_archive_cli_error(path, error))?;
-    if password.is_none() && archive.members().any(|member| member.meta.is_encrypted) {
-        *password = prompt_password_if_tty()?;
-    }
-    if let Some(password) = password_bytes(password) {
-        let options = ArchiveReadOptions::with_optional_password(Some(password));
-        let verdict = fits_any_member([&archive], password, options);
-        refuse_if_wrong(&[path.to_path_buf()], verdict)?;
-    }
-    Ok(archive)
 }
 
 fn prompt_password_if_tty() -> CliResult<Option<Password>> {
@@ -265,6 +227,10 @@ pub(crate) fn classify_rars_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn password_bytes(password: &Option<Password>) -> Option<&[u8]> {
+        password.as_deref().map(Vec::as_slice)
+    }
 
     #[test]
     fn password_sources_preserve_bytes_spaces_and_explicit_empty_values() {

@@ -1,52 +1,36 @@
-//! A builder that writes an existing archive again, for bindings to edit before writing.
+//! The builder that [`crate::Archive::rewrite`] gives to edit before writing.
 
-use crate::builder::CopiedData;
+use crate::builder::{Carried, CopiedData};
 use crate::extract_engine::{walk_selected_volumes, Arriving, VolumeSet};
 use crate::output_links::is_legacy_symlink_member;
 use crate::volume_order::VolumeOrder;
 use crate::{
-    filename, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, ArchiveVersion, AttrSource,
-    Builder, EntrySource, Error, ParsedFile, Result, RewriteStaging,
+    filename, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, AttrSource, Builder,
+    EntrySource, Error, ParsedFile, Result, RewriteMode,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// A member of a rewrite builder whose payload is still to be read from the
-/// source: its builder id, its place among the source set's members, and its size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RewritePayload {
-    pub id: usize,
-    pub index: usize,
-    pub size: u64,
-}
-
 impl ParsedFile {
-    /// A builder holding every member of this archive, or of the volume set it
-    /// begins with `later_volumes`, with names, times, attributes, comments and
-    /// links carried over, and the payloads it still needs.
-    ///
-    /// `preserve` keeps the source's format and settings, as
-    /// [`ParsedFile::preserving_builder`] reads them, and each member's encryption;
-    /// callers check [`ParsedFile::rewrite_preservation_issues`] first. Otherwise
-    /// the builder writes RAR 5 at level 3 and older names are decoded with
-    /// `options.legacy_name_encoding`. Payloads are placeholders until
-    /// [`ParsedFile::with_rewrite_payloads`] stages them; removing a member from
-    /// the builder means dropping its payload from the list too.
-    pub fn rewrite_builder(
+    /// For this archive, or the volume set it begins with `later_volumes`.
+    pub(crate) fn rewrite_builder(
         &self,
-        later_volumes: &[ParsedFile],
+        later_volumes: &[Arc<ParsedFile>],
         options: ArchiveReadOptions<'_>,
-        preserve: bool,
-    ) -> Result<(Builder, Vec<RewritePayload>)> {
+        mode: RewriteMode,
+    ) -> Result<Builder> {
+        let converted = match mode {
+            RewriteMode::Convert(format) => Some(format),
+            RewriteMode::Keep | RewriteMode::Recompress => None,
+        };
+        let preserve = converted.is_none();
+        let volumes = || std::iter::once(self).chain(later_volumes.iter().map(Arc::as_ref));
         let mut options = options;
         if !preserve && options.legacy_name_encoding == Some(filename::LegacyNameEncoding::Detect) {
-            options.legacy_name_encoding =
-                filename::detect_legacy_name_encoding(std::iter::once(self).chain(later_volumes));
+            options.legacy_name_encoding = filename::detect_legacy_name_encoding(volumes());
         }
         let password = options.password;
-        let mut read = std::iter::once(self)
-            .chain(later_volumes)
+        let mut read = volumes()
             .map(|volume| {
                 Ok((
                     volume.member_comments_with_options(options)?,
@@ -59,17 +43,15 @@ impl ParsedFile {
             self.check_whole_set(later_volumes)?;
         }
         let mut links = self.set_symlink_targets(later_volumes, &members, options)?;
-        let inner = if preserve {
-            self.preserving_builder(password)?
-        } else {
-            Builder::new(ArchiveVersion::Rar50).compression_level(Some(3))
+        let inner = match converted {
+            None => self.preserving_builder(password)?,
+            Some(format) => Builder::new(format).compression_level(Some(3)),
         };
         let format = inner.format();
         let legacy_preservation = preserve && format.family() != ArchiveFamily::Rar50Plus;
         let mut builder = inner
             .comment(self.comment_with_options(options)?)
             .allow_duplicate_names(true);
-        let mut payloads = Vec::new();
         for (member_index, set_member) in members.into_iter().enumerate() {
             let (comments, encrypted) = &mut read[set_member.volume_index];
             let at = set_member.index_in_volume;
@@ -123,6 +105,7 @@ impl ParsedFile {
             } else {
                 (info.file_attr & 0o7777) as u32
             });
+            let mut payload = false;
             if let Some(member) = retained_link {
                 builder.add_archive_redirection(&member)?;
             } else if let Some(target) = legacy_link {
@@ -141,19 +124,17 @@ impl ParsedFile {
                     Err(Error::InvalidArgument("rewrite payload was not staged"))
                 });
                 builder.add_source(output_name, source, None, mode)?;
-                payloads.push(RewritePayload {
-                    id: builder
-                        .member_ids()
-                        .last()
-                        .expect("a member was just added"),
-                    index: member_index,
-                    size: info.unpacked_size,
-                });
+                payload = true;
             }
             let id = builder
                 .member_ids()
                 .last()
                 .expect("a member was just added");
+            let carried = Carried {
+                index: member_index,
+                payload,
+            };
+            builder.set_carried_by_id(id, carried)?;
             builder.set_file_comment_by_id(id, comment)?;
             if let Some(source) = &copied_times {
                 builder.copy_times_by_id(id, source)?;
@@ -181,18 +162,23 @@ impl ParsedFile {
                 }
             }
         }
-        Ok((builder.allow_duplicate_names(false), payloads))
+        Ok(builder.allow_duplicate_names(false))
     }
 
     /// Refuses a set with a volume missing where no member is split, which its members don't show.
-    fn check_whole_set(&self, later_volumes: &[ParsedFile]) -> Result<()> {
+    fn check_whole_set(&self, later_volumes: &[Arc<ParsedFile>]) -> Result<()> {
         let mut order = VolumeOrder::after(self);
         for (index, volume) in later_volumes.iter().enumerate() {
             order
                 .next(volume)
                 .map_err(|error| error.in_volume(index + 1))?;
         }
-        if later_volumes.last().unwrap_or(self).has_next_volume() == Some(true) {
+        if later_volumes
+            .last()
+            .map_or(self, Arc::as_ref)
+            .has_next_volume()
+            == Some(true)
+        {
             return Err(Error::MissingVolume.in_volume(later_volumes.len() + 1));
         }
         Ok(())
@@ -201,7 +187,7 @@ impl ParsedFile {
     /// The targets of the legacy symlinks among `members`, this set's, by their place there.
     fn set_symlink_targets(
         &self,
-        later_volumes: &[ParsedFile],
+        later_volumes: &[Arc<ParsedFile>],
         members: &[crate::rewrite_staging::VolumeSetMember],
         options: ArchiveReadOptions<'_>,
     ) -> Result<HashMap<usize, Vec<u8>>> {
@@ -213,14 +199,11 @@ impl ParsedFile {
         walk_selected_volumes(
             VolumeSet::Arriving(Arriving {
                 first: self,
-                later: &mut later_volumes.iter().cloned().map(Ok),
+                later: &mut later_volumes
+                    .iter()
+                    .map(|volume| Ok(ParsedFile::clone(volume))),
             }),
-            // A link passed over would leave the rest under the wrong members.
-            ArchiveReadOptions {
-                member_errors: None,
-                member_verified: None,
-                ..options
-            },
+            options,
             &selected,
             &mut |_, _| unreachable!("only links are selected"),
             &mut |_, link| {
@@ -231,26 +214,20 @@ impl ParsedFile {
         Ok(links.into_iter().zip(targets).collect())
     }
 
-    /// As [`ParsedFile::rewrite_builder`] with `preserve`, for this archive alone,
-    /// but the files of a non-solid archive carry their packed data over as
-    /// it is, behind headers written again, and are left out of the payloads.
-    /// Adding to an archive then costs the new members, not the archive.
+    /// Has the files of a non-solid archive keep their packed data as it is,
+    /// where [`Self::rewrite_builder`] left payloads to decode.
     ///
     /// A copied file stays encrypted as it was, so `options.password` must
     /// open it: a RAR 5 or RAR 7 file must pass its password check, and a
     /// RAR 2.9 to 4.x one is copied when the smallest file under its salt
     /// decodes with the password. Encrypted RAR 1.3 to 2.0 files, which have
-    /// neither check nor salt, are coded again. Its packed data is read from
-    /// this archive when the builder writes, so the archive must not change
-    /// until then. Setting its source, or changing its encryption, has it
-    /// coded from that source again; a solid builder or volume output refuses
-    /// copied files. A file that can't be copied keeps a payload, as from
-    /// `rewrite_builder`.
-    pub fn rewrite_builder_copying(
+    /// neither check nor salt, are coded again.
+    pub(crate) fn copy_packed_data(
         &self,
         options: ArchiveReadOptions<'_>,
-    ) -> Result<(Builder, Vec<RewritePayload>)> {
-        let (mut builder, payloads) = self.rewrite_builder(&[], options, true)?;
+        builder: &mut Builder,
+    ) -> Result<()> {
+        let payloads = builder.rewrite_payloads()?;
         let copies: Vec<Option<CopiedData>> = match self {
             ParsedFile::Rar50Plus(archive) => {
                 let files: Vec<_> = archive.files().collect();
@@ -274,7 +251,7 @@ impl ParsedFile {
                     .filter_map(|payload| files.get(payload.index).copied())
                     .collect();
                 if payload_files.len() != payloads.len() {
-                    return Ok((builder, payloads));
+                    return Ok(());
                 }
                 crate::rar15_40::CopiedMember::of_files(archive, &payload_files, options.password)
                     .into_iter()
@@ -287,7 +264,7 @@ impl ParsedFile {
                     .filter_map(|payload| archive.entries.get(payload.index))
                     .collect();
                 if payload_entries.len() != payloads.len() {
-                    return Ok((builder, payloads));
+                    return Ok(());
                 }
                 crate::rar13::CopiedMember::of_entries(archive, &payload_entries)
                     .into_iter()
@@ -295,57 +272,11 @@ impl ParsedFile {
                     .collect()
             }
         };
-        let mut kept = Vec::with_capacity(payloads.len());
         for (payload, copied) in payloads.into_iter().zip(copies) {
-            match copied {
-                Some(copied) => builder.set_copied_by_id(payload.id, copied)?,
-                None => kept.push(payload),
+            if let Some(copied) = copied {
+                builder.set_copied_by_id(payload.id, copied)?;
             }
         }
-        Ok((builder, kept))
+        Ok(())
     }
-
-    /// Stages `payloads` in one verified pass over the source, puts each into
-    /// `builder` as its member's source, and hands the builder to `consume`
-    /// for one write. The staged sources go when this returns.
-    #[allow(clippy::too_many_arguments)] // The staging call's own, plus the builder.
-    pub fn with_rewrite_payloads<T>(
-        &self,
-        later_volumes: &[ParsedFile],
-        payloads: &[RewritePayload],
-        options: ArchiveReadOptions<'_>,
-        staging: &RewriteStaging,
-        progress: Option<Arc<dyn crate::WriteProgress>>,
-        builder: &mut Builder,
-        consume: impl FnOnce(&Builder) -> Result<T>,
-    ) -> Result<T> {
-        let mut payloads = payloads.to_vec();
-        payloads.sort_unstable_by_key(|payload| payload.index);
-        let indices: Vec<_> = payloads.iter().map(|payload| payload.index).collect();
-        self.with_rewrite_sources_from_volumes(
-            later_volumes,
-            &indices,
-            options,
-            staging,
-            progress,
-            |sources| {
-                for (payload, source) in payloads.iter().zip(sources) {
-                    builder.set_source_by_id(payload.id, source)?;
-                }
-                consume(builder)
-            },
-        )
-    }
-}
-
-/// The sum of `payloads`' sizes, the staging limit that holds all of them at once.
-pub fn rewrite_payload_bytes(payloads: &[RewritePayload]) -> Result<u64> {
-    payloads.iter().try_fold(0u64, |sum, payload| {
-        sum.checked_add(payload.size)
-            .ok_or(Error::LimitExceeded(crate::LimitDetail::new(
-                crate::LimitKind::RewriteStaging,
-                u64::MAX,
-                u64::MAX,
-            )))
-    })
 }

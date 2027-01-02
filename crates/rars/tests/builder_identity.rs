@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+use crate::rewriting::Rewriting;
 use rars::{ArchiveReader, ArchiveVersion, Builder, EntrySource};
 
 fn file_copy_member(name: &[u8], target: &[u8]) -> rars::ArchiveMember {
@@ -89,7 +90,7 @@ fn removing_a_duplicate_cannot_retarget_a_file_copy() {
     assert_eq!(builder.member_ids().collect::<Vec<_>>(), [0, 1, 2]);
     builder.remove_by_id(2).unwrap();
     let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(output.rewrite_preservation_issues().is_empty());
+    assert!(output.rewrite_issues().is_empty());
     assert_eq!(output.read_member_at(0, None).unwrap().unwrap(), b"payload");
 
     let mut shadowed = Builder::new(ArchiveVersion::Rar50)
@@ -103,7 +104,7 @@ fn removing_a_duplicate_cannot_retarget_a_file_copy() {
     shadowed.add_archive_redirection(&copy).unwrap();
     shadowed.remove_by_id(0).unwrap();
     let output = ArchiveReader::read_owned(shadowed.to_bytes().unwrap()).unwrap();
-    assert!(output.rewrite_preservation_issues().is_empty());
+    assert!(output.rewrite_issues().is_empty());
     assert_eq!(output.read_member_at(0, None).unwrap().unwrap(), b"another");
 }
 
@@ -318,7 +319,7 @@ fn moving_a_member_cannot_retarget_a_file_copy() {
     builder.move_before_by_id(3, 0).unwrap();
     builder.move_before_by_id(2, 3).unwrap();
     let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(archive.rewrite_preservation_issues().is_empty());
+    assert!(archive.rewrite_issues().is_empty());
     let members: Vec<_> = archive.members().map(|member| member.meta.name).collect();
     assert_eq!(members, [&b"same"[..], b"other", b"same", b"copy"]);
     assert_eq!(
@@ -463,7 +464,7 @@ fn replacing_members_is_refused_whole_and_cannot_retarget_a_file_copy() {
     builder.replace_by_ids(&[(4, vec![2])]).unwrap();
     assert_eq!(builder.member_ids().collect::<Vec<_>>(), [0, 1, 4, 3]);
     let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(archive.rewrite_preservation_issues().is_empty());
+    assert!(archive.rewrite_issues().is_empty());
     for (index, data) in [(0, b"payload"), (2, b"another")] {
         assert_eq!(archive.read_member_at(index, None).unwrap().unwrap(), data);
     }

@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+use crate::rewriting::Rewriting;
 use crate::volume_size;
 use rars::rar15_40::{Archive, Block, NewSubHeader, NewSubKind};
 use rars::{ArchiveReader, ArchiveVersion, Builder};
@@ -99,7 +100,7 @@ fn legacy_producer_preserves_members_comments_and_format_requirement() {
                 assert_eq!(archive.comment(None).unwrap(), comment);
                 archive.test(None).unwrap();
                 let mut rewrite = archive
-                    .preserving_builder(None)
+                    .kept_settings(None)
                     .unwrap()
                     .comment(comment.clone());
                 rewrite
@@ -180,7 +181,7 @@ fn encrypted_legacy_headers_leave_only_producer_payload_public() {
         let raw = Archive::parse_with_password(&bytes, Some(b"secret")).unwrap();
         marker(&raw);
         assert!(rars::ParsedFile::Rar15To40(raw)
-            .preserving_builder(Some(b"secret"))
+            .kept_settings(Some(b"secret"))
             .is_ok());
         for (index, volume) in volume_size::sized_for_payload_probed(
             16,
@@ -237,7 +238,7 @@ fn legacy_rewrite_replaces_known_producer_and_refuses_ambiguous_records() {
             }
         });
         let archive = ArchiveReader::read_owned(old).unwrap();
-        let mut rewrite = archive.preserving_builder(None).unwrap();
+        let mut rewrite = archive.kept_settings(None).unwrap();
         rewrite
             .add_bytes(b"new".to_vec(), b"new data".to_vec(), None, None)
             .unwrap();
@@ -248,7 +249,7 @@ fn legacy_rewrite_replaces_known_producer_and_refuses_ambiguous_records() {
         });
         assert!(ArchiveReader::read_owned(unknown)
             .unwrap()
-            .preserving_builder(None)
+            .kept_settings(None)
             .is_err());
         let mut damaged = bytes.clone();
         let offset = Archive::parse(&bytes)
@@ -262,7 +263,7 @@ fn legacy_rewrite_replaces_known_producer_and_refuses_ambiguous_records() {
         damaged[offset] ^= 1;
         assert!(ArchiveReader::read_owned(damaged)
             .unwrap()
-            .preserving_builder(None)
+            .kept_settings(None)
             .is_err());
         for change in 0..8 {
             let mut archive = Archive::parse(&bytes).unwrap();
@@ -285,7 +286,7 @@ fn legacy_rewrite_replaces_known_producer_and_refuses_ambiguous_records() {
             }
             assert!(
                 rars::ParsedFile::Rar15To40(archive)
-                    .preserving_builder(None)
+                    .kept_settings(None)
                     .is_err(),
                 "mutation {change}"
             );

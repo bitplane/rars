@@ -5,14 +5,13 @@
 #![cfg(feature = "write")]
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
+use crate::rewriting::Rewriting;
 use rars::rar50::Block;
 #[cfg(feature = "recovery")]
-use rars::{ArchiveReadOptions, RewriteStaging};
+use rars::RewriteMode;
 use rars::{ArchiveReader, ParsedFile};
 
 use crate::fixtures;
-#[cfg(feature = "recovery")]
-use crate::scratch;
 use fixtures::fixture;
 
 const DEFAULTS: &str = "rar50/rar723_unix_defaults.rar";
@@ -40,7 +39,7 @@ fn services(archive: &ParsedFile) -> Vec<Vec<u8>> {
 #[test]
 fn rar7_unix_archives_pass_the_preservation_preflight() {
     for path in [DEFAULTS, SERVICES] {
-        let issues = read(path).rewrite_preservation_issues();
+        let issues = read(path).rewrite_issues();
         assert!(issues.is_empty(), "{path}: {issues:?}");
     }
 }
@@ -48,30 +47,14 @@ fn rar7_unix_archives_pass_the_preservation_preflight() {
 #[test]
 #[cfg(feature = "recovery")]
 fn rar7_unix_archive_rewrites_with_its_services_regenerated() {
-    let root = scratch::case("rar7-unix-rewrite");
     let source = read(SERVICES);
-    let options = ArchiveReadOptions::new;
-    let (mut builder, payloads) = source.rewrite_builder(&[], options(), true).unwrap();
-    builder
+    let mut rewrite = source.rewrite(None, RewriteMode::Recompress).unwrap();
+    rewrite
         .rename(b"second.txt", b"renamed.txt".to_vec())
         .unwrap();
-    let staging = RewriteStaging {
-        directory: root.to_path_buf(),
-        max_staged_bytes: rars::rewrite_payload_bytes(&payloads).unwrap(),
-    };
-    let bytes = source
-        .with_rewrite_payloads(
-            &[],
-            &payloads,
-            options(),
-            &staging,
-            None,
-            &mut builder,
-            |builder| builder.to_bytes(),
-        )
-        .unwrap();
+    let bytes = rewrite.to_bytes().unwrap();
     let output = ArchiveReader::read_owned(bytes).unwrap();
-    assert!(output.rewrite_preservation_issues().is_empty());
+    assert!(output.rewrite_issues().is_empty());
     for (name, size, crc) in [
         (&b"first.txt"[..], 2999, 0x6e89_3491),
         (b"renamed.txt", 1999, 0x1fad_f9ce),
@@ -103,7 +86,7 @@ fn only_the_skip_flag_and_a_known_host_are_accepted() {
             unreachable!()
         };
         change(inner);
-        archive.rewrite_preservation_issues()
+        archive.rewrite_issues()
     };
     // Split-before on the main header.
     let issues = flagged(&|archive| archive.main.block.flags |= 0x0008);
