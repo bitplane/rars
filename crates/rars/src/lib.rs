@@ -2044,9 +2044,9 @@ impl ParsedFile {
     /// The repaired archive is not parsed before it is published, unlike one
     /// [`ArchiveReader::repair_to_path_with_options`] repairs from raw bytes.
     /// This one has parsed already, and only bytes that its recovery record
-    /// says are damaged or missing change. Parsing the result could also refuse
-    /// a good repair: encrypted headers take a password to read but not,
-    /// while the archive is complete, to repair.
+    /// says are damaged, missing or out of place change. Parsing the result
+    /// could also refuse a good repair: encrypted headers take a password to
+    /// read but not, while the archive is complete, to repair.
     pub fn repair_recovery_to_path_with_options(
         &self,
         path: &Path,

@@ -1098,7 +1098,7 @@ impl Archive {
                 // gone from the walk. Find its chunks in the raw bytes, as for
                 // an archive that doesn't parse.
                 Err(_) if self.truncation.is_some() && self.sfx_offset == 0 => {
-                    return self.repair_whole_recovery_to(writer, password, None, &control);
+                    return self.repair_whole_recovery_to(writer, password, None, false, &control);
                 }
                 Err(error) => return Err(error),
             };
@@ -1109,7 +1109,19 @@ impl Archive {
                     &control,
                 )?;
             let end = self.missing_end_header(password, &control)?;
-            if available == expected || self.sfx_offset != 0 {
+            let record_end = recovery.block.data_range.end;
+            let followed = self
+                .blocks
+                .iter()
+                .any(|block| block_span(block).start == record_end);
+            let end_known = followed || end.is_some() || record_end >= self.source_len()?;
+            // Headers that are encrypted may come without the password here.
+            let keep_record = if available == expected {
+                end_known || self.main.encrypted_headers
+            } else {
+                end_known && self.sfx_offset != 0
+            };
+            if keep_record {
                 return self.repair_recovery_to_legacy(
                     writer,
                     &recovery_data,
@@ -1120,14 +1132,18 @@ impl Archive {
                 );
             }
             if let Some(report) =
-                self.repair_recovery_to_rebuilding(writer, &recovery_data, end, &control)?
+                self.repair_recovery_to_rebuilding(writer, &recovery_data, end, followed, options)?
             {
                 return Ok(report);
+            }
+            if self.sfx_offset != 0 {
+                return Err(Error::InvalidHeader(crate::resync::RECORD_BOUNDS_LOST));
             }
             self.repair_whole_recovery_to(
                 writer,
                 password,
                 Some(recovery.block.data_range.clone()),
+                followed,
                 &control,
             )
         }
@@ -1140,6 +1156,7 @@ impl Archive {
         writer: &mut dyn Write,
         password: Option<&[u8]>,
         record_range: Option<Range<usize>>,
+        followed: bool,
         control: &crate::read_control::ReadControl,
     ) -> Result<crate::RecoveryRepairReport> {
         let bytes = self.read_range(0..self.source_len()?)?;
@@ -1147,6 +1164,7 @@ impl Archive {
             password,
             control: control.clone(),
             record_range,
+            followed,
         };
         let (data, report) =
             crate::recovery::rar5::repair_inline_recovery_archive_with_report(&bytes, &options)?;
@@ -1278,14 +1296,16 @@ impl Archive {
             expected_recovery_shards: Some(expected),
         })
     }
-    /// Rebuilds a recovery record that lost chunks, streaming as
+    /// Rebuilds a recovery record that lost chunks or was moved by bytes that
+    /// went into or out of it, streaming as
     /// [`Self::repair_recovery_to_legacy`] does: the repaired prefix and the
     /// rebuilt record are written as they are made, and only the recovery
     /// chunks and the new record's parity are held. The output is what the
-    /// whole-archive repair writes.
+    /// whole-archive repair writes. `followed` says that a block was read right
+    /// after the record.
     ///
-    /// `None` leaves the repair to the whole-archive path, before anything is
-    /// written: a record that is compressed or encrypted, that does not
+    /// `None` leaves the repair to the whole-archive path, which can't do an
+    /// archive behind other data, before anything is written: a record that is compressed or encrypted, that does not
     /// protect everything before its own block, or that ends the archive, so
     /// an end-of-archive header has to be framed from the repaired bytes.
     #[cfg(feature = "recovery")]
@@ -1294,12 +1314,13 @@ impl Archive {
         writer: &mut dyn Write,
         stored: &[u8],
         end: Option<(usize, Vec<u8>)>,
-        control: &crate::read_control::ReadControl,
+        followed: bool,
+        options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Option<crate::RecoveryRepairReport>> {
         use crate::recovery::rar5 as recovery;
+        let control = &crate::read_control::ReadControl::for_options(&options);
         control.check()?;
         let service = self.recovery_service()?;
-        let source_len = self.source_len()?;
         let mut layout = match recovery::record_layout(
             &|range| Ok(stored[range].to_vec()),
             stored.len(),
@@ -1310,26 +1331,42 @@ impl Archive {
             Err(recovery::Error::Cancelled) => return Err(Error::Cancelled),
             Err(_) => return Ok(None),
         };
+        // From here on, offsets are from the archive start.
+        let base = self.sfx_offset;
+        let read = |range: Range<usize>| self.read_range(base + range.start..base + range.end);
+        let len = self.source_len()? - base;
         let data = service.block.data_range.clone();
-        layout.record = data.start + layout.record.start..data.start + layout.record.end;
-        if self.sfx_offset != 0
-            || data.len() != stored.len()
-            || layout.protected_size != service.block.offset
-            || layout.record.start < layout.protected_size
-            || layout.record.end >= source_len
-            || !self.range_holds(data.clone(), stored, control)?
+        let start = data.start - base;
+        layout.record = start + layout.record.start..start + layout.record.end;
+        layout.chunks_end += start;
+        layout.next = layout.record.end;
+        if data.len() != stored.len()
+            || layout.protected_size != service.block.offset - base
+            || !self.range_holds(data, stored, control)?
         {
             return Ok(None);
         }
-        stream_record_repair(
-            &|range| self.read_range(range),
-            source_len,
-            &layout,
-            end,
-            writer,
+        let repaired = recovery::repair_inline_recovery_prefix_shards_with_control(
+            layout.protected_size,
+            len,
+            &layout.recovery_data,
+            |range| read(range).map_err(Into::into),
             control,
-        )
-        .map(Some)
+        )?;
+        if !followed {
+            let repaired = |range| read_repaired(&read, &repaired, range);
+            place_record(&repaired, len, &mut layout, options)?;
+        }
+        if layout.unsettled {
+            // Its header is in place, so the repair leaves what follows as it was read.
+            check_unsettled(self)?;
+        }
+        if layout.record.start < layout.protected_size || layout.record.end >= len {
+            return Ok(None);
+        }
+        copy_source_range(&|range| self.read_range(range), 0..base, writer, control)?;
+        let end = end.map(|(at, header)| (at - base, header));
+        stream_record_repair(&read, len, &layout, &repaired, end, writer, control).map(Some)
     }
 
     /// Whether the archive holds `expected` at `range` as it stands, compared
@@ -1410,9 +1447,120 @@ fn write_repaired_prefix(
     copy_source_range(read, cursor..prefix.end, writer, control)
 }
 
+/// [`SourceRead`] of an archive whose prefix has `shards` repaired.
+#[cfg(feature = "recovery")]
+fn read_repaired(
+    read: SourceRead<'_>,
+    shards: &[(Range<usize>, Vec<u8>)],
+    range: Range<usize>,
+) -> Result<Vec<u8>> {
+    let mut bytes = read(range.clone())?;
+    for (shard, repaired) in shards {
+        let (start, end) = (shard.start.max(range.start), shard.end.min(range.end));
+        if start < end {
+            bytes[start - range.start..end - range.start]
+                .copy_from_slice(&repaired[start - shard.start..end - shard.start]);
+        }
+    }
+    Ok(bytes)
+}
+
+/// Settles where the record belongs, by its own block's header, and where the
+/// next block starts, as bytes put into the record push that one past the end.
+/// If the blocks don't tell, the layout stays unsettled for [`check_unsettled`].
+#[cfg(feature = "recovery")]
+pub(crate) fn place_record(
+    read: SourceRead<'_>,
+    len: usize,
+    layout: &mut crate::recovery::rar5::RecordLayout,
+    options: crate::ArchiveReadOptions<'_>,
+) -> Result<()> {
+    // Salvage would take anything for a header.
+    let mut strict = crate::ArchiveReadOptions::with_optional_password(options.password);
+    strict.cancellation = options.cancellation;
+    let first = archive_first_header(&read(0..len.min(64 * 1024))?, strict);
+    strict.check_cancelled()?;
+    // What follows the record of something else is its own affair.
+    let Ok(first) = first else {
+        return Ok(());
+    };
+    let keys = archive_header_keys(&first, strict)?;
+    let mut budget = crate::parse_budget::ParseBudget::new(strict);
+    let control = budget.control.clone();
+    let mut read_at = |at: usize, count: usize| read(at..at + count);
+    let mut header_at = |at: usize| {
+        let header = read_block_header(
+            &mut |at, count| read(at..at + count),
+            at,
+            len,
+            0,
+            keys.as_ref(),
+            &mut budget,
+            usize::MAX,
+        );
+        match header {
+            Err(error) if crate::resync::candidate_failed(&error) => Ok(None),
+            header => header.map(Some),
+        }
+    };
+
+    let Some(own) = header_at(layout.protected_size)? else {
+        layout.unsettled = true;
+        return Ok(());
+    };
+    let data = own.block.data_range.clone();
+    if own.block.header_type == HEAD_SERVICE
+        && parse_file_header_bytes(&own).is_ok_and(|service| service.name == b"RR")
+        && data.len() == layout.record.len()
+        && data != layout.record
+    {
+        layout.in_place = false;
+        layout.next = data.end;
+        layout.record = data;
+    }
+    let at = layout.record.end;
+    if at < len && header_at(at)?.is_some() {
+        return Ok(());
+    }
+    let found = crate::resync::scan(
+        layout.chunks_end,
+        len,
+        &mut crate::resync::ResyncBudget::new(len),
+        &control,
+        &mut read_at,
+        &|prefix, left| match &keys {
+            Some(keys) => encrypted_resync_probe(keys, prefix, left),
+            None => resync_probe(prefix, left),
+        },
+        &mut |at, _| Ok(header_at(at)?.is_some()),
+    )?;
+    if let Some(found) = found {
+        layout.next = found;
+        return Ok(());
+    }
+    let rest = at.min(len)..len;
+    let cut_end = rest.len() < ENCRYPTED_END_LEN
+        && frame_end_header(EndFlags::default(), &read(rest)?, keys.as_ref())?.is_some();
+    layout.unsettled = !cut_end && !layout.complete(len);
+    Ok(())
+}
+
+/// Refuses a repaired archive whose record [`place_record`] left unsettled,
+/// unless every member before that can still be read.
+#[cfg(feature = "recovery")]
+pub(crate) fn check_unsettled(repaired: &Archive) -> Result<()> {
+    let cut = repaired.truncation.as_ref();
+    if repaired.damage.is_empty() && cut.is_none_or(|cut| cut.members_complete) {
+        Ok(())
+    } else {
+        Err(Error::InvalidHeader(crate::resync::RECORD_BOUNDS_LOST))
+    }
+}
+
 /// Writes the `len`-byte archive `read` serves, repaired against the record
-/// `layout` places in it: damaged shards of the protected prefix repaired,
-/// and a record that lost chunks rebuilt where admitted. Streams as
+/// `layout` places in it: the damaged shards of the protected prefix replaced
+/// by `repaired`, and a record that lost chunks or was moved rebuilt where
+/// admitted. Streams as
 /// [`Archive::repair_recovery_to_legacy`] does; only the surviving chunks and
 /// a rebuilt record's parity are held. `end` is an end-of-archive header to
 /// write at an offset, in place of what is there. The output is what
@@ -1423,6 +1571,7 @@ fn stream_record_repair(
     read: SourceRead<'_>,
     len: usize,
     layout: &crate::recovery::rar5::RecordLayout,
+    repaired: &[(Range<usize>, Vec<u8>)],
     end: Option<(usize, Vec<u8>)>,
     writer: &mut dyn Write,
     control: &crate::read_control::ReadControl,
@@ -1430,28 +1579,25 @@ fn stream_record_repair(
     use crate::recovery::rar5 as recovery;
     let protected = layout.protected_size;
     let record = layout.record.clone();
-    let repaired = recovery::repair_inline_recovery_prefix_shards_with_control(
-        protected,
-        len,
-        &layout.recovery_data,
-        |range| read(range).map_err(Into::into),
-        control,
-    )?;
     let data_repaired = !repaired.is_empty();
-    let complete = layout.available == layout.plan.recovery_shards && record.end <= len;
+    let complete = layout.complete(len);
     // Refused rebuilds keep the incomplete record, as the whole-archive
     // repair does when its own rebuild is refused.
     let rebuild =
         !complete && recovery::record_rebuild_admitted(layout.plan, protected as u64, len as u64);
+    if !rebuild && layout.displaced() {
+        recovery::admit_record_rebuild(layout.plan, len as u64)?;
+        return Err(recovery::Error::BadRecoveryChunk.into());
+    }
     let end = end.filter(|_| complete || rebuild);
 
-    write_repaired_prefix(read, 0..protected, &repaired, writer, control)?;
+    write_repaired_prefix(read, 0..protected, repaired, writer, control)?;
     if rebuild {
         copy_source_range(read, protected..record.start, writer, control)?;
         let mut body = RepairedPrefix {
             read,
             len: protected,
-            shards: &repaired,
+            shards: repaired,
             pos: 0,
             control,
         };
@@ -1461,7 +1607,7 @@ fn stream_record_repair(
         written?;
         copy_to_end(
             read,
-            record.end.min(len),
+            layout.next.min(len),
             len,
             end.as_ref(),
             writer,
@@ -1853,21 +1999,33 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
             return Err(Error::UnsupportedSignature);
         }
         let read = |range| source.read_range(range);
-        let layout = recovery::record_layout(
+        let mut layout = recovery::record_layout(
             &|range| read(range).map_err(Into::into),
             len,
             None,
             &control,
         )?;
         // The whole-archive repair refuses these too.
-        if layout.protected_size > len || layout.record.start < layout.protected_size {
+        if layout.protected_size > len {
+            return Err(recovery::Error::BadRecoveryChunk.into());
+        }
+        let shards = recovery::repair_inline_recovery_prefix_shards_with_control(
+            layout.protected_size,
+            len,
+            &layout.recovery_data,
+            |range| read(range).map_err(Into::into),
+            &control,
+        )?;
+        let repaired = |range| read_repaired(&read, &shards, range);
+        place_record(&repaired, len, &mut layout, options)?;
+        if layout.record.start < layout.protected_size {
             return Err(recovery::Error::BadRecoveryChunk.into());
         }
         let protected = layout.protected_size as u64;
-        let complete = layout.available == layout.plan.recovery_shards && layout.record.end <= len;
+        let complete = layout.complete(len);
         let rebuild =
             !complete && recovery::record_rebuild_admitted(layout.plan, protected, len as u64);
-        let past_record = len.saturating_sub(layout.record.end);
+        let past_record = len.saturating_sub(layout.next);
         let frames_end = (complete || rebuild)
             && past_record < ENCRYPTED_END_LEN
             && may_be_cut_end(&read(len - past_record..len)?);
@@ -1882,7 +2040,7 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
             )?;
             repaired.report
         } else {
-            stream_record_repair(&read, len, &layout, None, &mut output, &control)?
+            stream_record_repair(&read, len, &layout, &shards, None, &mut output, &control)?
         };
         crate::publish::sync_if_replacing(&output, path)?;
         drop(output);
@@ -1891,7 +2049,10 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
             .clone()
             .expect("the pending archive is not yet published");
         // Published only if it parses, as the in-memory repair returns only then.
-        crate::ArchiveReader::read_path_with_options(&written, options)?;
+        let repaired = crate::ArchiveReader::read_path_with_options(&written, options)?;
+        if let (true, Some(repaired)) = (layout.unsettled, repaired.as_rar50()) {
+            check_unsettled(repaired)?;
+        }
         control.check()?;
         pending.publish(path)?;
         Ok(report)
@@ -3407,6 +3568,24 @@ fn resync_probe(prefix: &[u8], left: usize) -> Option<usize> {
         && matches!(header_type, HEAD_FILE | HEAD_SERVICE | HEAD_END)
         && flags & 0x80 == 0)
         .then_some(total)
+}
+
+/// [`resync_probe`] for headers encrypted with `keys`.
+#[cfg(feature = "recovery")]
+fn encrypted_resync_probe(keys: &Rar50Keys, prefix: &[u8], left: usize) -> Option<usize> {
+    #[cfg(not(feature = "encryption"))]
+    {
+        let _ = (keys, prefix, left);
+        None
+    }
+    #[cfg(feature = "encryption")]
+    {
+        let (iv, rest) = prefix.split_first_chunk::<16>()?;
+        let mut first = *rest.first_chunk::<16>()?;
+        Rar50Cipher::new(keys.key, *iv).decrypt_block(&mut first);
+        let total = 16 + resync_probe(&first, left - 16)?.next_multiple_of(16);
+        (total <= left).then_some(total)
+    }
 }
 
 /// Whether `header`, the bytes of a candidate at `at`, is a header a resync

@@ -1639,6 +1639,8 @@ pub(crate) struct InlineRepairOptions<'a> {
     /// Byte range holding this archive's recovery record, when a parsed
     /// archive already said where it lives.
     pub record_range: Option<std::ops::Range<usize>>,
+    /// Whether a parsed archive has a block right after that record.
+    pub followed: bool,
 }
 
 /// Repair an archive's protected prefix and, when possible, incomplete inline
@@ -1660,26 +1662,36 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
 ) -> Result<(Vec<u8>, crate::RecoveryRepairReport)> {
     let control = &options.control;
     check_repair(control)?;
-    let RecordLayout {
-        plan,
-        protected_size,
-        record,
-        recovery_data,
-        available,
-    } = record_layout(
+    let mut layout = record_layout(
         &|range| Ok(input[range].to_vec()),
         input.len(),
         options.record_range.clone(),
         control,
     )?;
-    if protected_size > input.len() || record.start < protected_size {
+    let protected_size = layout.protected_size;
+    if protected_size > input.len() {
         return Err(Error::BadRecoveryChunk);
     }
-    let expected = plan.recovery_shards;
-    let record_end = record.end;
     let original_prefix = &input[..protected_size];
-    let repaired_prefix =
-        repair_inline_recovery_prefix_with_control(input, protected_size, &recovery_data, control)?;
+    let repaired_prefix = repair_inline_recovery_prefix_with_control(
+        input,
+        protected_size,
+        &layout.recovery_data,
+        control,
+    )?;
+    let mut read_options = crate::ArchiveReadOptions::with_optional_password(options.password);
+    read_options.cancellation = control.cancellation();
+    if !options.followed {
+        let split = |at: usize| (at.min(protected_size), at.max(protected_size));
+        let repaired = |range: std::ops::Range<usize>| {
+            let (start, end) = (split(range.start), split(range.end));
+            Ok([&repaired_prefix[start.0..end.0], &input[start.1..end.1]].concat())
+        };
+        crate::rar50::place_record(&repaired, input.len(), &mut layout, read_options)?;
+    }
+    if layout.record.start < protected_size {
+        return Err(Error::BadRecoveryChunk);
+    }
     let data_repaired = repaired_prefix != original_prefix;
 
     // Splicing the repaired prefix back in is the floor. Whatever happens to
@@ -1689,7 +1701,8 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
         out[..protected_size].copy_from_slice(&repaired_prefix);
         out
     };
-    let record_complete = available == expected && record_end <= input.len();
+    let record = layout.record.clone();
+    let record_complete = layout.complete(input.len());
     let mut recovery_record_rebuilt = false;
     let mut repaired = if record_complete {
         prefix_only()
@@ -1697,15 +1710,18 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
         match rebuild_inline_recovery_record_with_control(
             input,
             &repaired_prefix,
-            record,
-            plan,
+            record.clone(),
+            layout.plan,
             control,
         ) {
-            Ok(rebuilt) => {
+            Ok(mut rebuilt) => {
                 recovery_record_rebuilt = true;
+                rebuilt.truncate(record.end);
+                rebuilt.extend_from_slice(input.get(layout.next..).unwrap_or_default());
                 rebuilt
             }
             Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(error) if layout.displaced() => return Err(error),
             Err(_) => prefix_only(),
         }
     };
@@ -1714,25 +1730,27 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
     // lost its end-of-archive header along with whatever followed.
     let mut end_record_rebuilt = false;
     if (record_complete || recovery_record_rebuilt)
-        && crate::rar50::may_be_cut_end(&repaired[record_end..])
+        && crate::rar50::may_be_cut_end(&repaired[record.end..])
     {
-        let mut read_options = crate::ArchiveReadOptions::with_optional_password(options.password);
-        read_options.cancellation = control.cancellation();
-        let (whole, tail) = repaired.split_at(record_end);
+        let (whole, tail) = repaired.split_at(record.end);
         let end = crate::rar50::recovery_end_header(whole, tail, read_options)?;
         if let Some(end) = end {
-            repaired.truncate(record_end);
+            repaired.truncate(record.end);
             repaired.extend_from_slice(&end);
             end_record_rebuilt = true;
         }
+    }
+    if layout.unsettled {
+        let archive = crate::rar50::Archive::parse_with_options(&repaired, read_options)?;
+        crate::rar50::check_unsettled(&archive)?;
     }
     let report = crate::RecoveryRepairReport {
         changed: repaired != input,
         data_repaired,
         recovery_record_rebuilt,
         end_record_rebuilt,
-        available_recovery_shards: Some(available),
-        expected_recovery_shards: Some(expected),
+        available_recovery_shards: Some(layout.available),
+        expected_recovery_shards: Some(layout.plan.recovery_shards),
     };
     check_repair(control)?;
     Ok((repaired, report))
@@ -1775,7 +1793,7 @@ fn rebuild_inline_recovery_record_with_control(
 /// Whether rebuilding a record of this geometry fits the repair workspace,
 /// scaled by an archive of `input_len` bytes. The in-memory rebuild and the
 /// streamed one both ask, so they refuse the same records.
-fn admit_record_rebuild(plan: InlineRecoveryPlan, input_len: u64) -> Result<()> {
+pub(crate) fn admit_record_rebuild(plan: InlineRecoveryPlan, input_len: u64) -> Result<()> {
     let parity_bytes = plan
         .recovery_shards
         .checked_mul(plan.group_count)
@@ -1814,6 +1832,25 @@ pub(crate) struct RecordLayout {
     pub(crate) recovery_data: Vec<u8>,
     /// Recovery shards with every chunk intact.
     pub(crate) available: u64,
+    /// Whether the chunks found are all where the record has them.
+    pub(crate) in_place: bool,
+    /// Where the last chunk found ends.
+    pub(crate) chunks_end: usize,
+    /// Where what follows the record starts: its end, unless bytes went into
+    /// or out of it.
+    pub(crate) next: usize,
+    /// Whether the blocks around the record don't say where it lies.
+    pub(crate) unsettled: bool,
+}
+
+impl RecordLayout {
+    pub(crate) fn complete(&self, len: usize) -> bool {
+        self.available == self.plan.recovery_shards && self.record.end <= len && !self.displaced()
+    }
+
+    pub(crate) fn displaced(&self) -> bool {
+        !self.in_place || self.next != self.record.end
+    }
 }
 
 /// Reads a byte range of whatever holds the chunks.
@@ -1850,12 +1887,25 @@ pub(crate) fn record_layout(
         .ok_or(Error::BadRecoveryChunk)?;
     let payload_len = usize::try_from(plan.payload_size()?).map_err(|_| Error::PlanOverflow)?;
     let end = start.checked_add(payload_len).ok_or(Error::PlanOverflow)?;
+    let in_place = found.iter().all(|found| {
+        let position = found.chunk.header.position();
+        position.and_then(|position| start.checked_add(position)) == Some(found.offset)
+    });
+    let chunks_end = found
+        .iter()
+        .map(|found| found.offset + found.chunk.header.chunk_size)
+        .max()
+        .ok_or(Error::BadRecoveryChunk)?;
     Ok(RecordLayout {
         plan,
         protected_size,
         record: start..end,
         recovery_data,
         available,
+        in_place,
+        chunks_end,
+        next: end,
+        unsettled: false,
     })
 }
 

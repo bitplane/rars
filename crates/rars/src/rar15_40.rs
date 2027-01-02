@@ -1794,7 +1794,7 @@ impl Archive {
         {
             options.check_cancelled()?;
             let control = crate::read_control::ReadControl::for_options(&options);
-            let repaired = if let Some(recovery) = self
+            let record = if let Some(recovery) = self
                 .new_subs()
                 .find(|sub| sub.kind == NewSubKind::RecoveryRecord)
             {
@@ -1805,21 +1805,134 @@ impl Archive {
                 ))?;
                 repair_protect_head(self, protect, &control)?
             };
+            let next = self.after_record(&record, &control)?;
             let mut cursor = 0usize;
-            for (offset, bytes) in &repaired {
+            for (offset, bytes) in &record.sectors {
                 self.copy_source_range(cursor..*offset, writer, &control)?;
                 control.finish(control.write_all(writer, bytes).map_err(Error::from))?;
                 cursor = offset + bytes.len();
             }
+            let displaced = next != record.range.end;
+            if displaced {
+                self.copy_source_range(cursor..record.range.start, writer, &control)?;
+                control.finish(control.write_all(writer, &record.data).map_err(Error::from))?;
+                cursor = next;
+            }
             self.copy_source_range(cursor..self.source.len()?, writer, &control)?;
             control.check()?;
-            let data_repaired = !repaired.is_empty();
+            let data_repaired = !record.sectors.is_empty();
             Ok(crate::RecoveryRepairReport {
-                changed: data_repaired,
+                changed: data_repaired || displaced,
                 data_repaired,
+                recovery_record_rebuilt: displaced,
                 ..Default::default()
             })
         }
+    }
+
+    /// Where the block after `record` starts, as bytes put into the record push it past the end.
+    #[cfg(feature = "recovery")]
+    fn after_record(
+        &self,
+        record: &RepairedRecord,
+        control: &crate::read_control::ReadControl,
+    ) -> Result<usize> {
+        let end = record.range.end;
+        let at = end - self.sfx_offset;
+        let len = self.source.len()? - self.sfx_offset;
+        // The checksum of an old authenticity block can't be relied on.
+        let followed = self.blocks.iter().any(|block| {
+            block_offset(block) == at
+                && (self.truncation.is_none()
+                    || !matches!(block, Block::Unknown(block) if !should_validate_header_crc(block.head_type)))
+        });
+        if at >= len || followed {
+            return Ok(end);
+        }
+        let cut = self.truncation.as_ref().filter(|cut| !cut.members_complete);
+        let is_cut_end = cut.is_some_and(|cut| cut.block == TruncatedBlock::End);
+        let damaged = record.damaged;
+        // What a cut left of an end block is no reason to refuse an intact record.
+        let unread =
+            (cut.is_some() && (damaged || !is_cut_end)) || (damaged && !self.damage.is_empty());
+        let lost = || Error::InvalidHeader(crate::resync::RECORD_BOUNDS_LOST);
+        if record.compressed {
+            // It can't be written anew.
+            return if damaged && unread {
+                Err(lost())
+            } else {
+                Ok(end)
+            };
+        }
+        let mut budget = crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new());
+        budget.control = control.clone();
+        let mut read = |at: usize, len: usize| {
+            let start = self.sfx_offset + at;
+            self.source.read_range(start..start + len)
+        };
+        if !self.main.has_encrypted_headers() {
+            let found = crate::resync::scan(
+                at + 1,
+                len,
+                &mut crate::resync::ResyncBudget::new(len),
+                control,
+                &mut read,
+                &resync_probe,
+                &mut |at, _| self.blocks_lead_to_the_end(at, len, &budget),
+            )?;
+            if let Some(next) = found {
+                return Ok(self.sfx_offset + next);
+            }
+        }
+        if !unread && !damaged {
+            return Ok(end);
+        }
+        // RAR 2.x writes no end block, so the record can end the archive.
+        let last = &record.data[record.data.len().saturating_sub(16)..];
+        let start = len.saturating_sub(last.len());
+        let ends_archive = read(start, len - start)? == last;
+        // No block is shorter than seven bytes.
+        if ends_archive || (unread && len - at < 7) {
+            Ok(self.sfx_offset + len)
+        } else if unread {
+            Err(lost())
+        } else {
+            Ok(end)
+        }
+    }
+
+    /// One header is not enough: parity can copy a sector, and so a stored archive's headers.
+    #[cfg(feature = "recovery")]
+    fn blocks_lead_to_the_end(
+        &self,
+        mut at: usize,
+        len: usize,
+        budget: &crate::parse_budget::ParseBudget,
+    ) -> Result<bool> {
+        let read = |at: usize, len: usize| {
+            let start = self.sfx_offset + at;
+            self.source.read_range(start..start + len)
+        };
+        // A few blocks at most follow a record. Crafted ones could go on for the whole archive.
+        for _ in 0..8 {
+            budget.control.check()?;
+            if len - at < 7 {
+                break;
+            }
+            let prefix = read(at, 7)?;
+            let size = usize::from(u16::from_le_bytes([prefix[5], prefix[6]]));
+            if size > len - at {
+                return Ok(false);
+            }
+            let Some(next) = resync_block_end(at, &read(at, size)?, len, budget)? else {
+                return Ok(false);
+            };
+            if prefix[2] == ENDARC_HEAD {
+                return Ok(next == len);
+            }
+            at = next;
+        }
+        Ok(false)
     }
 
     #[cfg(feature = "recovery")]
@@ -2343,14 +2456,27 @@ fn parse_protect_header(
 #[cfg(feature = "recovery")]
 const SECTOR_READ: usize = 128 * 512;
 
-/// The repaired sectors of a RAR 2.x PROTECT_HEAD record, as byte offsets and
-/// bytes, in order; empty when nothing was damaged.
+/// Byte offsets and bytes of the sectors that were damaged, in order.
+#[cfg(feature = "recovery")]
+type RepairedSectors = Vec<(usize, Vec<u8>)>;
+
+#[cfg(feature = "recovery")]
+struct RepairedRecord {
+    sectors: RepairedSectors,
+    range: Range<usize>,
+    /// Unpacked, and as it has to be rather than as the archive has it.
+    data: Vec<u8>,
+    damaged: bool,
+    compressed: bool,
+}
+
+/// Repairs the sectors of a RAR 2.x PROTECT_HEAD record.
 #[cfg(feature = "recovery")]
 fn repair_protect_head(
     archive: &Archive,
     protect: &ProtectHeader,
     control: &crate::read_control::ReadControl,
-) -> Result<Vec<(usize, Vec<u8>)>> {
+) -> Result<RepairedRecord> {
     control.check()?;
     if protect.rec_sectors == 0 {
         return Err(Error::InvalidHeader(
@@ -2390,7 +2516,7 @@ fn repair_protect_head(
     }
     // RAR 2.50 and 2.90 count a last short sector, which runs into the
     // PROTECT_HEAD block, zero-padded at the block, as the RAR 3 record does.
-    SectorParity {
+    let (sectors, data) = SectorParity {
         start: protected_start,
         len: protected_len.min(protect.block.offset),
         tags: &recovery_data[..tag_len],
@@ -2399,17 +2525,23 @@ fn repair_protect_head(
         too_much_damage: "RAR 2.x recovery damage exceeds parity sector count",
         shared_group: "RAR 2.x recovery cannot repair multiple sectors in the same parity group",
     }
-    .repair(archive, control)
+    .repair(archive, control)?;
+    Ok(RepairedRecord {
+        sectors,
+        damaged: data != recovery_data,
+        range: protect.data_range.clone(),
+        data,
+        compressed: false,
+    })
 }
 
-/// The repaired sectors of a RAR 3.x NEWSUB recovery record, as byte offsets
-/// and bytes, in order; empty when nothing was damaged.
+/// Repairs the sectors of a RAR 3.x NEWSUB recovery record.
 #[cfg(feature = "recovery")]
 fn repair_newsub_recovery(
     archive: &Archive,
     recovery: &NewSubHeader,
     control: &crate::read_control::ReadControl,
-) -> Result<Vec<(usize, Vec<u8>)>> {
+) -> Result<RepairedRecord> {
     control.check()?;
     let recovery_data = newsub_recovery_data(archive, recovery, control)?;
     let expected_unpacked = usize::try_from(recovery.file.unp_size)
@@ -2445,7 +2577,7 @@ fn repair_newsub_recovery(
             "RAR 3.x recovery data size is invalid",
         ));
     }
-    SectorParity {
+    let (sectors, data) = SectorParity {
         start: protected_start,
         len: protected_len,
         tags: &recovery_data[..tag_len],
@@ -2454,7 +2586,14 @@ fn repair_newsub_recovery(
         too_much_damage: "RAR 3.x recovery damage exceeds parity sector count",
         shared_group: "RAR 3.x recovery cannot repair multiple sectors in the same parity group",
     }
-    .repair(archive, control)
+    .repair(archive, control)?;
+    Ok(RepairedRecord {
+        sectors,
+        damaged: data != recovery_data,
+        range: recovery.file.packed_range.clone(),
+        data,
+        compressed: !recovery.file.is_stored(),
+    })
 }
 
 /// XOR parity over 512-byte sectors, as RAR 2.x and 3.x recovery records keep
@@ -2482,11 +2621,12 @@ impl SectorParity<'_> {
     /// one damaged sector per group are held. Errors are those, and in the
     /// order, of checking every sector first: too much damage, then two
     /// damaged sectors in one group, then a rebuilt sector failing its tag.
+    /// The record the repaired sectors have is returned too.
     fn repair(
         &self,
         archive: &Archive,
         control: &crate::read_control::ReadControl,
-    ) -> Result<Vec<(usize, Vec<u8>)>> {
+    ) -> Result<(RepairedSectors, Vec<u8>)> {
         let mut groups = vec![0u8; self.slots * 512];
         let mut damaged: Vec<(usize, [u8; 512])> = Vec::new();
         let mut shared = false;
@@ -2547,7 +2687,12 @@ impl SectorParity<'_> {
             let write_len = 512.min(self.len - offset);
             repaired.push((self.start + offset, sector[..write_len].to_vec()));
         }
-        Ok(repaired)
+        // A group with a repaired sector adds up to the parity that repaired it.
+        for (slot, _) in used.iter().enumerate().filter(|(_, used)| **used) {
+            let range = slot * 512..slot * 512 + 512;
+            groups[range.clone()].copy_from_slice(&self.parity[range]);
+        }
+        Ok((repaired, [self.tags, &groups].concat()))
     }
 }
 
@@ -3756,12 +3901,22 @@ fn resync_confirm(
     archive_len: usize,
     budget: &crate::parse_budget::ParseBudget,
 ) -> Result<bool> {
+    resync_block_end(at, header, archive_len, budget).map(|end| end.is_some())
+}
+
+/// Where the block of a header that [`resync_confirm`] takes ends.
+fn resync_block_end(
+    at: usize,
+    header: &[u8],
+    archive_len: usize,
+    budget: &crate::parse_budget::ParseBudget,
+) -> Result<Option<usize>> {
     if !budget.would_admit(header.len()) {
-        return Ok(false);
+        return Ok(None);
     }
     let (block, mismatch) = parse_block_header_unchecked(header, 0)?;
     if mismatch.is_some() || usize::from(block.head_size) != header.len() {
-        return Ok(false);
+        return Ok(None);
     }
     let total = block_total_size(&block)?;
     let total = match block.head_type {
@@ -3771,7 +3926,7 @@ fn resync_confirm(
         }
         _ => total,
     };
-    Ok(at.checked_add(total).is_some_and(|end| end <= archive_len))
+    Ok(at.checked_add(total).filter(|&end| end <= archive_len))
 }
 
 /// The block whose header the end of the file cuts short, read from the bytes

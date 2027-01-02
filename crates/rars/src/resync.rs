@@ -1,4 +1,5 @@
-//! Finding the next block header past damage, for a salvaging parse.
+//! Finding the next block header past damage, for a salvaging parse and for a
+//! repair of a recovery record that bytes were put into.
 //!
 //! The scan looks at every offset after the damage. A cheap test of the
 //! bytes there (the probe) picks out the few offsets that could start a
@@ -18,6 +19,12 @@ use crate::{Error, ErrorKind, Result};
 pub(crate) const PROBE_LEN: usize = 64;
 /// Bytes read per step of a scan.
 const CHUNK: usize = 64 * 1024;
+
+/// Why a repair is refused: bytes went into or out of the recovery record, and
+/// no blocks that check out say where it starts and ends.
+#[cfg(feature = "recovery")]
+pub(crate) const RECORD_BOUNDS_LOST: &str =
+    "the recovery record is damaged and its bounds can't be told";
 
 /// What one parse may spend confirming candidates, in header bytes read.
 pub(crate) struct ResyncBudget {
@@ -89,7 +96,7 @@ pub(crate) fn scan(
 
 /// Whether `error` from confirming a candidate only says it is no header:
 /// anything but cancellation or a failing source, which end the parse.
-fn candidate_failed(error: &Error) -> bool {
+pub(crate) fn candidate_failed(error: &Error) -> bool {
     !matches!(
         error.kind(),
         ErrorKind::Cancelled | ErrorKind::Io | ErrorKind::SourceChanged

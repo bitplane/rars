@@ -21,7 +21,8 @@ const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 /// repaired even when its headers are too damaged to read. If that fails too, the
 /// error is [`Error::RepairFallbackFailed`], with why it didn't open and why it
 /// couldn't be repaired. An undamaged archive comes back as it was, but one
-/// without a recovery record is an error.
+/// without a recovery record is an error. So is one whose recovery record had
+/// bytes put into it, if it can't be told which.
 ///
 /// [`VolumeRepair`](crate::VolumeRepair) rebuilds the volumes of a set from its
 /// recovery volumes.
@@ -608,6 +609,343 @@ mod tests {
             let repaired = repair_both_ways(&input, None).unwrap();
             assert!(repaired.data == input, "{tail:?}");
             assert!(!repaired.report.changed && !repaired.report.end_record_rebuilt);
+        }
+    }
+
+    fn noise(len: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed | 1;
+        let next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        };
+        std::iter::repeat_with(next).take(len).collect()
+    }
+
+    fn recoverable_noise(version: ArchiveVersion, seed: u32, password: Option<&[u8]>) -> Vec<u8> {
+        let mut builder = Builder::new(version)
+            .store(true)
+            .password(password.map(<[u8]>::to_vec))
+            .header_encryption(password.is_some())
+            .recovery_percent(Some(20));
+        builder
+            .add_bytes(b"file".to_vec(), noise(30_000, seed), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    }
+
+    fn insert(archive: &[u8], at: usize, bytes: &[u8]) -> Vec<u8> {
+        [&archive[..at], bytes, &archive[at..]].concat()
+    }
+
+    fn repair_every_way(input: &[u8], password: Option<&[u8]>) -> Result<RecoveryRepairResult> {
+        let repaired = repair_both_ways(input, password);
+        let options = ArchiveReadOptions::with_optional_password(password);
+        if let Ok(archive) = ArchiveReader::read_with_options(input, options) {
+            let mut written = Vec::new();
+            let report = archive.repair_recovery_to_with_report(&mut written, password);
+            match &repaired {
+                Ok(repaired) => {
+                    assert_eq!(report.unwrap(), repaired.report);
+                    assert!(written == repaired.data);
+                }
+                Err(error) => assert_eq!(&report.unwrap_err(), error),
+            }
+        }
+        repaired
+    }
+
+    #[test]
+    fn bytes_inserted_into_a_rar5_recovery_record_are_dropped() {
+        let _cap = crate::parallel::ThreadCap::set(Some(1));
+        let mut passwords = vec![None];
+        if cfg!(feature = "encryption") {
+            passwords.push(Some(&b"password"[..]));
+        }
+        for password in passwords {
+            // What is pushed out of the record is its last bytes, which the seed decides.
+            for seed in 1..4 {
+                let original = recoverable_noise(ArchiveVersion::Rar50, seed, password);
+                let options = ArchiveReadOptions::with_optional_password(password);
+                let parsed = crate::rar50::Archive::parse_with_options(&original, options).unwrap();
+                let record = parsed.services().find(|service| service.name == b"RR");
+                let record = record.unwrap().block.data_range.clone();
+                let chunk = (record.start + 1..record.end)
+                    .find(|&at| original[at..].starts_with(b"{RB}"))
+                    .unwrap()
+                    - record.start;
+                let (first, last) = (record.start, record.end - chunk);
+                for at in [
+                    first,
+                    first + 1,
+                    first + chunk - 1,
+                    first + chunk,
+                    first + chunk * 2 + 300,
+                    last,
+                    last + 300,
+                    record.end - 1,
+                ] {
+                    for len in [1, 7, 100, 3000] {
+                        let context = format!("{password:?}, seed {seed}, {len} bytes at {at}");
+                        let damaged = insert(&original, at, &noise(len, seed + 100));
+                        let repaired = repair_every_way(&damaged, password).expect(&context);
+                        assert!(repaired.data == original, "{context}");
+                        assert!(repaired.report.recovery_record_rebuilt, "{context}");
+                        assert!(!repaired.report.data_repaired, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_inserted_into_a_legacy_recovery_record_are_dropped_or_refused() {
+        for version in [ArchiveVersion::Rar20, ArchiveVersion::Rar40] {
+            let mut dropped = 0;
+            for seed in 1..5 {
+                let original = recoverable_noise(version, seed, None);
+                let record = legacy_record(&original);
+                let sectors = (record.start - 32).div_ceil(512);
+                let parity = record.start + sectors * 2;
+                for at in [
+                    record.start,
+                    parity - 1,
+                    parity,
+                    parity + 700,
+                    record.end - 1,
+                ] {
+                    for len in [1, 7, 100, 3000] {
+                        let context = format!("{version:?}, seed {seed}, {len} bytes at {at}");
+                        let damaged = insert(&original, at, &noise(len, seed + 100));
+                        let opens = ArchiveReader::read(&damaged).is_ok();
+                        let repaired = repair_every_way(&damaged, None);
+                        // The tags say what is damaged, so the record needs them in place.
+                        // Without an end block, its last bytes say where it ends, unless
+                        // what is left over is too short for a block.
+                        let ends =
+                            version != ArchiveVersion::Rar20 || at < record.end - 16 || len < 7;
+                        if !opens || at < parity || !ends {
+                            assert!(repaired.is_err(), "{context}");
+                            continue;
+                        }
+                        let repaired = repaired.expect(&context);
+                        assert!(repaired.data == original, "{context}");
+                        assert!(repaired.report.changed, "{context}");
+                        assert!(repaired.report.recovery_record_rebuilt, "{context}");
+                        assert!(!repaired.report.data_repaired, "{context}");
+                        dropped += 1;
+                    }
+                }
+            }
+            assert!(dropped > 0, "{version:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_inserted_into_records_rar_wrote_are_dropped() {
+        for original in [
+            &include_bytes!("../tests/fixtures/rar15_40/rar250_protect_head_rr1.rar")[..],
+            include_bytes!("../tests/fixtures/rar15_40/rar250_protect_head_rr5.rar"),
+            include_bytes!("../tests/fixtures/rar15_40/rar300/with_recovery_rar300.rar"),
+        ] {
+            let record = legacy_record(original);
+            let mut dropped = 0;
+            for len in 1..40 {
+                let damaged = insert(original, record.end - 100, &noise(len, 9));
+                // What is pushed out of the record can keep it from opening.
+                if ArchiveReader::read(&damaged).is_err() {
+                    assert!(repair_every_way(&damaged, None).is_err());
+                    continue;
+                }
+                dropped += 1;
+                let repaired = repair_every_way(&damaged, None).unwrap();
+                assert!(repaired.data == original, "{len} bytes");
+                assert!(repaired.report.recovery_record_rebuilt);
+            }
+            assert!(dropped > 0);
+        }
+    }
+
+    fn legacy_record(archive: &[u8]) -> std::ops::Range<usize> {
+        let parsed = crate::rar15_40::Archive::parse(archive).unwrap();
+        let record = match parsed.protect_records().next() {
+            Some(protect) => protect.data_range.clone(),
+            None => {
+                let mut subs = parsed.new_subs();
+                let record = subs.find(|sub| sub.file.name == b"RR").unwrap();
+                record.file.packed_range.clone()
+            }
+        };
+        record
+    }
+
+    #[test]
+    fn a_legacy_archive_with_damaged_data_and_a_displaced_record_is_repaired() {
+        let original = recoverable_noise(ArchiveVersion::Rar40, 5, None);
+        let record = legacy_record(&original);
+        let mut damaged = insert(&original, record.end - 100, &[0xa5; 1]);
+        damaged[5000] ^= 1;
+        let repaired = repair_every_way(&damaged, None).unwrap();
+        assert!(repaired.data == original);
+        assert!(repaired.report.data_repaired && repaired.report.recovery_record_rebuilt);
+    }
+
+    #[test]
+    fn a_displaced_record_whose_end_is_lost_is_refused() {
+        for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+            let original = recoverable_noise(version, 3, None);
+            let end = original.len()
+                - if version == ArchiveVersion::Rar50 {
+                    8
+                } else {
+                    7
+                };
+            let mut damaged = insert(&original[..end], end - 200, &[0xa5; 100]);
+            damaged.truncate(end + 40);
+            assert!(ArchiveReader::read(&damaged).is_ok(), "{version:?}");
+            let error = repair_every_way(&damaged, None).unwrap_err();
+            assert_eq!(
+                error,
+                Error::InvalidHeader(crate::resync::RECORD_BOUNDS_LOST)
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_inserted_before_a_rar5_recovery_record_never_pass_for_a_repair() {
+        let _cap = crate::parallel::ThreadCap::set(Some(1));
+        for seed in 1..20 {
+            let original = recoverable_noise(ArchiveVersion::Rar50, seed, None);
+            let (record, _) = record_chunks(&original);
+            // The data's end, which the record can restore, and its own header.
+            for at in [record.start - 300, record.start - 20, record.start - 2] {
+                for len in [1, 2, 16] {
+                    let damaged = insert(&original, at, &noise(len, seed + 100));
+                    let Ok(repaired) = repair_every_way(&damaged, None) else {
+                        continue;
+                    };
+                    let archive = ArchiveReader::read(&repaired.data).unwrap();
+                    let cut = archive.truncation();
+                    assert!(
+                        cut.is_none_or(|cut| cut.members_complete),
+                        "seed {seed}, {len} bytes at {at}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_archives_record_is_not_taken_for_a_destroyed_one() {
+        let _cap = crate::parallel::ThreadCap::set(Some(1));
+        for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+            let mut builder = Builder::new(version)
+                .store(true)
+                .recovery_percent(Some(100));
+            let inner = include_bytes!("../tests/fixtures/rar50/with_recovery.rar");
+            builder
+                .add_bytes(b"inner.rar".to_vec(), inner.to_vec(), None, None)
+                .unwrap();
+            let original = builder.to_bytes().unwrap();
+            let record = match version {
+                ArchiveVersion::Rar50 => record_chunks(&original).0,
+                _ => legacy_record(&original),
+            };
+            for at in record.clone().step_by(97) {
+                for len in [1, 2, 600] {
+                    let damaged = insert(&original, at, &noise(len, at as u32));
+                    if let Ok(repaired) = repair_every_way(&damaged, None) {
+                        assert!(
+                            repaired.data == original,
+                            "{version:?}, {len} bytes at {at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_archive_with_a_damaged_record_and_a_cut_end_is_still_repaired() {
+        let original = recoverable_noise(ArchiveVersion::Rar40, 3, None);
+        let record = legacy_record(&original);
+        for cut in 1..=7 {
+            let mut damaged = original[..original.len() - cut].to_vec();
+            damaged[record.end - 300] ^= 1;
+            let mut expected = damaged.clone();
+            damaged[500] ^= 1;
+            expected[500] = original[500];
+            // Two bytes of an end block could be anything.
+            let drops_end = matches!(cut, 5 | 6);
+            if drops_end {
+                expected = original[..record.end].to_vec();
+            }
+            let repaired = repair_every_way(&damaged, None).unwrap();
+            assert!(repaired.data == expected, "cut {cut}");
+            assert!(repaired.report.data_repaired);
+            assert_eq!(repaired.report.recovery_record_rebuilt, drops_end);
+        }
+    }
+
+    #[test]
+    fn a_legacy_record_repeating_its_last_bytes_is_repaired_or_refused() {
+        let original = recoverable_noise(ArchiveVersion::Rar20, 3, None);
+        let end = legacy_record(&original).end;
+        assert_eq!(end, original.len());
+        // The first of them make the record read as it should.
+        for len in 1..12 {
+            let mut bytes = noise(len, 77);
+            bytes[0] = original[end - 1];
+            let damaged = insert(&original, end - 1, &bytes);
+            let Ok(repaired) = repair_every_way(&damaged, None) else {
+                assert!(len >= 7, "{len}");
+                continue;
+            };
+            assert!(repaired.data == original, "{len}");
+        }
+    }
+
+    #[test]
+    fn zeros_inserted_into_a_legacy_record_of_zeros_are_dropped() {
+        for version in [ArchiveVersion::Rar20, ArchiveVersion::Rar40] {
+            let mut builder = Builder::new(version).store(true).recovery_percent(Some(20));
+            builder
+                .add_bytes(b"file".to_vec(), vec![0; 30_000], None, None)
+                .unwrap();
+            let original = builder.to_bytes().unwrap();
+            let record = legacy_record(&original);
+            for len in 1..7 {
+                let damaged = insert(&original, record.end - 400, &vec![0; len]);
+                let repaired = repair_every_way(&damaged, None).unwrap();
+                assert!(repaired.data == original, "{version:?}, {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_displaced_record_behind_a_self_extracting_module_is_repaired() {
+        let module = b"MZ, a self-extracting module";
+        for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+            let original = [module, &recoverable_noise(version, 3, None)[..]].concat();
+            let damaged = insert(&original, original.len() - 200, &[0xa5; 1]);
+            assert!(ArchiveReader::read(&damaged).is_ok(), "{version:?}");
+            let repaired = repair_every_way(&damaged, None).unwrap();
+            assert!(repaired.data == original, "{version:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_missing_from_a_rar5_recovery_record_are_put_back() {
+        let _cap = crate::parallel::ThreadCap::set(Some(1));
+        let original = recoverable_noise(ArchiveVersion::Rar50, 3, None);
+        let (record, chunk) = record_chunks(&original);
+        for at in [record.start, record.start + chunk + 300, record.end - 200] {
+            for len in [1, 7, 100] {
+                let damaged = [&original[..at], &original[at + len..]].concat();
+                let repaired = repair_every_way(&damaged, None).unwrap();
+                assert!(repaired.data == original, "{len} bytes at {at}");
+            }
         }
     }
 
