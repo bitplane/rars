@@ -4816,6 +4816,33 @@ fn opens_rar50_archive_whose_password_check_is_all_zeroes() {
     );
 }
 
+/// The value has a checksum of its own, which tells damage from a wrong password.
+#[test]
+#[cfg(all(feature = "encryption", feature = "write"))]
+fn opens_a_rar50_member_whose_password_check_is_damaged() {
+    let mut builder =
+        rars::Builder::new(rars::ArchiveVersion::Rar50).password(Some(b"secret".to_vec()));
+    builder
+        .add_bytes(b"s.txt".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    let mut data = builder.to_bytes().unwrap();
+    let archive = Archive::parse(&data).unwrap();
+    let file = archive.files().next().unwrap();
+    let check = file.encryption.as_ref().unwrap().check_value.unwrap();
+    let header = file.block.offset..file.block.data_range.start;
+    let at = data.windows(12).position(|bytes| bytes == check).unwrap();
+    data[at] ^= 1;
+    let crc = crc32(&data[header.start + 4..header.end]);
+    data[header.start..header.start + 4].copy_from_slice(&crc.to_le_bytes());
+
+    let extract = |password: &[u8]| {
+        Archive::parse_with_password(&data, Some(password))
+            .and_then(|archive| collect_extract_with_password(&archive, Some(password)))
+    };
+    assert_eq!(extract(b"secret").unwrap()[0].data, b"payload");
+    assert!(extract(b"wrongpw").is_err());
+}
+
 /// A stored, header-encrypted, split member reaches a verification path of its
 /// own, which applies the encrypted-checksum transform only to a file whose
 /// crypt record sets the tweaked checksum flag. Compressed volume sets verify

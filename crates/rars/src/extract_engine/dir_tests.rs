@@ -986,7 +986,7 @@ fn a_name_with_a_character_the_file_system_refuses_fails_as_its_own_member() {
         capped(threads, || {
             let root = crate::scratch::case("dir-extraction-refused-character");
             let mut outputs = outputs(&root, mode(OverwritePolicy::Never));
-            outputs.fail_refused_names_alone();
+            outputs.fail_refused_alone();
             write(&mut outputs, &file("first"), b"first");
             write(&mut outputs, &file("dir|/refused"), b"refused");
             write(&mut outputs, &file("last"), b"last");
@@ -1010,10 +1010,33 @@ fn a_name_with_a_character_the_file_system_refuses_fails_as_its_own_member() {
 fn a_member_refused_by_name_and_broken_too_keeps_nothing() {
     let root = crate::scratch::case("dir-extraction-refused-and-broken");
     let mut outputs = outputs(&root, mode(OverwritePolicy::Never));
-    outputs.fail_refused_names_alone();
+    outputs.fail_refused_alone();
     write(&mut outputs, &file(&"n".repeat(300)), b"refused");
     outputs.settle(Settled::KeptBroken).unwrap();
     open_and_write(&mut outputs, &file("last"), b"last");
     outputs.finish(Ok(())).unwrap();
     assert_eq!(listing(&root), ["last"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_the_file_system_refuses_fails_as_its_own_member() {
+    let root = crate::scratch::case("dir-extraction-refused-symlink");
+    let mut outputs = outputs(&root, mode(OverwritePolicy::Never));
+    outputs.fail_refused_alone();
+    open_and_write(&mut outputs, &file("first"), b"first");
+    let link = ExtractedLink::Symlink {
+        target: b"first",
+        directory: false,
+    };
+    crate::output_links::NO_SYMLINKS.set(true);
+    let refused = outputs.link(&file("link"), link);
+    crate::output_links::NO_SYMLINKS.set(false);
+    let error = refused.unwrap_err();
+    assert_eq!(error.entry_context().unwrap().0, b"link");
+    assert_eq!(error.kind(), crate::ErrorKind::Io);
+    assert!(!error.ends_extraction(), "{error}");
+    open_and_write(&mut outputs, &file("last"), b"last");
+    outputs.finish(Ok(())).unwrap();
+    assert_eq!(listing(&root), ["first", "last"]);
 }

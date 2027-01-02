@@ -84,6 +84,17 @@ function linkSymlink(source, target) {
   else fsSync.symlinkSync(fsSync.readlinkSync(source), target);
 }
 
+// Marks the error of a symlink the file system refuses, which the engine can go on past.
+function makeSymlink(to, file, type) {
+  try {
+    require("node:fs").symlinkSync(to, file, type);
+  } catch (error) {
+    // EISDIR is what Node reports for a Windows drive without symlinks.
+    error.refusedSymlink = ["EPERM", "ENOTSUP", "ENOSYS", "EISDIR"].includes(error.code);
+    throw error;
+  }
+}
+
 // The same for every name of one file, or undefined when nothing has the name.
 function identify(file) {
   const fsSync = require("node:fs");
@@ -250,7 +261,7 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
     // A junction is a directory link; elsewhere than Windows it is made as a symlink.
     const type = process.platform === "win32" ? (kind === "junction" ? "junction" : directory ? "dir" : "file")
       : undefined;
-    const placed = place(target, (file) => fsSync.symlinkSync(to.split("/").join(path.sep), file, type));
+    const placed = place(target, (file) => makeSymlink(to.split("/").join(path.sep), file, type));
     if (type === "junction") {
       junctions.set(placed.toLowerCase(), { given: to, absolute: fsSync.readlinkSync(placed) });
     }

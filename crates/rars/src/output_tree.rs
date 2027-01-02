@@ -106,6 +106,13 @@ pub(crate) fn refuses_name(error: &std::io::Error) -> bool {
     false
 }
 
+/// Whether making a symlink failed as the file system has none, or Windows denies them.
+pub(crate) fn refuses_symlinks(error: &std::io::Error) -> bool {
+    // `EPERM` on Unix, `ERROR_INVALID_FUNCTION` and `ERROR_PRIVILEGE_NOT_HELD` on Windows.
+    error.kind() == std::io::ErrorKind::Unsupported
+        || matches!(error.raw_os_error(), Some(1 | 1314))
+}
+
 /// Whether every file system takes `name`, so it needs no trying out.
 pub(crate) fn is_plain_name(name: &OsStr) -> bool {
     // eCryptfs has the shortest limit, 143 bytes.

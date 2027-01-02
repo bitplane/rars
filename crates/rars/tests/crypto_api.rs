@@ -20,24 +20,27 @@ fn key_equality_checks_every_byte_and_debug_keeps_material_private() {
 }
 
 #[test]
-fn password_check_rejects_each_corrupted_byte_and_retains_old_zero_record_policy() {
+fn password_check_refuses_a_password_only_by_an_intact_record() {
     let keys = rar50::Rar50Keys::derive(b"secret", [7; 16], 0).unwrap();
+    let wrong = rar50::Rar50Keys::derive(b"wrong", [7; 16], 0).unwrap();
     let record = keys.password_check_record();
     assert_eq!(keys.check_password(&record), Ok(()));
     assert_ne!(record[..8], [0; 8]);
+    let error = wrong.check_password(&record).unwrap_err();
+    assert_eq!(error, rar50::Error::BadPassword);
+    assert_eq!(
+        error.to_string(),
+        "wrong password or corrupt encrypted data"
+    );
     for index in 0..12 {
-        let mut changed = record;
-        changed[index] ^= 1;
-        let error = keys.check_password(&changed).unwrap_err();
-        assert_eq!(error, rar50::Error::BadPassword);
-        assert_eq!(
-            error.to_string(),
-            "wrong password or corrupt encrypted data"
-        );
+        let mut damaged = record;
+        damaged[index] ^= 1;
+        assert_eq!(keys.check_password(&damaged), Ok(()));
+        assert_eq!(wrong.check_password(&damaged), Ok(()));
     }
     let mut absent = [0; 12];
     absent[8..].fill(0xa5);
-    assert_eq!(keys.check_password(&absent), Ok(()));
+    assert_eq!(wrong.check_password(&absent), Ok(()));
 }
 
 #[test]

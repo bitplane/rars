@@ -45,9 +45,8 @@ impl Archive<'_> {
     ///
     /// Symbolic links and junctions are made as [`ExtractOptions::symlinks`]
     /// says. A hard link or file copy whose target was not extracted earlier
-    /// fails as its own member. On a file system without hard links, the target
-    /// is copied instead. Where the platform can't create a symbolic link, the
-    /// call fails.
+    /// fails as its own member, as does a symbolic link the file system refuses.
+    /// On a file system without hard links, the target is copied instead.
     ///
     /// A member that fails ends the call, leaving those before it in place,
     /// unless an [error handler](crate::ReadOptions::on_member_error) carries on

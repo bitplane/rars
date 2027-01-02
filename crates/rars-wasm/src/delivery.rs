@@ -75,16 +75,18 @@ fn hand_over(deliver: &js_sys::Function, entry: &JsValue, bytes: &JsValue) -> Re
     let Err(thrown) = deliver.call2(&JsValue::NULL, entry, bytes) else {
         return Ok(());
     };
-    let code = js_sys::Reflect::get(&thrown, &"code".into()).ok();
-    match code.and_then(|code| code.as_string()).as_deref() {
-        // Something wrong with this member, where the next may do. The last three are a file
-        // system refusing its name, as `Error::ends_extraction` has it.
-        Some("INVALID_ARCHIVE" | "UNSAFE_ENTRY_NAME" | "ENAMETOOLONG" | "EILSEQ" | "EINVAL") => {
-            callbacks::keep(thrown);
-            Err(Error::InvalidArgument("the output was refused"))
-        }
-        _ => Err(callbacks::raise(thrown)),
+    let field = |name: &str| js_sys::Reflect::get(&thrown, &name.into()).unwrap_or_default();
+    // Something wrong with this member, where the next may do. The last three codes are a file
+    // system refusing its name, as `Error::ends_extraction` has it.
+    let refused = matches!(
+        field("code").as_string().as_deref(),
+        Some("INVALID_ARCHIVE" | "UNSAFE_ENTRY_NAME" | "ENAMETOOLONG" | "EILSEQ" | "EINVAL")
+    ) || field("refusedSymlink").is_truthy();
+    if !refused {
+        return Err(callbacks::raise(thrown));
     }
+    callbacks::keep(thrown);
+    Err(Error::InvalidArgument("the output was refused"))
 }
 
 /// Hands each member on to the worker, which writes it.

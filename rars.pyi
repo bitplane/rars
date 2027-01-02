@@ -604,7 +604,7 @@ class RarFile:
         by any file opened in place that never verified and could not be removed.
         Removing them removes everything the call wrote.
         `on_member_error` works as in `testrar`, and no output of a failed member is kept.
-        It is also given a member whose name the file system refuses, as one that is too long.
+        It is also given a member whose name or symbolic link the file system refuses.
         `keep_broken=True`, with `salvage=True`, keeps it under its own name, holding what
         was delivered for it, unless it failed on its password.
         `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.

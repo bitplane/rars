@@ -326,6 +326,10 @@ impl FlatNames {
 
 #[cfg(unix)]
 pub fn create_symlink(target: &Path, link: &Path, _directory: bool) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::output_links::NO_SYMLINKS.get() {
+        return Err(std::io::Error::from_raw_os_error(1));
+    }
     std::os::unix::fs::symlink(target, link)
 }
 

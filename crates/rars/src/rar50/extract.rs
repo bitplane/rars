@@ -186,7 +186,13 @@ impl FileHeader {
         control.check()?;
         let (reader, keys) =
             self.packed_reader_with_allowance(archive, password, key_cache, allowance)?;
-        let mut reader = control.reader(reader);
+        // One byte past a stored member's size shows that its sizes differ.
+        let needed = if self.is_stored() {
+            self.unpacked_size.saturating_add(1)
+        } else {
+            u64::MAX
+        };
+        let mut reader = control.reader(reader.take(needed));
         packed.clear();
         packed.read_to_end(&mut reader)?;
         Ok((packed, keys))
@@ -529,7 +535,7 @@ impl FileHeader {
         };
         let mut session = DecoderSession::with_allowance(
             options.password,
-            options.rar50_buffered_decode_limit.unwrap_or(u64::MAX),
+            rar50_buffered_decode_limit(options),
             allowance,
         );
         session.decoder.read_control = budget.control.clone();
@@ -1117,7 +1123,7 @@ impl member_batches::Family for Archive {
             // Its writer has to be open while it streams.
             Plan::Inline
         } else {
-            Plan::Batch(file.unpacked_size)
+            Plan::Batch(file.buffered_size())
         }
     }
 
@@ -1738,7 +1744,12 @@ impl<'a> DecoderSession<'a> {
 
 impl FileHeader {
     fn should_stream_decode(&self, buffered_decode_limit: u64) -> bool {
-        self.unpacked_size > buffered_decode_limit
+        self.buffered_size() > buffered_decode_limit
+    }
+
+    /// The larger of the output and the packed data, as a buffered decode holds both.
+    fn buffered_size(&self) -> u64 {
+        self.unpacked_size.max(self.packed_size())
     }
 
     /// Roughly what streaming this member holds: its window, no larger than
@@ -2394,6 +2405,30 @@ mod tests {
             .unwrap();
         assert_eq!(seen, [(b"dir".to_vec(), true), (b"file".to_vec(), false)]);
         assert_eq!(&*output.borrow(), b"payload");
+    }
+
+    #[test]
+    fn packed_data_larger_than_the_output_is_what_a_buffered_decode_costs() {
+        let archive = archive_with_blocks(Vec::new(), Vec::new());
+        let run = member_batches::Run {
+            options: crate::ArchiveReadOptions::new(),
+            publication: Default::default(),
+            allowance: Allowance::default(),
+            capacity: BUFFERED_DECODE_LIMIT,
+            verification: false,
+            links: LinkMode::Skip,
+            on_workers: false,
+            spares: Default::default(),
+        };
+        let mut file = plain_file(b"padded", b"output", None);
+        for (packed, plan) in [
+            (1, Plan::Batch(6)),
+            (BUFFERED_DECODE_LIMIT, Plan::Batch(BUFFERED_DECODE_LIMIT)),
+            (BUFFERED_DECODE_LIMIT + 1, Plan::Inline),
+        ] {
+            file.block.data_size = Some(packed);
+            assert_eq!(member_batches::Family::plan(&archive, &file, &run), plan);
+        }
     }
 
     #[test]

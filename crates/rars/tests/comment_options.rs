@@ -386,6 +386,47 @@ fn modern_comments_apply_dictionary_and_buffering_policy() {
 }
 
 #[test]
+fn packed_data_past_the_end_of_a_modern_comment_is_not_held() {
+    let comment = b"repeatable text\n".repeat(100);
+    for store in [false, true] {
+        for password in [None, Some(b"secret".to_vec())] {
+            if password.is_some() && !cfg!(feature = "encryption") {
+                continue;
+            }
+            let mut builder = Builder::new(ArchiveVersion::Rar50)
+                .store(store)
+                .password(password.clone());
+            builder
+                .add_bytes(b"CMT".to_vec(), comment.clone(), None, None)
+                .unwrap();
+            let mut bytes = builder.to_bytes().unwrap();
+            let end = bytes.len() + (17 << 20);
+            bytes.resize(end, 0);
+            let mut archive = ArchiveReader::read_owned(bytes).unwrap();
+            let ParsedFile::Rar50Plus(raw) = &mut archive else {
+                unreachable!()
+            };
+            for block in &mut raw.blocks {
+                if let rars::rar50::Block::File(file) = block {
+                    let range = &mut file.block.data_range;
+                    range.end = end - (end - range.start) % 16;
+                    file.block.data_size = Some(range.len() as u64);
+                    *block = rars::rar50::Block::Service(file.clone());
+                }
+            }
+            let options = ArchiveReadOptions::with_optional_password(password.as_deref())
+                .with_max_reader_workspace_bytes(8 << 20);
+            let read = archive.comment_with_options(options);
+            if store && password.is_none() {
+                assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidArchive);
+            } else {
+                assert_eq!(read.unwrap(), Some(comment.clone()));
+            }
+        }
+    }
+}
+
+#[test]
 fn unknown_size_modern_comments_reject_limits_before_decoding() {
     let mut archive = ArchiveReader::read_owned(bytes(
         ArchiveVersion::Rar50,

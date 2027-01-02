@@ -95,7 +95,7 @@ export class RarArchive {
    * `volumes` gives the set's later parts as they arrive, as for `test()`.
    *
    * `onMemberError` carries on past members that fail and writes none of their output. It is
-   * also given a member whose name the file system refuses, as one that is too long.
+   * also given a member whose name or symbolic link the file system refuses.
    * `keepBroken`, on an archive opened with `salvage` and with `onMemberError`, keeps each
    * failed member's file under its own name, holding what was delivered for it, unless it
    * failed on its password.

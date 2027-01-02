@@ -536,9 +536,9 @@ fn contained_target(
     // `./C:/x` loses its `./` below. Refused on every platform, as `C:/x` is: the
     // wasm build doesn't see a drive in it, wherever the link is then made.
     let on_a_drive = match steps.first() {
-        None => return Ok(None),
+        None if target.as_os_str().is_empty() => return Ok(None),
         Some(Step::Down(name)) => starts_with_drive(name.as_encoded_bytes()),
-        Some(Step::Up) => false,
+        None | Some(Step::Up) => false,
     };
     if on_a_drive {
         return Ok(None);
@@ -559,6 +559,10 @@ fn contained_target(
     };
     if !stays_inside(tree, root, start, &steps)? {
         return Ok(None);
+    }
+    // Nothing but `.` steps leads to the directory the link is in.
+    if steps.is_empty() {
+        return Ok(Some(PathBuf::from(".")));
     }
     Ok(Some(
         steps
@@ -711,15 +715,16 @@ pub fn create_link_output(
         return Ok((out_path, MadeLink::HardLink));
     }
     prepare_link_destination(&out_path, overwrite)?;
+    let symlink = |out_path: &Path, directory| {
+        create_symlink(target, out_path, directory)
+            .map(|()| MadeLink::Symlink)
+            .map_err(Error::making_symlink)
+    };
     // Each refuses an existing destination, so `Rename` can claim a free name.
     let create = |out_path: &Path| match link {
         ExtractedLink::Symlink { directory, .. }
-        | ExtractedLink::WindowsSymlink { directory, .. } => {
-            create_symlink(target, out_path, directory).map(|()| MadeLink::Symlink)
-        }
-        ExtractedLink::Junction { .. } => {
-            create_symlink(target, out_path, true).map(|()| MadeLink::Symlink)
-        }
+        | ExtractedLink::WindowsSymlink { directory, .. } => symlink(out_path, directory),
+        ExtractedLink::Junction { .. } => symlink(out_path, true),
         ExtractedLink::HardLink { .. } => {
             hard_link_or_copy(source.expect("source checked above"), out_path)
         }
@@ -775,6 +780,8 @@ fn hard_link_or_copy(source: &Path, out_path: &Path) -> std::io::Result<MadeLink
 thread_local! {
     /// Makes every hard link on this thread fail, as on a file system without them.
     pub(crate) static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes every symlink on this thread fail, as on FAT and exFAT.
+    pub(crate) static NO_SYMLINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether two paths name one directory entry, which two hard links to one file
@@ -957,8 +964,11 @@ mod tests {
         );
         // Dropping `.` must not hide a climb out of the root.
         assert_eq!(check(&root, "a/sym", b"./../.././outside"), None);
-        // Nothing left to point at.
-        assert_eq!(check(&root, "a/sym", b"./."), None);
+        for target in [b".".as_slice(), b"./", b"./."] {
+            assert_eq!(check(&root, "a/sym", target), Some(PathBuf::from(".")));
+            assert_eq!(check(&root, "../sym", target), None);
+        }
+        assert_eq!(check(&root, "a/sym", b""), None);
     }
 
     #[test]
