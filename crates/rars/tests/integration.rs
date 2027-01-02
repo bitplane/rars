@@ -77,6 +77,7 @@ mod rar50_checksum_choice;
 mod rar50_encrypted_volumes;
 mod rar50_fixtures;
 mod rar50_golden;
+mod rar50_header_flags;
 mod rar50_large_member_filters;
 mod rar50_ledger_auto_threads;
 mod rar50_memory_ceiling;

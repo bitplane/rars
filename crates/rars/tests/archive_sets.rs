@@ -409,7 +409,7 @@ fn a_last_volume_whose_member_goes_on_is_listed_once() {
     let mut damaged = set.volumes[0].clone();
     // The end block: CRC32, size, type, flags, and whether another volume follows.
     let end = damaged.len() - 8;
-    assert_eq!(damaged[end + 4..], [3, 5, 0, 1]);
+    assert_eq!(damaged[end + 4..], [3, 5, 4, 1]);
     damaged[end + 7] = 0;
     let crc = rars::crc32::crc32(&damaged[end + 4..]);
     damaged[end..end + 4].copy_from_slice(&crc.to_le_bytes());
@@ -1489,7 +1489,7 @@ fn starting_here_leaves_out_what_began_before_even_in_a_volume_numbered_as_the_f
     assert_eq!(cut.len(), 1, "the last volume starts inside a member");
     let mut volume = set.volumes[last].clone();
     // The main header: a checksum, its size, its type and flags, the archive's flags, its number.
-    assert_eq!(volume[13..17], [1, 0, 3, last as u8]);
+    assert_eq!(volume[13..17], [1, 4, 3, last as u8]);
     volume[16] = 0;
     let end = 13 + usize::from(volume[12]);
     let crc = rars::crc32::crc32(&volume[12..end]);

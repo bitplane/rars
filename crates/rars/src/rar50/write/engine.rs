@@ -37,7 +37,8 @@ use super::{encrypt_reader_to, ArchiveEntry, CopiedPayload};
 use crate::crypto::rar50::Rar50Keys;
 use crate::detect::RAR50_SIGNATURE;
 use crate::rar50::{
-    FHEXTRA_SUBDATA, HEAD_FILE, HEAD_SERVICE, HFL_DATA, HFL_EXTRA, MHFL_RECOVERY, MHFL_SOLID,
+    FHEXTRA_SUBDATA, HEAD_FILE, HEAD_SERVICE, HFL_DATA, HFL_EXTRA, HFL_SKIP_IF_UNKNOWN,
+    MHFL_RECOVERY, MHFL_SOLID,
 };
 #[cfg(feature = "recovery")]
 use crate::recovery::rar5::{
@@ -50,6 +51,8 @@ use crate::write_progress::{check_cancelled, CancellableIo, ProgressReporter, Wo
 use crate::write_stream::{patch_header, CallerOutput, CancellableOutput};
 use crate::{Error, Result, WriterResources};
 use std::io::{Read, Seek, SeekFrom, Write};
+
+const DERIVED_SERVICE_FLAGS: u64 = HFL_EXTRA | HFL_DATA | HFL_SKIP_IF_UNKNOWN;
 
 pub(super) struct EnginePlan<'a> {
     pub(super) compress: CompressPlan,
@@ -843,7 +846,7 @@ fn emit_archive<'a>(
             Some(repeated_header_image(
                 &prepared,
                 HEAD_SERVICE,
-                HFL_EXTRA | HFL_DATA,
+                DERIVED_SERVICE_FLAGS,
                 Some(data_len),
                 &specific,
                 &extra,
@@ -1213,7 +1216,7 @@ fn quick_open_header(
         quick_open_header_parts(records_len, records_crc, cipher, resources)?;
     prepared_header_image(
         HEAD_SERVICE,
-        HFL_EXTRA | HFL_DATA,
+        DERIVED_SERVICE_FLAGS,
         Some(data_len),
         &specific,
         &extra,
@@ -2448,7 +2451,7 @@ fn recovery_header(
     let specific = stored_file_specific(b"RR", payload_len, payload_crc32, 0, None, 0, resources)?;
     block_header_image(
         HEAD_SERVICE,
-        HFL_EXTRA | HFL_DATA,
+        DERIVED_SERVICE_FLAGS,
         Some(payload_len),
         &specific,
         &extra,
@@ -6527,8 +6530,6 @@ mod stored_pipe_tests {
     #[test]
     fn stored_pipe_archives_match_fingerprints_captured_from_master() {
         let entries = entries();
-        // Captured when every member carried a BLAKE2sp hash, which is what
-        // asking for one still writes, byte for byte.
         let plain = hashed();
         let mut quick_open = plain;
         quick_open.quick_open = true;
@@ -6591,14 +6592,14 @@ mod stored_pipe_tests {
             ));
         }
         let expected = [
-            ("crc32_only", "2570163:2604a0bcc418313c"),
-            ("one", "2500145:718f7bc54bd6ea31"),
-            ("empty", "139:08ef316de9f9304e"),
-            ("several", "2570271:67ae5c72d12b334a"),
-            ("quick_open", "2570528:68d6b96286c1a16f"),
-            ("recovery", "2715547:52c9c58dca870825"),
-            ("encrypted", "2570418:00d4a5e5440bc4f3"),
-            ("encrypted_headers", "2570606:35db01e5d77ff444"),
+            ("crc32_only", "2570163:121368dbe4a98fa8"),
+            ("one", "2500145:e642552c206f5561"),
+            ("empty", "139:533861f19b0ed6fd"),
+            ("several", "2570271:7f92234d86dcf898"),
+            ("quick_open", "2570528:fc8343b3c3032f53"),
+            ("recovery", "2715547:24ef3a55c3f515f3"),
+            ("encrypted", "2570418:08be9c94c713f424"),
+            ("encrypted_headers", "2570606:6e7277e4fb2b2cf6"),
         ];
         let actual: Vec<_> = cases
             .iter()
@@ -6670,11 +6671,11 @@ mod stored_pipe_tests {
             .map(|(name, bytes)| (name, crate::write_stream::fingerprint([&bytes[..]])))
             .collect();
         let expected = [
-            ("crc32_only", "2570163:43c47cb6"),
-            ("one", "2500145:256da97f"),
-            ("several", "2570271:59d76a26"),
-            ("quick_open", "2570528:be46a1ac"),
-            ("recovery", "2715547:e81aa243"),
+            ("crc32_only", "2570163:e174a0fe"),
+            ("one", "2500145:343ebf1e"),
+            ("several", "2570271:30adb53a"),
+            ("quick_open", "2570528:abcb174e"),
+            ("recovery", "2715547:cb40de5a"),
         ];
         crate::write_stream::assert_fingerprints(&cases, &expected);
     }
@@ -6724,10 +6725,10 @@ mod stored_pipe_tests {
             ),
         ];
         let expected = [
-            ("seekable", "2570606:9045e838"),
+            ("seekable", "2570606:4fbd05a3"),
             (
                 "volumes",
-                "1000000:d71e16fd 1000000:848ac696 571274:611e64c2",
+                "1000000:71f75cb1 1000000:99ca153b 571274:048c325e",
             ),
         ];
         crate::write_stream::assert_fingerprints(&cases, &expected);
