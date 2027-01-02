@@ -11,7 +11,7 @@ updates:
         patterns:
           - "*"
 
-  # Cargo dependency updates, monthly, in one PR for every workspace here.
+  # Cargo dependency updates, weekly, in one PR for every workspace here.
   # Major bumps get their own PRs.
   - package-ecosystem: "cargo"
     directories:
@@ -20,7 +20,7 @@ updates:
       - "/scripts/coverage-tools"
       - "/scripts/reader-consumer"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     # By default only the crates in the manifests are updated.
     allow:
       - dependency-type: "all"
@@ -32,3 +32,15 @@ updates:
         update-types:
           - "minor"
           - "patch"
+
+  # Python packages for development and tests, in one PR.
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    allow:
+      - dependency-type: "all"
+    groups:
+      python:
+        patterns:
+          - "*"
