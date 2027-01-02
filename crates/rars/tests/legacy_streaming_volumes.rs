@@ -4,8 +4,12 @@ use crate::family_writers::rar15_40::{write_stored_volumes_to, StreamingEntry, W
 #[cfg(feature = "encryption")]
 use crate::golden;
 #[cfg(feature = "encryption")]
+use crate::reading;
+#[cfg(feature = "encryption")]
 use crate::sinks;
 use rars::rar15_40::{CollectedVolumes, EntrySource};
+#[cfg(feature = "encryption")]
+use rars::{Archive, ReadOptions};
 use rars::{ArchiveVersion, FeatureSet, WriterResources};
 #[cfg(feature = "encryption")]
 use sinks::SyncCapture;
@@ -89,21 +93,14 @@ fn stored_volumes_match_the_golden_fingerprints() {
 
 #[cfg(feature = "encryption")]
 fn extract(volumes: &[Vec<u8>], password: &[u8]) -> Vec<u8> {
-    let archives: Vec<_> = volumes
-        .iter()
-        .map(|volume| rars::rar15_40::Archive::parse_with_password(volume, Some(password)).unwrap())
-        .collect();
+    let archive =
+        Archive::open_with_options(volumes, ReadOptions::new().password(password)).unwrap();
     let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    rars::rar15_40::extract_volumes_to(
-        &archives,
-        rars::ArchiveReadOptions::with_optional_password(Some(password)),
-        |_| Ok(Box::new(SyncCapture(out.clone()))),
-    )
-    .unwrap();
-    std::sync::Arc::try_unwrap(out)
-        .unwrap()
-        .into_inner()
-        .unwrap()
+    archive
+        .extract_to(reading::writers(|_| Ok(Box::new(SyncCapture(out.clone())))))
+        .unwrap();
+    let data = out.lock().unwrap().clone();
+    data
 }
 
 #[test]

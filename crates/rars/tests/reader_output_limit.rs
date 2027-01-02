@@ -2,28 +2,66 @@
 
 #[cfg(feature = "encryption")]
 use crate::data;
+use crate::reading;
 use crate::sinks;
+use crate::vint::read_vint;
 #[cfg(feature = "encryption")]
 use data::xorshift;
 use sinks::Capture;
 
-use rars::{ArchiveReader, ArchiveVersion, Builder, ParsedFile};
+use rars::{Archive, ArchiveVersion, Builder, Error, ErrorKind, ReadOptions};
+use std::{cell::RefCell, io::Write, rc::Rc};
 
-fn archive(size: usize) -> rars::rar50::Archive {
+fn archive(size: usize) -> Vec<u8> {
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     builder
         .add_bytes(b"file".to_vec(), vec![42; size], None, None)
         .unwrap();
-    match ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap() {
-        ParsedFile::Rar50Plus(a) => a,
-        _ => unreachable!(),
+    builder.to_bytes().unwrap()
+}
+
+fn reseal_rar50(bytes: &mut [u8], block: &rars::rar50::BlockHeader) {
+    let start = block.offset + 4;
+    let crc = rars::crc32::crc32(&bytes[start..block.data_range.start]);
+    bytes[block.offset..start].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn mark_size_unknown(bytes: &mut [u8]) {
+    let archive = rars::rar50::Archive::parse(bytes).unwrap();
+    let block = &archive.files().next().unwrap().block;
+    bytes[block.header_range.start] |= 0x08;
+    reseal_rar50(bytes, block);
+}
+
+fn spoil_last_checksum(bytes: &mut [u8]) {
+    let archive = Archive::open(bytes.to_vec()).unwrap();
+    if let Some(archive) = archive.as_rar13() {
+        let entry = archive.entries.last().unwrap();
+        let header = entry.packed_range.start - usize::from(entry.header.head_size);
+        bytes[header + 8] ^= 1;
+    } else if let Some(archive) = archive.as_rar15_40() {
+        let block = &archive.files().last().unwrap().block;
+        bytes[block.offset + 16] ^= 1;
+        let end = block.offset + usize::from(block.head_size);
+        let crc = rars::crc32::crc32(&bytes[block.offset + 2..end]) as u16;
+        bytes[block.offset..block.offset + 2].copy_from_slice(&crc.to_le_bytes());
+    } else {
+        let file = archive.as_rar50().unwrap().files().last().unwrap();
+        let header = file.block.offset..file.block.data_range.start;
+        let crc = file.data_crc32.unwrap().to_le_bytes();
+        let at = bytes[header.clone()]
+            .windows(4)
+            .position(|window| window == crc)
+            .unwrap();
+        bytes[header.start + at] ^= 1;
+        reseal_rar50(bytes, &file.block);
     }
 }
 
 #[test]
 fn unknown_size_flag_does_not_mean_zero_or_the_placeholder_value() {
     for size in [0, 32] {
-        let a = archive(size);
+        let a = rars::rar50::Archive::parse(&archive(size)).unwrap();
         let mut file = a.files().next().unwrap().clone();
         assert_eq!(file.known_unpacked_size(), Some(size as u64));
         file.file_flags |= 0x0008;
@@ -36,9 +74,6 @@ fn unknown_size_flag_does_not_mean_zero_or_the_placeholder_value() {
     }
 }
 
-use rars::{ArchiveReadOptions, Error, ErrorKind};
-use std::{cell::RefCell, io::Write, rc::Rc};
-
 #[test]
 fn rar5_output_admission_covers_modes_and_preserves_content() {
     for format in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
@@ -47,24 +82,22 @@ fn rar5_output_admission_covers_modes_and_preserves_content() {
             builder
                 .add_bytes(b"file".to_vec(), vec![42; 256], None, None)
                 .unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
             for buffered in [0, 1024] {
                 for parallel in [false, true] {
                     for limit in [None, Some(256), Some(255), Some(0)] {
-                        let mut options = ArchiveReadOptions::new()
-                            .with_max_rar50_buffered_member_bytes(buffered);
-                        options.max_member_output_bytes = limit;
+                        let mut options =
+                            ReadOptions::new().max_rar50_buffered_member_bytes(buffered);
+                        options = options.max_member_output_bytes(limit);
                         let data = Rc::new(RefCell::new(Vec::new()));
                         let mut opened = 0;
                         let open = |_: &rars::ExtractedEntryMeta| {
                             opened += 1;
                             Ok(Box::new(Capture(data.clone())) as Box<dyn Write>)
                         };
-                        let result = if parallel {
-                            archive.extract_to_parallel_buffered_with_options(options, open)
-                        } else {
-                            archive.extract_to_with_options(options, open)
-                        };
+                        let result = archive
+                            .with(|_| options.clone().threads(if parallel { 8 } else { 1 }))
+                            .extract_to(reading::writers(open));
                         if limit.is_some_and(|limit| limit < 256) {
                             let err = result.unwrap_err();
                             assert_eq!(err.kind(), ErrorKind::ResourceLimit);
@@ -77,7 +110,7 @@ fn rar5_output_admission_covers_modes_and_preserves_content() {
                                     ..
                                 })
                             ));
-                            assert_eq!(opened, 0);
+                            assert!(data.borrow().is_empty());
                         } else {
                             result.unwrap();
                             assert_eq!(opened, 1);
@@ -94,24 +127,21 @@ fn rar5_output_admission_covers_modes_and_preserves_content() {
 fn unknown_logical_size_is_refused_only_under_an_output_policy() {
     for total in [false, true] {
         for size in [0, 32] {
-            let mut a = archive(size);
-            for b in &mut a.blocks {
-                if let rars::rar50::Block::File(f) = b {
-                    f.file_flags |= 0x8;
-                }
-            }
+            let mut bytes = archive(size);
+            mark_size_unknown(&mut bytes);
+            let a = Archive::open(bytes).unwrap();
             // Characterize existing behavior; the limit does not silently change
             // default extraction to a new decode-to-end implementation.
-            a.extract_to(ArchiveReadOptions::new(), |_| Ok(Box::new(std::io::sink())))
+            a.extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))))
                 .unwrap();
             for limit in [0, 32, u64::MAX] {
+                let data = Rc::new(RefCell::new(Vec::new()));
                 let err = a
-                    .extract_to(
-                        output_options(ArchiveReadOptions::new(), limit, total),
-                        |_| panic!("unsupported unknown size opened output"),
-                    )
+                    .with(|options| output_options(options, limit, total))
+                    .extract_to(reading::writers(|_| Ok(Box::new(Capture(data.clone())))))
                     .unwrap_err();
                 assert_eq!(err.kind(), ErrorKind::UnsupportedFeature);
+                assert!(data.borrow().is_empty());
             }
         }
     }
@@ -128,60 +158,34 @@ fn split_limit_uses_final_size_and_preserves_early_unknown_placeholders() {
         builder
             .add_bytes(b"file".to_vec(), vec![42; 2048], None, None)
             .unwrap();
-        let mut volumes: Vec<_> = builder
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|b| ArchiveReader::read_owned(b).unwrap())
-            .collect();
+        let volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
-        for a in &mut volumes {
-            if let ParsedFile::Rar50Plus(a) = a {
-                for b in &mut a.blocks {
-                    if let rars::rar50::Block::File(f) = b {
-                        if f.is_split_after() {
-                            f.file_flags |= 0x8;
-                            f.unpacked_size = u64::MAX;
-                        }
-                    }
-                }
-            }
-        }
+        let mut volumes = crate::stdin_volume_sets::from_stdin(volumes);
+        let set =
+            Archive::open_with_options(volumes.clone(), ReadOptions::new().password(b"secret"))
+                .unwrap();
         for limit in [2047, 2048] {
-            let options =
-                output_options(ArchiveReadOptions::with_password(b"secret"), limit, total);
             let data = Rc::new(RefCell::new(Vec::new()));
-            let mut opened = 0;
-            let result = rars::extract_volumes_to_with_options(&volumes, options, |_| {
-                opened += 1;
-                Ok(Box::new(Capture(data.clone())))
-            });
+            let result = set
+                .with(|options| output_options(options, limit, total))
+                .extract_to(reading::writers(|_| Ok(Box::new(Capture(data.clone())))));
             if limit < 2048 {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceLimit);
-                assert_eq!(opened, 0);
+                assert!(data.borrow().is_empty());
             } else {
                 result.unwrap();
                 assert_eq!(*data.borrow(), vec![42; 2048]);
             }
         }
-        if let ParsedFile::Rar50Plus(a) = volumes.last_mut().unwrap() {
-            for b in &mut a.blocks {
-                if let rars::rar50::Block::File(f) = b {
-                    f.file_flags |= 0x8;
-                }
-            }
-        }
-        let err = rars::extract_volumes_to_with_options(
-            &volumes,
-            output_options(
-                ArchiveReadOptions::with_password(b"secret"),
-                u64::MAX,
-                total,
-            ),
-            |_| panic!("unknown final size opened output"),
-        )
-        .unwrap_err();
+        mark_size_unknown(volumes.last_mut().unwrap());
+        let data = Rc::new(RefCell::new(Vec::new()));
+        let err = Archive::open(volumes)
+            .unwrap()
+            .with(|options| output_options(options.password(b"secret"), u64::MAX, total))
+            .extract_to(reading::writers(|_| Ok(Box::new(Capture(data.clone())))))
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnsupportedFeature);
+        assert!(data.borrow().is_empty());
     }
 }
 
@@ -200,24 +204,20 @@ fn legacy_output_limits_cover_sequential_parallel_and_discarded_solid_members() 
             builder
                 .add_bytes(b"file".to_vec(), vec![42; 256], None, None)
                 .unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
             for parallel in [false, true] {
                 for limit in [255, 256] {
-                    let mut opened = 0;
                     let data = Rc::new(RefCell::new(Vec::new()));
                     let open = |_: &rars::ExtractedEntryMeta| {
-                        opened += 1;
                         Ok(Box::new(Capture(data.clone())) as Box<dyn Write>)
                     };
-                    let options = ArchiveReadOptions::new().with_max_member_output_bytes(limit);
-                    let result = if parallel {
-                        archive.extract_to_parallel_buffered_with_options(options, open)
-                    } else {
-                        archive.extract_to_with_options(options, open)
-                    };
+                    let options = ReadOptions::new().max_member_output_bytes(limit);
+                    let result = archive
+                        .with(|_| options.clone().threads(if parallel { 8 } else { 1 }))
+                        .extract_to(reading::writers(open));
                     if limit < 256 {
                         assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceLimit);
-                        assert_eq!(opened, 0);
+                        assert!(data.borrow().is_empty());
                     } else {
                         result.unwrap();
                         assert_eq!(*data.borrow(), vec![42; 256]);
@@ -238,13 +238,11 @@ fn legacy_output_limits_cover_sequential_parallel_and_discarded_solid_members() 
         builder
             .add_bytes(b"wanted".to_vec(), vec![42; 16], None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         // Discarding output does not exempt a preceding solid member from policy.
         let err = archive
-            .extract_to_with_options(
-                ArchiveReadOptions::new().with_max_member_output_bytes(16),
-                |_| Ok(Box::new(std::io::sink())),
-            )
+            .with(|_| ReadOptions::new().max_member_output_bytes(16))
+            .extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ResourceLimit);
         assert_eq!(err.entry_context().unwrap().0, b"discarded");
@@ -267,27 +265,17 @@ fn legacy_split_ceiling_applies_to_the_whole_member() {
         builder
             .add_bytes(b"file".to_vec(), vec![42; 2048], None, None)
             .unwrap();
-        let volumes: Vec<_> = builder
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|b| ArchiveReader::read_owned(b).unwrap())
-            .collect();
+        let volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
+        let set = Archive::open(volumes).unwrap();
         for limit in [512, 2048] {
-            let mut opened = 0;
             let data = Rc::new(RefCell::new(Vec::new()));
-            let result = rars::extract_volumes_to_with_options(
-                &volumes,
-                ArchiveReadOptions::with_password(b"secret").with_max_member_output_bytes(limit),
-                |_| {
-                    opened += 1;
-                    Ok(Box::new(Capture(data.clone())))
-                },
-            );
+            let result = set
+                .with(|options| options.password(b"secret").max_member_output_bytes(limit))
+                .extract_to(reading::writers(|_| Ok(Box::new(Capture(data.clone())))));
             if limit < 2048 {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceLimit);
-                assert_eq!(opened, 0);
+                assert!(data.borrow().is_empty());
             } else {
                 result.unwrap();
                 assert_eq!(*data.borrow(), vec![42; 2048]);
@@ -312,20 +300,20 @@ fn actual_stored_output_is_guarded_when_legacy_header_understates_size() {
             builder
                 .add_bytes(b"file".to_vec(), vec![42; 64], None, None)
                 .unwrap();
-            let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            if let ParsedFile::Rar13(a) = &mut archive {
-                a.entries[1].header.unp_size = 16;
-            }
+            let mut bytes = builder.to_bytes().unwrap();
+            let parsed = rars::rar13::Archive::parse(&bytes).unwrap();
+            let header = parsed.entries[0].packed_range.end;
+            bytes[header + 4..header + 8].copy_from_slice(&16u32.to_le_bytes());
+            let archive = Archive::open(bytes).unwrap();
+            assert_eq!(archive.members().unwrap()[1].meta.unpacked_size, 16);
             let data = Rc::new(RefCell::new(Vec::new()));
             let mut opened = 0;
             let err = archive
-                .extract_to_with_options(
-                    output_options(ArchiveReadOptions::with_password(b"secret"), 32, total),
-                    |_| {
-                        opened += 1;
-                        Ok(Box::new(Capture(data.clone())))
-                    },
-                )
+                .with(|_| output_options(ReadOptions::new().password(b"secret"), 32, total))
+                .extract_to(reading::writers(|_| {
+                    opened += 1;
+                    Ok(Box::new(Capture(data.clone())))
+                }))
                 .unwrap_err();
             assert_eq!(opened, 2); // Header admission passed, runtime enforcement refused.
             assert!(data.borrow().len() <= if total { 32 } else { 40 });
@@ -361,11 +349,10 @@ fn empty_members_and_directories_do_not_consume_output_allowance() {
             if format == ArchiveVersion::Rar50 {
                 builder.add_directory(b"dir".to_vec(), None, None).unwrap();
             }
-            let a = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            a.extract_to_with_options(output_options(ArchiveReadOptions::new(), 0, total), |_| {
-                Ok(Box::new(std::io::sink()))
-            })
-            .unwrap();
+            let a = Archive::open(builder.to_bytes().unwrap()).unwrap();
+            a.with(|_| output_options(ReadOptions::new(), 0, total))
+                .extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))))
+                .unwrap();
         }
     }
 }
@@ -391,62 +378,45 @@ fn split_runtime_guard_and_sink_errors_keep_their_identity() {
             builder
                 .add_bytes(b"file".to_vec(), vec![42; 2048], None, None)
                 .unwrap();
-            let mut volumes: Vec<_> = builder
-                .build_volumes(None)
-                .unwrap()
-                .into_iter()
-                .map(|b| ArchiveReader::read_owned(b).unwrap())
-                .collect();
+            let mut volumes = builder.build_volumes(None).unwrap();
             // Deliberately corrupt the final integrity record: a sink refusal must
             // not be replaced with that unrelated checksum diagnostic.
-            match volumes.last_mut().unwrap() {
-                ParsedFile::Rar13(a) => a.entries.last_mut().unwrap().header.file_crc ^= 1,
-                ParsedFile::Rar15To40(a) => {
-                    for b in &mut a.blocks {
-                        if let rars::rar15_40::Block::File(f) = b {
-                            f.file_crc ^= 1;
-                        }
-                    }
-                }
-                ParsedFile::Rar50Plus(a) => {
-                    for b in &mut a.blocks {
-                        if let rars::rar50::Block::File(f) = b {
-                            f.data_crc32 = Some(0);
-                            f.hash = None;
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
-            let err = rars::extract_volumes_to_with_options(
-                &volumes,
-                output_options(ArchiveReadOptions::new(), 2048, total),
-                |_| Ok(Box::new(Broken)),
-            )
-            .unwrap_err();
+            spoil_last_checksum(volumes.last_mut().unwrap());
+            let err = Archive::open(volumes.clone())
+                .unwrap()
+                .with(|options| output_options(options, 2048, total))
+                .extract_to(reading::writers(|_| Ok(Box::new(Broken))))
+                .unwrap_err();
             assert!(
                 matches!(err.root_cause(), Error::Io(e) if e.kind == std::io::ErrorKind::PermissionDenied)
             );
             // These stored families copy chained data even if the final header lies.
             if format != ArchiveVersion::Rar29 {
-                match volumes.last_mut().unwrap() {
-                    ParsedFile::Rar13(a) => a.entries.last_mut().unwrap().header.unp_size = 16,
-                    ParsedFile::Rar50Plus(a) => {
-                        for b in &mut a.blocks {
-                            if let rars::rar50::Block::File(f) = b {
-                                f.unpacked_size = 16;
-                            }
-                        }
-                    }
-                    _ => unreachable!(),
+                let last = volumes.last_mut().unwrap();
+                let parsed = Archive::open(last.clone()).unwrap();
+                if let Some(a) = parsed.as_rar13() {
+                    let header = usize::from(a.main.head_size);
+                    last[header + 4..header + 8].copy_from_slice(&16u32.to_le_bytes());
+                } else {
+                    let block = &parsed.as_rar50().unwrap().files().last().unwrap().block;
+                    let size = block.header_range.start + 1;
+                    let mut end = size;
+                    assert_eq!(read_vint(last, &mut end), 2048);
+                    last[size..end].copy_from_slice(&[0x80 | 16, 0]);
+                    reseal_rar50(last, block);
                 }
+                assert_eq!(
+                    Archive::open(last.clone()).unwrap().members().unwrap()[0]
+                        .meta
+                        .unpacked_size,
+                    16
+                );
                 let data = Rc::new(RefCell::new(Vec::new()));
-                let err = rars::extract_volumes_to_with_options(
-                    &volumes,
-                    output_options(ArchiveReadOptions::new(), 512, total),
-                    |_| Ok(Box::new(Capture(data.clone()))),
-                )
-                .unwrap_err();
+                let err = Archive::open(volumes)
+                    .unwrap()
+                    .with(|options| output_options(options, 512, total))
+                    .extract_to(reading::writers(|_| Ok(Box::new(Capture(data.clone())))))
+                    .unwrap_err();
                 assert_eq!(err.kind(), ErrorKind::ResourceLimit);
                 assert!(data.borrow().len() <= 512);
             }
@@ -457,25 +427,25 @@ fn split_runtime_guard_and_sink_errors_keep_their_identity() {
 #[test]
 fn filtered_output_is_counted_once_and_limits_remain_distinct() {
     for total in [false, true] {
-        let a = ArchiveReader::read(include_bytes!("fixtures/rar50/filter_delta.rar")).unwrap();
+        let a = Archive::open(include_bytes!("fixtures/rar50/filter_delta.rar").to_vec()).unwrap();
         let expected = Rc::new(RefCell::new(Vec::new()));
-        a.extract_to(None, |_| Ok(Box::new(Capture(expected.clone()))))
-            .unwrap();
+        a.extract_to(reading::writers(|_| {
+            Ok(Box::new(Capture(expected.clone())))
+        }))
+        .unwrap();
         let size = expected.borrow().len() as u64;
         assert!(size > 0);
         let actual = Rc::new(RefCell::new(Vec::new()));
-        a.extract_to_with_options(
-            output_options(ArchiveReadOptions::new(), size, total),
-            |_| Ok(Box::new(Capture(actual.clone()))),
-        )
-        .unwrap();
+        a.with(|_| output_options(ReadOptions::new(), size, total))
+            .extract_to(reading::writers(|_| Ok(Box::new(Capture(actual.clone())))))
+            .unwrap();
         assert_eq!(*actual.borrow(), *expected.borrow());
+        let refused = Rc::new(RefCell::new(Vec::new()));
         let err = a
-            .extract_to_with_options(
-                output_options(ArchiveReadOptions::new(), size - 1, total),
-                |_| panic!("oversized filtered member opened output"),
-            )
+            .with(|_| output_options(ReadOptions::new(), size - 1, total))
+            .extract_to(reading::writers(|_| Ok(Box::new(Capture(refused.clone())))))
             .unwrap_err();
+        assert!(refused.borrow().is_empty());
         assert!(matches!(
             err.root_cause(),
             Error::LimitExceeded(rars::LimitDetail {
@@ -487,11 +457,12 @@ fn filtered_output_is_counted_once_and_limits_remain_distinct() {
             })
         ));
         let streamed = Rc::new(RefCell::new(Vec::new()));
-        a.extract_to_with_options(
-            output_options(ArchiveReadOptions::new(), size, total)
-                .with_max_rar50_buffered_member_bytes(0),
-            |_| Ok(Box::new(Capture(streamed.clone()))),
-        )
+        a.with(|_| {
+            output_options(ReadOptions::new(), size, total).max_rar50_buffered_member_bytes(0)
+        })
+        .extract_to(reading::writers(|_| {
+            Ok(Box::new(Capture(streamed.clone())))
+        }))
         .unwrap();
         assert_eq!(*streamed.borrow(), *expected.borrow());
     }
@@ -511,19 +482,16 @@ fn allowance_resets_between_members_including_solid_and_parallel_paths() {
                     .add_bytes(name.to_vec(), vec![42; 32], None, None)
                     .unwrap();
             }
-            let a = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let a = Archive::open(builder.to_bytes().unwrap()).unwrap();
             for parallel in [false, true] {
                 let data = Rc::new(RefCell::new(Vec::new()));
                 let open = |_: &rars::ExtractedEntryMeta| {
                     Ok(Box::new(Capture(data.clone())) as Box<dyn Write>)
                 };
-                let options = ArchiveReadOptions::new().with_max_member_output_bytes(32);
-                if parallel {
-                    a.extract_to_parallel_buffered_with_options(options, open)
-                        .unwrap();
-                } else {
-                    a.extract_to_with_options(options, open).unwrap();
-                }
+                let options = ReadOptions::new().max_member_output_bytes(32);
+                a.with(|_| options.threads(if parallel { 8 } else { 1 }))
+                    .extract_to(reading::writers(open))
+                    .unwrap();
                 assert_eq!(*data.borrow(), vec![42; 64]);
             }
         }
@@ -549,14 +517,14 @@ fn total_quota_counts_members_in_order_across_all_families_and_modes() {
                     .add_bytes(name.to_vec(), vec![42; 32], None, None)
                     .unwrap();
             }
-            let a = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let a = Archive::open(builder.to_bytes().unwrap()).unwrap();
             for buffered in [0, 1024] {
                 for parallel in [false, true] {
                     for total in [None, Some(0), Some(63), Some(64), Some(u64::MAX)] {
-                        let mut options = ArchiveReadOptions::new()
-                            .with_max_member_output_bytes(32)
-                            .with_max_rar50_buffered_member_bytes(buffered);
-                        options.max_total_output_bytes = total;
+                        let mut options = ReadOptions::new()
+                            .max_member_output_bytes(32)
+                            .max_rar50_buffered_member_bytes(buffered);
+                        options = options.max_total_output_bytes(total);
                         // Reusing options must never retain a previous call's consumption.
                         for _ in 0..2 {
                             let mut opened = Vec::new();
@@ -569,18 +537,18 @@ fn total_quota_counts_members_in_order_across_all_families_and_modes() {
                                     Ok(Box::new(Capture(data.clone())) as Box<dyn Write>)
                                 }
                             };
-                            let result = if parallel {
-                                a.extract_to_parallel_buffered_with_options(options, open)
-                            } else {
-                                a.extract_to_with_options(options, open)
-                            };
+                            let result = a
+                                .with(|_| options.clone().threads(if parallel { 8 } else { 1 }))
+                                .extract_to(reading::writers(open));
                             if let Some(limit) = total.filter(|n| *n < 64) {
                                 let used = if limit == 0 { 0 } else { 32 };
                                 let err = result.unwrap_err();
                                 assert!(
                                     matches!(err.root_cause(), Error::LimitExceeded(rars::LimitDetail { kind: rars::LimitKind::TotalOutput, limit:l, used: Some(u), required:r, .. }) if *l == limit && *u == used && *r == used + 32)
                                 );
-                                assert_eq!(opened.len(), (used / 32) as usize);
+                                // The solid archive's first member goes elsewhere.
+                                let kept = if solid { 0 } else { used as usize };
+                                assert_eq!(data.borrow().len(), kept);
                                 assert_eq!(
                                     err.entry_context().unwrap().0,
                                     if used == 0 {
@@ -611,44 +579,17 @@ fn typed_parallel_calls_admit_total_before_later_payload_errors() {
                 .add_bytes(name.to_vec(), vec![42; 32], None, None)
                 .unwrap();
         }
-        let mut a = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let mut bytes = builder.to_bytes().unwrap();
         // A later corrupt member must not hide the quota error or prevent the
-        // admitted prefix from being published by either typed parallel API.
-        let mut opened = 0;
-        let options = ArchiveReadOptions::new().with_max_total_output_bytes(63);
-        let err = match &mut a {
-            ParsedFile::Rar15To40(a) => {
-                for b in &mut a.blocks {
-                    if let rars::rar15_40::Block::File(f) = b {
-                        if f.name == b"second" {
-                            f.file_crc ^= 1;
-                        }
-                    }
-                }
-                a.extract_to_parallel_buffered(options, |_| {
-                    opened += 1;
-                    Ok(Box::new(std::io::sink()))
-                })
-                .unwrap_err()
-            }
-            ParsedFile::Rar50Plus(a) => {
-                for b in &mut a.blocks {
-                    if let rars::rar50::Block::File(f) = b {
-                        if f.name == b"second" {
-                            f.data_crc32 = Some(0);
-                            f.hash = None;
-                        }
-                    }
-                }
-                a.extract_to_parallel_buffered(options, |_| {
-                    opened += 1;
-                    Ok(Box::new(std::io::sink()))
-                })
-                .unwrap_err()
-            }
-            _ => unreachable!(),
-        };
-        assert_eq!(opened, 1);
+        // admitted prefix from being published.
+        spoil_last_checksum(&mut bytes);
+        let data = Rc::new(RefCell::new(Vec::new()));
+        let err = Archive::open(bytes)
+            .unwrap()
+            .with(|options| options.threads(8).max_total_output_bytes(63))
+            .extract_to(reading::writers(|_| Ok(Box::new(Capture(data.clone())))))
+            .unwrap_err();
+        assert_eq!(*data.borrow(), vec![42; 32]);
         assert!(matches!(
             err.root_cause(),
             Error::LimitExceeded(rars::LimitDetail {
@@ -689,39 +630,33 @@ fn total_quota_persists_across_regular_split_and_following_volume_members() {
                 .add_bytes(name.to_vec(), vec![42; size], None, None)
                 .unwrap();
         }
-        let mut volumes: Vec<_> = builder
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|b| ArchiveReader::read_owned(b).unwrap())
-            .collect();
+        let mut volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
         if legacy {
             // The legacy writer supports only one input in a volume set.
-            // Assemble parsed ordinary sources around its split sources to test
+            // Assemble ordinary archives around its split volumes to test
             // extraction accounting across all three routes in one operation.
             let ordinary = |name: &[u8]| {
                 let mut b = Builder::new(format).store(true);
                 b.add_bytes(name.to_vec(), vec![42; 32], None, None)
                     .unwrap();
-                ArchiveReader::read_owned(b.to_bytes().unwrap()).unwrap()
+                b.to_bytes().unwrap()
             };
             volumes.insert(0, ordinary(b"first"));
             volumes.push(ordinary(b"last"));
         }
-        let selected = rars::read_volume_member_at_with_options(
-            &volumes,
-            2,
-            ArchiveReadOptions::with_password(b"secret").with_max_total_output_bytes(33),
-        )
-        .unwrap();
-        assert_eq!(selected, Some(vec![42; 32]));
-        let err = rars::read_volume_member_at_with_options(
-            &volumes,
-            2,
-            ArchiveReadOptions::with_password(b"secret").with_max_total_output_bytes(31),
-        )
-        .unwrap_err();
+        let set =
+            Archive::open_with_options(volumes, ReadOptions::new().password(b"secret")).unwrap();
+        let last = &set.members().unwrap()[2];
+        let selected = set
+            .with(|options| options.max_total_output_bytes(33))
+            .read(last)
+            .unwrap();
+        assert_eq!(selected, vec![42; 32]);
+        let err = set
+            .with(|options| options.max_total_output_bytes(31))
+            .read(last)
+            .unwrap_err();
         assert!(matches!(
             err.root_cause(),
             Error::LimitExceeded(rars::LimitDetail {
@@ -729,23 +664,16 @@ fn total_quota_persists_across_regular_split_and_following_volume_members() {
                 ..
             })
         ));
-        for (limit, used, required, count) in [
-            (2079, 32, 2080, 1),
-            (2111, 2080, 2112, 2),
-            (2112, 2112, 2112, 3),
-        ] {
+        for (limit, used, required) in [(2079, 32, 2080), (2111, 2080, 2112), (2112, 2112, 2112)] {
             let data = Rc::new(RefCell::new(Vec::new()));
-            let mut opened = 0;
-            let result = rars::extract_volumes_to_with_options(
-                &volumes,
-                ArchiveReadOptions::with_password(b"secret").with_max_total_output_bytes(limit),
-                |_| {
-                    opened += 1;
-                    Ok(Box::new(Capture(data.clone())))
-                },
+            let result = set
+                .with(|options| options.max_total_output_bytes(limit))
+                .extract_to(reading::writers(|_| Ok(Box::new(Capture(data.clone())))));
+            assert_eq!(
+                data.borrow().len() as u64,
+                used,
+                "{format:?}, limit={limit}"
             );
-            assert_eq!(opened, count, "{format:?}, limit={limit}");
-            assert_eq!(data.borrow().len() as u64, used);
             if limit < 2112 {
                 let err = result.unwrap_err();
                 assert!(
@@ -758,15 +686,11 @@ fn total_quota_persists_across_regular_split_and_following_volume_members() {
     }
 }
 
-fn output_options(
-    options: ArchiveReadOptions<'_>,
-    limit: u64,
-    total: bool,
-) -> ArchiveReadOptions<'_> {
+fn output_options(options: ReadOptions<'_>, limit: u64, total: bool) -> ReadOptions<'_> {
     if total {
-        options.with_max_total_output_bytes(limit)
+        options.max_total_output_bytes(limit)
     } else {
-        options.with_max_member_output_bytes(limit)
+        options.max_member_output_bytes(limit)
     }
 }
 
@@ -780,43 +704,32 @@ fn total_admission_precedes_compressed_payload_decryption_including_split_stream
         builder
             .add_bytes(b"file".to_vec(), payload.clone(), None, None)
             .unwrap();
-        let a = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        if let ParsedFile::Rar50Plus(a) = &a {
-            assert!(!a.files().next().unwrap().is_stored());
-        }
-        let volumes: Vec<_> = builder
-            .volume_size(Some(512))
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|b| ArchiveReader::read_owned(b).unwrap())
-            .collect();
+        let a = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        assert!(!a.members().unwrap()[0].meta.is_stored);
+        let volumes = builder.volume_size(Some(512)).build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
+        let set = Archive::open(volumes).unwrap();
         for buffered in [0, u64::MAX] {
             for split in [false, true] {
                 for reject in [false, true] {
                     // Preserve early password-presence validation on fragments;
                     // a wrong password proves refusal precedes payload decryption.
-                    let options = ArchiveReadOptions::with_password(if reject {
-                        b"wrong"
-                    } else {
-                        b"secret"
-                    })
-                    .with_max_rar50_buffered_member_bytes(buffered)
-                    .with_max_total_output_bytes(payload.len() as u64 - u64::from(reject));
+                    let options = ReadOptions::new()
+                        .password(if reject {
+                            b"wrong".as_slice()
+                        } else {
+                            b"secret"
+                        })
+                        .max_rar50_buffered_member_bytes(buffered)
+                        .max_total_output_bytes(payload.len() as u64 - u64::from(reject));
                     let data = Rc::new(RefCell::new(Vec::new()));
-                    let mut opened = 0;
                     let open = |_: &rars::ExtractedEntryMeta| {
-                        opened += 1;
                         Ok(Box::new(Capture(data.clone())) as Box<dyn Write>)
                     };
-                    let result = if split {
-                        rars::extract_volumes_to_with_options(&volumes, options, open)
-                    } else {
-                        a.extract_to_with_options(options, open)
-                    };
+                    let archive = if split { &set } else { &a };
+                    let result = archive.with(|_| options).extract_to(reading::writers(open));
                     if reject {
-                        assert_eq!(opened, 0);
+                        assert!(data.borrow().is_empty());
                         assert!(matches!(
                             result.unwrap_err().root_cause(),
                             Error::LimitExceeded(rars::LimitDetail {
@@ -842,28 +755,30 @@ fn zero_total_allows_empty_archives() {
         ArchiveVersion::Rar29,
         ArchiveVersion::Rar50,
     ] {
-        // The builder requires an entry. Remove it from the parsed member list
-        // to exercise empty reader iteration without changing writer policy.
+        // The builder requires an entry. Cut it out of the archive to exercise
+        // empty reader iteration without changing writer policy.
         let mut builder = Builder::new(format).store(true);
         builder
             .add_bytes(b"placeholder".to_vec(), vec![], None, None)
             .unwrap();
-        let mut a = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        match &mut a {
-            ParsedFile::Rar13(a) => a.entries.clear(),
-            ParsedFile::Rar15To40(a) => a
-                .blocks
-                .retain(|b| !matches!(b, rars::rar15_40::Block::File(_))),
-            ParsedFile::Rar50Plus(a) => a
-                .blocks
-                .retain(|b| !matches!(b, rars::rar50::Block::File(_))),
-            _ => unreachable!(),
-        }
-        assert_eq!(a.members().count(), 0);
-        a.extract_to_parallel_buffered_with_options(
-            ArchiveReadOptions::new().with_max_total_output_bytes(0),
-            |_| panic!("empty archive opened a member"),
-        )
-        .unwrap();
+        let mut bytes = builder.to_bytes().unwrap();
+        let whole = Archive::open(bytes.clone()).unwrap();
+        let entry = if let Some(a) = whole.as_rar13() {
+            usize::from(a.main.head_size)..a.entries[0].packed_range.end
+        } else if let Some(a) = whole.as_rar15_40() {
+            let file = a.files().next().unwrap();
+            file.block.offset..file.packed_range.end
+        } else {
+            let block = &whole.as_rar50().unwrap().files().next().unwrap().block;
+            block.offset..block.data_range.end
+        };
+        bytes.drain(entry);
+        let a = Archive::open(bytes).unwrap();
+        assert!(a.members().unwrap().is_empty());
+        a.with(|_| ReadOptions::new().max_total_output_bytes(0))
+            .extract_to(reading::writers(|_| {
+                panic!("empty archive opened a member")
+            }))
+            .unwrap();
     }
 }

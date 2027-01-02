@@ -2,13 +2,11 @@
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
 use crate::data::xorshift;
-use crate::rewriting::Rewriting;
+use crate::reading;
 use crate::scratch;
-#[cfg(feature = "encryption")]
-use rars::ArchiveReadOptions;
 use rars::{
-    Archive, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind, ParsedFile, RewriteMode,
-    WriteOperation, WriteProgressEvent,
+    Archive, ArchiveVersion, Builder, Error, ErrorKind, RewriteMode, WriteOperation,
+    WriteProgressEvent,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -81,32 +79,32 @@ fn a_damaged_split_member_that_is_not_wanted_is_passed_over() {
             });
         }
         rewrite_set(&volumes, b"large", &output).unwrap();
-        let written = ArchiveReader::read_path(&output).unwrap();
-        let names: Vec<_> = written.members().map(|m| m.meta.name.clone()).collect();
+        let written = Archive::open(&output).unwrap();
+        let names: Vec<_> = written
+            .members()
+            .unwrap()
+            .iter()
+            .map(|m| m.meta.name.clone())
+            .collect();
         assert_eq!(names, [&b"first"[..], b"last"], "{version}");
         assert_eq!(
-            written.read_member(b"first", None).unwrap().unwrap(),
+            reading::read(&written, b"first").unwrap().unwrap(),
             b"first payload"
         );
         if link {
-            let last = written.members().nth(1).unwrap();
+            let last = &written.members().unwrap()[1];
             let target = &last.supported_redirection().unwrap().target_name;
             assert_eq!(target, b"last payload");
         } else {
-            let last = written.read_member(b"last", None).unwrap().unwrap();
+            let last = reading::read(&written, b"last").unwrap().unwrap();
             assert_eq!(last, b"last payload", "{version}");
         }
 
-        let volumes: Vec<_> = volumes
-            .into_iter()
-            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-            .collect();
+        let archive = Archive::open(volumes).unwrap();
+        let members = archive.members().unwrap();
         assert_eq!(
-            rars::read_volume_members_at(&volumes, &[2, 0], None).unwrap(),
-            [
-                Some(b"last payload".to_vec()),
-                Some(b"first payload".to_vec())
-            ],
+            archive.read_many([&members[2], &members[0]]).unwrap(),
+            [&b"last payload"[..], b"first payload"],
             "{version}"
         );
     }
@@ -126,18 +124,10 @@ fn a_split_member_that_is_not_wanted_needs_no_password() {
         builder
             .set_entry_encryption(b"locked", Some(b"password".to_vec()), None)
             .unwrap();
-        let volumes: Vec<_> = builder
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-            .collect();
-        assert_eq!(
-            rars::read_volume_members_at(&volumes, &[1], None).unwrap(),
-            [Some(b"open payload".to_vec())],
-            "{version}"
-        );
-        let error = rars::read_volume_members_at(&volumes, &[0], None).unwrap_err();
+        let archive = Archive::open(builder.build_volumes(None).unwrap()).unwrap();
+        let open = reading::read_at(&archive, 1).unwrap();
+        assert_eq!(open, b"open payload", "{version}");
+        let error = reading::read_at(&archive, 0).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PasswordRequired, "{version}");
     }
 }
@@ -155,9 +145,9 @@ fn set_without_splits(version: ArchiveVersion) -> Vec<Vec<u8>> {
             let volumes = builder.build_volumes(None).unwrap();
             let whole = volumes.len() == 3
                 && volumes.iter().all(|bytes| {
-                    let volume = ArchiveReader::read_owned(bytes.clone()).unwrap();
-                    let members: Vec<_> = volume.members().collect();
-                    matches!(&members[..], [member]
+                    let volume = Archive::open(bytes.clone()).unwrap();
+                    let members = volume.members().unwrap();
+                    matches!(members, [member]
                         if !member.meta.is_split_before && !member.meta.is_split_after)
                 });
             whole.then_some(volumes)
@@ -237,20 +227,18 @@ fn a_solid_legacy_set_with_a_symlink_is_converted() {
         Archive::open(volumes).unwrap(),
         RewriteMode::Convert(ArchiveVersion::Rar50),
     );
-    let link = converted.members().nth(1).unwrap();
+    let link = &converted.members().unwrap()[1];
     let link = link.supported_redirection().unwrap();
     assert_eq!(link.target_name, b"../target");
     for (name, data) in [(&b"large"[..], &large[..]), (b"last", b"last payload")] {
-        assert_eq!(converted.read_member(name, None).unwrap().unwrap(), data);
+        assert_eq!(reading::read(&converted, name).unwrap().unwrap(), data);
     }
 }
 
 /// Each file's name and packed bytes, in archive order.
 #[cfg(all(feature = "encryption", feature = "recovery"))]
-fn packed_files(archive: &ParsedFile) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let ParsedFile::Rar50Plus(archive) = archive else {
-        unreachable!("only RAR 5 sources are copied")
-    };
+fn packed_files(archive: &Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let archive = archive.as_rar50().expect("only RAR 5 sources are copied");
     archive
         .files()
         .filter(|file| !file.is_directory())
@@ -259,11 +247,11 @@ fn packed_files(archive: &ParsedFile) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 #[cfg(feature = "encryption")]
-fn copying_source(
+fn copying_source<'a>(
     settings: impl Fn(Builder) -> Builder,
     path: &Path,
-    password: Option<&[u8]>,
-) -> ParsedFile {
+    password: Option<&'a [u8]>,
+) -> Archive<'a> {
     let mut builder = settings(Builder::new(ArchiveVersion::Rar50).compression_level(Some(3)));
     builder
         .add_bytes(b"text".to_vec(), b"some text\n".repeat(2000), None, None)
@@ -281,11 +269,7 @@ fn copying_source(
         .set_file_comment(b"text", Some(b"a comment".to_vec()))
         .unwrap();
     builder.write_to_path(path, None).unwrap();
-    ArchiveReader::read_path_with_options(
-        path,
-        ArchiveReadOptions::with_optional_password(password),
-    )
-    .unwrap()
+    Archive::open_with_options(path, reading::password(password)).unwrap()
 }
 
 #[test]
@@ -323,7 +307,7 @@ fn copying_rewrites_keep_packed_data_and_add_members() {
     for (case, settings, password) in cases {
         let root = scratch::case(&format!("rewrite-copying-{case}"));
         let source = copying_source(settings, &root.join("source.rar"), password);
-        let mut rewrite = source.rewrite(password, RewriteMode::Keep).unwrap();
+        let mut rewrite = source.rewrite(RewriteMode::Keep).unwrap();
         let builder = &mut rewrite;
         builder
             .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
@@ -340,9 +324,9 @@ fn copying_rewrites_keep_packed_data_and_add_members() {
         // A stream output holds every block until the main header is settled,
         // and writes the same archive.
         let streamed = rewrite.to_bytes().unwrap();
-        let options = ArchiveReadOptions::with_optional_password(password);
-        let output = ArchiveReader::read_path_with_options(&path, options).unwrap();
-        assert!(output.rewrite_issues().is_empty(), "{case}");
+        let options = reading::password(password);
+        let output = Archive::open_with_options(&path, options.clone()).unwrap();
+        assert!(output.rewrite_preservation_issues().is_empty(), "{case}");
         let expected = packed_files(&source);
         let mut written = packed_files(&output);
         let added = written.pop().unwrap();
@@ -354,13 +338,13 @@ fn copying_rewrites_keep_packed_data_and_add_members() {
             (b"empty", Vec::new()),
             (b"added", b"added text\n".repeat(100)),
         ] {
-            let read = output.read_member(name, password).unwrap().unwrap();
+            let read = reading::read(&output, name).unwrap().unwrap();
             assert_eq!(read, data, "{case}: {}", String::from_utf8_lossy(name));
         }
-        let comments = output.member_comments(password).unwrap();
-        assert_eq!(comments[0].as_deref(), Some(&b"a comment"[..]), "{case}");
-        let mut streamed =
-            packed_files(&ArchiveReader::read_owned_with_options(streamed, options).unwrap());
+        let first = &output.members().unwrap()[0];
+        let comment = output.member_comment(first).unwrap();
+        assert_eq!(comment.as_deref(), Some(&b"a comment"[..]), "{case}");
+        let mut streamed = packed_files(&Archive::open_with_options(streamed, options).unwrap());
         assert_eq!(streamed.pop().unwrap().0, b"added");
         assert_eq!(streamed, expected, "{case}: streamed");
     }
@@ -372,7 +356,7 @@ fn copying_rewrites_code_what_cannot_be_copied() {
     let root = scratch::case("rewrite-copying-fallbacks");
     // A solid archive's members continue each other's dictionary.
     let solid = copying_source(|builder| builder.solid(true), &root.join("solid.rar"), None);
-    let rewrite = solid.rewrite(None, RewriteMode::Keep).unwrap();
+    let rewrite = solid.rewrite(RewriteMode::Keep).unwrap();
     let decoded = write_decoding(&rewrite, &root.join("output.rar")).unwrap();
     assert_eq!(decoded.len(), 3);
 
@@ -383,9 +367,10 @@ fn copying_rewrites_code_what_cannot_be_copied() {
             .add_bytes(name.into(), name.repeat(100).into_bytes(), None, None)
             .unwrap();
     }
-    let encrypted = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let encrypted = Archive::open(builder.to_bytes().unwrap()).unwrap();
     let rewrite = encrypted
-        .rewrite(Some(b"wrong"), RewriteMode::Keep)
+        .with(|options| options.password(b"wrong"))
+        .rewrite(RewriteMode::Keep)
         .unwrap();
     let error = rewrite.to_bytes().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::BadPassword, "{error}");
@@ -393,20 +378,17 @@ fn copying_rewrites_code_what_cannot_be_copied() {
     // A copied file given a source of its own is coded from that source, and a
     // solid builder refuses the ones that are still copied.
     let plain = copying_source(|builder| builder, &root.join("plain.rar"), None);
-    let mut builder = plain.rewrite(None, RewriteMode::Keep).unwrap();
+    let mut builder = plain.rewrite(RewriteMode::Keep).unwrap();
     builder
         .set_source(b"text", rars::EntrySource::from_bytes(b"replaced".to_vec()))
         .unwrap();
-    let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let output = Archive::open(builder.to_bytes().unwrap()).unwrap();
     assert_eq!(
-        output.read_member(b"text", None).unwrap().unwrap(),
+        reading::read(&output, b"text").unwrap().unwrap(),
         b"replaced"
     );
     assert_eq!(
-        output
-            .read_member(b"directory/noise", None)
-            .unwrap()
-            .unwrap(),
+        reading::read(&output, b"directory/noise").unwrap().unwrap(),
         xorshift(5000, 7)
     );
     let error = builder.solid(true).to_bytes().unwrap_err();
@@ -417,7 +399,7 @@ fn copying_rewrites_code_what_cannot_be_copied() {
 }
 
 /// Each RAR 1.3-4.x file's name and packed bytes, in archive order.
-fn legacy_packed_files(archive: &ParsedFile) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn legacy_packed_files(archive: &Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
     if let Some(rar13) = archive.as_rar13() {
         return rar13
             .entries
@@ -439,13 +421,13 @@ fn legacy_packed_files(archive: &ParsedFile) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 #[cfg(feature = "encryption")]
-fn legacy_copying_source(
+fn legacy_copying_source<'a>(
     version: ArchiveVersion,
     settings: impl Fn(Builder) -> Builder,
     comment: bool,
     path: &Path,
-    password: Option<&[u8]>,
-) -> ParsedFile {
+    password: Option<&'a [u8]>,
+) -> Archive<'a> {
     let mut builder = settings(Builder::new(version).compression_level(Some(3)));
     builder
         .add_bytes(b"text".to_vec(), b"some text\n".repeat(2000), None, None)
@@ -465,20 +447,12 @@ fn legacy_copying_source(
             .unwrap();
     }
     builder.write_to_path(path, None).unwrap();
-    ArchiveReader::read_path_with_options(
-        path,
-        ArchiveReadOptions::with_optional_password(password),
-    )
-    .unwrap()
+    Archive::open_with_options(path, reading::password(password)).unwrap()
 }
 
 #[cfg(feature = "encryption")]
-fn add_copying(
-    source: &ParsedFile,
-    path: &Path,
-    password: Option<&[u8]>,
-) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let mut rewrite = source.rewrite(password, RewriteMode::Keep).unwrap();
+fn add_copying(source: &Archive, path: &Path, password: Option<&[u8]>) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut rewrite = source.rewrite(RewriteMode::Keep).unwrap();
     let builder = &mut rewrite;
     builder
         .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
@@ -548,9 +522,9 @@ fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
         let path = root.join("output.rar");
         let (decoded, streamed) = add_copying(&source, &path, password);
         assert_eq!(decoded.len(), coded, "{case}: files coded again");
-        let options = ArchiveReadOptions::with_optional_password(password);
-        let output = ArchiveReader::read_path_with_options(&path, options).unwrap();
-        assert!(output.rewrite_issues().is_empty(), "{case}");
+        let options = reading::password(password);
+        let output = Archive::open_with_options(&path, options.clone()).unwrap();
+        assert!(output.rewrite_preservation_issues().is_empty(), "{case}");
         let expected = legacy_packed_files(&source);
         let mut written = legacy_packed_files(&output);
         assert_eq!(written.pop().unwrap().0, b"added", "{case}");
@@ -565,14 +539,15 @@ fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
             (b"empty", Vec::new()),
             (b"added", b"added text\n".repeat(100)),
         ] {
-            let read = output.read_member(name, password).unwrap().unwrap();
+            let read = reading::read(&output, name).unwrap().unwrap();
             assert_eq!(read, data, "{case}: {}", String::from_utf8_lossy(name));
         }
         if comment {
-            let comments = output.member_comments(password).unwrap();
-            assert_eq!(comments[0].as_deref(), Some(&b"a comment"[..]), "{case}");
+            let first = &output.members().unwrap()[0];
+            let comment = output.member_comment(first).unwrap();
+            assert_eq!(comment.as_deref(), Some(&b"a comment"[..]), "{case}");
         }
-        let streamed = ArchiveReader::read_owned_with_options(streamed, options).unwrap();
+        let streamed = Archive::open_with_options(streamed, options).unwrap();
         let mut streamed = legacy_packed_files(&streamed);
         assert_eq!(streamed.pop().unwrap().0, b"added", "{case}");
         assert_eq!(streamed, written, "{case}: streamed");
@@ -592,7 +567,7 @@ fn copying_legacy_rewrites_code_what_cannot_be_copied() {
             &root.join(format!("solid-{version:?}.rar")),
             None,
         );
-        let rewrite = solid.rewrite(None, RewriteMode::Keep).unwrap();
+        let rewrite = solid.rewrite(RewriteMode::Keep).unwrap();
         let decoded = write_decoding(&rewrite, &root.join("output.rar")).unwrap();
         assert_eq!(decoded.len(), 3, "{version:?}");
     }
@@ -604,9 +579,10 @@ fn copying_legacy_rewrites_code_what_cannot_be_copied() {
             .add_bytes(name.into(), name.repeat(100).into_bytes(), None, None)
             .unwrap();
     }
-    let encrypted = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let encrypted = Archive::open(builder.to_bytes().unwrap()).unwrap();
     let rewrite = encrypted
-        .rewrite(Some(b"wrong"), RewriteMode::Keep)
+        .with(|options| options.password(b"wrong"))
+        .rewrite(RewriteMode::Keep)
         .unwrap();
     let error = rewrite.to_bytes().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::BadPassword, "{error}");
@@ -614,7 +590,10 @@ fn copying_legacy_rewrites_code_what_cannot_be_copied() {
     // A file under another password has a salt of its own, which the password
     // given does not open, so only that file is coded again.
     let secret = Some(&b"secret"[..]);
-    let mut rewrite = encrypted.rewrite(secret, RewriteMode::Keep).unwrap();
+    let mut rewrite = encrypted
+        .with(|_| reading::password(secret))
+        .rewrite(RewriteMode::Keep)
+        .unwrap();
     let builder = &mut rewrite;
     builder
         .add_bytes(b"other".to_vec(), b"other".repeat(100), None, None)
@@ -626,8 +605,11 @@ fn copying_legacy_rewrites_code_what_cannot_be_copied() {
     let mixed = root.join("mixed.rar");
     let decoded = write_decoding(&rewrite, &mixed).unwrap();
     assert!(decoded.is_empty());
-    let mixed = ArchiveReader::read_path(&mixed).unwrap();
-    let mut rewrite = mixed.rewrite(secret, RewriteMode::Keep).unwrap();
+    let mixed = Archive::open(&mixed).unwrap();
+    let mut rewrite = mixed
+        .with(|_| reading::password(secret))
+        .rewrite(RewriteMode::Keep)
+        .unwrap();
     assert!(rewrite.to_bytes().is_err());
     rewrite.remove(b"other").unwrap();
     let decoded = write_decoding(&rewrite, &root.join("output.rar")).unwrap();
@@ -642,20 +624,17 @@ fn copying_legacy_rewrites_code_what_cannot_be_copied() {
         &root.join("plain.rar"),
         None,
     );
-    let mut builder = plain.rewrite(None, RewriteMode::Keep).unwrap();
+    let mut builder = plain.rewrite(RewriteMode::Keep).unwrap();
     builder
         .set_source(b"text", rars::EntrySource::from_bytes(b"replaced".to_vec()))
         .unwrap();
-    let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let output = Archive::open(builder.to_bytes().unwrap()).unwrap();
     assert_eq!(
-        output.read_member(b"text", None).unwrap().unwrap(),
+        reading::read(&output, b"text").unwrap().unwrap(),
         b"replaced"
     );
     assert_eq!(
-        output
-            .read_member(b"directory/noise", None)
-            .unwrap()
-            .unwrap(),
+        reading::read(&output, b"directory/noise").unwrap().unwrap(),
         xorshift(5000, 7)
     );
     let error = builder.clone().solid(true).to_bytes().unwrap_err();
@@ -720,9 +699,11 @@ fn rar3_stored_archive_with_times(files: &[(&[u8], &[u8])], times: &[u8]) -> Vec
     out
 }
 
-fn member_times(archive: &ParsedFile) -> Vec<(Vec<u8>, rars::FileTimes)> {
+fn member_times(archive: &Archive) -> Vec<(Vec<u8>, rars::FileTimes)> {
     archive
         .members()
+        .unwrap()
+        .iter()
         .map(|member| (member.meta.name.clone(), member.times().unwrap()))
         .collect()
 }
@@ -732,11 +713,11 @@ fn rar3_stored_archives_are_added_to_without_losing_extended_times() {
     let text = b"some text\n".repeat(2000);
     let noise = xorshift(5000, 7);
     let bytes = rar3_stored_archive(&[(b"text", &text), (b"noise", &noise)]);
-    let source = ArchiveReader::read_owned(bytes).unwrap();
+    let source = Archive::open(bytes).unwrap();
     assert!(
-        source.rewrite_issues().is_empty(),
+        source.rewrite_preservation_issues().is_empty(),
         "{:?}",
-        source.rewrite_issues()
+        source.rewrite_preservation_issues()
     );
     let times = member_times(&source);
     assert!(times
@@ -749,7 +730,7 @@ fn rar3_stored_archives_are_added_to_without_losing_extended_times() {
         } else {
             RewriteMode::Recompress
         };
-        let mut rewrite = source.rewrite(None, mode).unwrap();
+        let mut rewrite = source.rewrite(mode).unwrap();
         let builder = &mut rewrite;
         assert_eq!(builder.format(), ArchiveVersion::Rar29, "copy {copy}");
         builder
@@ -758,8 +739,11 @@ fn rar3_stored_archives_are_added_to_without_losing_extended_times() {
         let path = root.join("output.rar");
         let decoded = write_decoding(&rewrite, &path).unwrap();
         assert_eq!(decoded.is_empty(), copy, "copy {copy}");
-        let output = ArchiveReader::read_path(&path).unwrap();
-        assert!(output.rewrite_issues().is_empty(), "copy {copy}");
+        let output = Archive::open(&path).unwrap();
+        assert!(
+            output.rewrite_preservation_issues().is_empty(),
+            "copy {copy}"
+        );
         let mut written = member_times(&output);
         assert_eq!(written.pop().unwrap().0, b"added", "copy {copy}");
         assert_eq!(written, times, "copy {copy}: times are kept");
@@ -780,7 +764,7 @@ fn rar3_stored_archives_are_added_to_without_losing_extended_times() {
             (b"noise", &noise[..]),
             (b"added", &b"added text\n".repeat(100)[..]),
         ] {
-            let read = output.read_member(name, None).unwrap().unwrap();
+            let read = reading::read(&output, name).unwrap().unwrap();
             assert_eq!(read, data, "copy {copy}: {}", String::from_utf8_lossy(name));
         }
     }
@@ -793,9 +777,12 @@ fn stored_archives_without_extended_times_keep_their_format() {
         builder
             .add_bytes(b"text".to_vec(), b"some text\n".repeat(200), None, None)
             .unwrap();
-        let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        assert!(source.rewrite_issues().is_empty(), "{version:?}");
-        let rewrite = source.rewrite(None, RewriteMode::Keep).unwrap();
+        let source = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        assert!(
+            source.rewrite_preservation_issues().is_empty(),
+            "{version:?}"
+        );
+        let rewrite = source.rewrite(RewriteMode::Keep).unwrap();
         assert_eq!(rewrite.format(), version);
     }
 }
@@ -830,9 +817,9 @@ fn edit_legacy_header(archive: &mut [u8], name: &[u8], edit: impl FnOnce(&mut [u
     panic!("no file header named {}", String::from_utf8_lossy(name));
 }
 
-fn rewritten(source: Archive<'_>, mode: RewriteMode) -> ParsedFile {
+fn rewritten(source: Archive<'_>, mode: RewriteMode) -> Archive<'static> {
     let rewrite = source.rewrite(mode).unwrap();
-    ArchiveReader::read_owned(rewrite.to_bytes().unwrap()).unwrap()
+    Archive::open(rewrite.to_bytes().unwrap()).unwrap()
 }
 
 /// Extraction makes only a Unix host's symlink mode a link.
@@ -863,10 +850,10 @@ fn a_beos_member_with_a_symlinks_mode_is_rewritten_as_the_file_it_extracts_as() 
             Archive::open(bytes).unwrap(),
             RewriteMode::Convert(ArchiveVersion::Rar50),
         );
-        let members: Vec<_> = converted.members().collect();
+        let members = converted.members().unwrap();
         assert!(!members[1].meta.is_redirection);
         assert_eq!(members[1].meta.file_attr, 0o100777);
-        assert_eq!(converted.read_member(b"beos", None).unwrap().unwrap(), file);
+        assert_eq!(reading::read(&converted, b"beos").unwrap().unwrap(), file);
         let link = members[2].supported_redirection().unwrap();
         assert_eq!(link.target_name, b"target");
     }
@@ -878,8 +865,15 @@ fn an_archival_time_is_kept_by_a_preserving_rewrite_and_dropped_by_conversion() 
     let mut times = 0x8008u16.to_le_bytes().to_vec();
     times.extend_from_slice(&0x5022_1882u32.to_le_bytes());
     let bytes = rar3_stored_archive_with_times(&[(b"file", b"data")], &times);
-    let source = ArchiveReader::read_owned(bytes.clone()).unwrap();
-    let modified = source.members().next().unwrap().meta.modification_time();
+    let source = Archive::open(bytes.clone()).unwrap();
+    let modified = source
+        .members()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap()
+        .meta
+        .modification_time();
     assert!(modified.is_some());
     let converted = rewritten(
         Archive::open(bytes.clone()).unwrap(),
@@ -889,7 +883,7 @@ fn an_archival_time_is_kept_by_a_preserving_rewrite_and_dropped_by_conversion() 
     assert_eq!(written.modified, modified);
     assert_eq!((written.created, written.accessed), (None, None));
     let kept = rewritten(Archive::open(bytes).unwrap(), RewriteMode::Recompress);
-    let raw = |archive: &ParsedFile| {
+    let raw = |archive: &Archive| {
         let file = archive.as_rar15_40().unwrap().files().next().unwrap();
         file.ext_time.clone()
     };
@@ -897,9 +891,11 @@ fn an_archival_time_is_kept_by_a_preserving_rewrite_and_dropped_by_conversion() 
     assert_eq!(raw(&kept), times);
 }
 
-fn hosts_and_attributes(archive: &ParsedFile) -> Vec<(Vec<u8>, Option<u64>, u64)> {
+fn hosts_and_attributes(archive: &Archive) -> Vec<(Vec<u8>, Option<u64>, u64)> {
     archive
         .members()
+        .unwrap()
+        .iter()
         .map(|member| {
             let meta = &member.meta;
             (meta.name.clone(), meta.host_os, meta.file_attr)
@@ -927,11 +923,11 @@ fn legacy_rewrites_keep_each_members_host() {
         let mut bytes = builder.to_bytes().unwrap();
         set_legacy_host(&mut bytes, b"win", 2);
         set_legacy_host(&mut bytes, b"os2", 1);
-        let source = ArchiveReader::read_owned(bytes).unwrap();
+        let source = Archive::open(bytes).unwrap();
         assert!(
-            source.rewrite_issues().is_empty(),
+            source.rewrite_preservation_issues().is_empty(),
             "{version:?}: {:?}",
-            source.rewrite_issues()
+            source.rewrite_preservation_issues()
         );
         // RAR 1.5 output keeps no Unix host, so its writer gave that member DOS.
         let unix = if version == ArchiveVersion::Rar15 {
@@ -956,7 +952,7 @@ fn legacy_rewrites_keep_each_members_host() {
             } else {
                 RewriteMode::Recompress
             };
-            let mut rewrite = source.rewrite(None, mode).unwrap();
+            let mut rewrite = source.rewrite(mode).unwrap();
             let builder = &mut rewrite;
             builder
                 .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
@@ -967,7 +963,7 @@ fn legacy_rewrites_keep_each_members_host() {
             let path = root.join("output.rar");
             let decoded = write_decoding(&rewrite, &path).unwrap();
             assert_eq!(decoded.is_empty(), copy, "copy {copy}");
-            let output = ArchiveReader::read_path(&path).unwrap();
+            let output = Archive::open(&path).unwrap();
             let mut written = hosts_and_attributes(&output);
             assert_eq!(
                 written.pop().unwrap(),
@@ -977,7 +973,7 @@ fn legacy_rewrites_keep_each_members_host() {
             assert_eq!(written, expected((0, 0x21)), "{version:?} copy {copy}");
             for name in [&b"win"[..], b"os2", b"dos", b"unix", b"added"] {
                 assert!(
-                    output.read_member(name, None).unwrap().is_some(),
+                    reading::read(&output, name).unwrap().is_some(),
                     "{version:?} copy {copy}"
                 );
             }

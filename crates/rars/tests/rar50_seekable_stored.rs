@@ -69,8 +69,8 @@ fn a_stored_member_is_read_once_and_the_archive_matches_the_streamed_one() {
         streamed(&entries, options, ArchiveExtras::default())
     );
 
-    let reader = rars::ArchiveReader::read(&archive).unwrap();
-    reader.test(None).unwrap();
+    let reader = rars::Archive::open(archive.clone()).unwrap();
+    reader.test().unwrap();
 }
 
 #[test]
@@ -134,11 +134,7 @@ fn the_recovery_record_covers_patched_headers() {
         .iter_mut()
         .for_each(|byte| *byte ^= 0xff);
 
-    let repaired = rars::rar50::repair_inline_recovery_bytes_with_options(
-        &damaged,
-        rars::ArchiveReadOptions::new(),
-    )
-    .unwrap();
+    let repaired = rars::repair(damaged).unwrap();
     assert!(repaired.report.data_repaired);
     assert_eq!(repaired.data, original);
 }
@@ -161,8 +157,8 @@ fn quick_open_repeats_the_patched_headers() {
     let extras = || ArchiveExtras::default().with_comment(b"archive comment");
     let archive = to_path(&entries, stored(features), extras()).unwrap();
     assert_eq!(archive, streamed(&entries, stored(features), extras()));
-    rars::ArchiveReader::read(&archive)
+    rars::Archive::open(archive.clone())
         .unwrap()
-        .test(None)
+        .test()
         .unwrap();
 }

@@ -1,6 +1,7 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
+use crate::reading;
+use rars::{Archive, ArchiveVersion, Builder, ErrorKind, ReadOptions};
 use std::{cell::RefCell, io::Write, rc::Rc};
 
 #[test]
@@ -18,19 +19,17 @@ fn workspace_policy_covers_every_codec_and_parallel_publication() {
         for name in [b"first".to_vec(), b"second".to_vec()] {
             builder.add_bytes(name, data.clone(), None, None).unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        for parallel in [false, true] {
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        for threads in [1, 4] {
             for limit in [1, 64 << 20] {
                 let output = Rc::new(RefCell::new(Vec::new()));
-                let options = ArchiveReadOptions::new().with_max_reader_workspace_bytes(limit);
+                let options = ReadOptions::new().max_reader_workspace_bytes(limit);
                 let open = |_: &rars::ExtractedEntryMeta| {
                     Ok(Box::new(Capture(output.clone())) as Box<dyn Write>)
                 };
-                let result = if parallel {
-                    archive.extract_to_parallel_buffered_with_options(options, open)
-                } else {
-                    archive.extract_to_with_options(options, open)
-                };
+                let result = archive
+                    .with(|_| options.threads(threads))
+                    .extract_to(reading::writers(open));
                 if limit == 1 {
                     assert_eq!(
                         result.unwrap_err().kind(),
@@ -58,12 +57,10 @@ fn stored_sequential_payloads_do_not_require_a_dictionary() {
         builder
             .add_bytes(b"file".to_vec(), vec![42; 1024], None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         archive
-            .extract_to_with_options(
-                ArchiveReadOptions::new().with_max_reader_workspace_bytes(0),
-                |_| Ok(Box::new(std::io::sink())),
-            )
+            .with(|_| ReadOptions::new().max_reader_workspace_bytes(0))
+            .extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))))
             .unwrap();
     }
 }
@@ -76,17 +73,19 @@ fn limited_parallel_legacy_extraction_handles_directories_and_stored_files() {
         builder
             .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         let output = Rc::new(RefCell::new(Vec::new()));
         let mut seen = Vec::new();
         archive
-            .extract_to_parallel_buffered_with_options(
-                ArchiveReadOptions::new().with_max_reader_workspace_bytes(1 << 20),
-                |meta| {
-                    seen.push((meta.name.clone(), meta.is_directory));
-                    Ok(Box::new(Capture(output.clone())) as Box<dyn Write>)
-                },
-            )
+            .with(|_| {
+                ReadOptions::new()
+                    .max_reader_workspace_bytes(1 << 20)
+                    .threads(4)
+            })
+            .extract_to(reading::writers(|meta| {
+                seen.push((meta.name.clone(), meta.is_directory));
+                Ok(Box::new(Capture(output.clone())) as Box<dyn Write>)
+            }))
             .unwrap();
         assert_eq!(seen, [(b"dir".to_vec(), true), (b"file".to_vec(), false)]);
         assert_eq!(*output.borrow(), b"payload");
@@ -114,12 +113,14 @@ fn workspace_refusal_is_not_remapped_to_a_password_or_integrity_failure() {
                 None,
             )
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         for limit in [1, 64 << 20] {
-            let options =
-                ArchiveReadOptions::with_password(b"pw").with_max_reader_workspace_bytes(limit);
-            let result =
-                archive.extract_to_with_options(options, |_| Ok(Box::new(std::io::sink())));
+            let options = ReadOptions::new()
+                .password(b"pw")
+                .max_reader_workspace_bytes(limit);
+            let result = archive
+                .with(|_| options)
+                .extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))));
             if limit == 1 {
                 assert_eq!(
                     result.unwrap_err().kind(),
@@ -149,15 +150,15 @@ fn workspace_policy_applies_to_compressed_comments_without_changing_their_checks
         builder
             .add_bytes(b"file".to_vec(), vec![42; 256], None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         let actual = archive
-            .comment_with_options(
-                ArchiveReadOptions::new().with_max_reader_workspace_bytes(64 << 20),
-            )
+            .with(|_| ReadOptions::new().max_reader_workspace_bytes(64 << 20))
+            .comment()
             .unwrap();
         assert_eq!(actual.as_deref(), Some(&comment[..]), "{version:?}");
         let error = archive
-            .comment_with_options(ArchiveReadOptions::new().with_max_reader_workspace_bytes(1))
+            .with(|_| ReadOptions::new().max_reader_workspace_bytes(1))
+            .comment()
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{version:?}");
     }
@@ -175,20 +176,14 @@ fn split_descriptor_and_cursor_accounting_is_shared_across_volumes() {
         builder
             .add_bytes(b"file".to_vec(), data.clone(), None, None)
             .unwrap();
-        let volumes: Vec<_> = builder
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-            .collect();
+        let volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
+        let archive = Archive::open(volumes).unwrap();
         for limit in [1, 64 << 20] {
             let output = Rc::new(RefCell::new(Vec::new()));
-            let result = rars::extract_volumes_to_with_options(
-                &volumes,
-                ArchiveReadOptions::new().with_max_reader_workspace_bytes(limit),
-                |_| Ok(Box::new(Capture(output.clone()))),
-            );
+            let result = archive
+                .with(|_| ReadOptions::new().max_reader_workspace_bytes(limit))
+                .extract_to(reading::writers(|_| Ok(Box::new(Capture(output.clone())))));
             if limit == 1 {
                 assert_eq!(
                     result.unwrap_err().kind(),
@@ -213,19 +208,17 @@ fn historical_audio_vm_ppmd_and_solid_archives_decode_under_the_policy() {
         &include_bytes!("fixtures/rar15_40/rar300/rarvm_audio_stereo_rar300.rar")[..],
         &include_bytes!("fixtures/rar15_40/ppmd/ppmd_solid_rar300.rar")[..],
     ] {
-        let archive = ArchiveReader::read(bytes).unwrap();
+        let archive = Archive::open(bytes.to_vec()).unwrap();
         let expected = Rc::new(RefCell::new(Vec::new()));
         archive
-            .extract_to_with_options(ArchiveReadOptions::new(), |_| {
+            .extract_to(reading::writers(|_| {
                 Ok(Box::new(Capture(expected.clone())))
-            })
+            }))
             .unwrap();
         let actual = Rc::new(RefCell::new(Vec::new()));
         archive
-            .extract_to_with_options(
-                ArchiveReadOptions::new().with_max_reader_workspace_bytes(64 << 20),
-                |_| Ok(Box::new(Capture(actual.clone()))),
-            )
+            .with(|_| ReadOptions::new().max_reader_workspace_bytes(64 << 20))
+            .extract_to(reading::writers(|_| Ok(Box::new(Capture(actual.clone())))))
             .unwrap();
         assert_eq!(*actual.borrow(), *expected.borrow());
     }
@@ -238,12 +231,12 @@ fn solid_rar5_streaming_and_selected_reads_share_the_operation_quota() {
     for name in [b"first".to_vec(), b"second".to_vec()] {
         builder.add_bytes(name, data.clone(), None, None).unwrap();
     }
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     for limit in [1, 64 << 20] {
-        let options = ArchiveReadOptions::new()
-            .with_max_reader_workspace_bytes(limit)
-            .with_max_rar50_buffered_member_bytes(0);
-        let result = archive.read_member_with_options(b"second", options);
+        let options = ReadOptions::new()
+            .max_reader_workspace_bytes(limit)
+            .max_rar50_buffered_member_bytes(0);
+        let result = reading::read(&archive.with(|_| options), b"second");
         if limit == 1 {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceLimit);
         } else {
@@ -276,18 +269,19 @@ fn scratch_filter_allocations_obey_the_shared_quota_and_clean_up() {
     )))
     .finish()
     .unwrap();
-    let archive = ArchiveReader::read_owned(bytes).unwrap();
+    let archive = Archive::open(bytes).unwrap();
     let dir = scratch::case("reader-workspace-public-scratch");
     let policy = Rar50Scratch::new(&*dir, 65536);
     for limit in [1, 64 << 20] {
         let output = Rc::new(RefCell::new(Vec::new()));
-        let options = ArchiveReadOptions::new()
-            .with_max_reader_workspace_bytes(limit)
-            .with_max_rar50_buffered_member_bytes(1)
-            .with_rar50_scratch(&policy);
-        let result = archive.extract_to_parallel_buffered_with_options(options, |_| {
-            Ok(Box::new(Capture(output.clone())))
-        });
+        let options = ReadOptions::new()
+            .max_reader_workspace_bytes(limit)
+            .max_rar50_buffered_member_bytes(1)
+            .rar50_scratch(policy.clone())
+            .threads(4);
+        let result = archive
+            .with(|_| options)
+            .extract_to(reading::writers(|_| Ok(Box::new(Capture(output.clone())))));
         if limit == 1 {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceLimit);
             assert!(output.borrow().is_empty());
@@ -326,18 +320,19 @@ fn solid_rar5_mixed_decode_paths_preserve_bounded_workspace() {
                 EntrySource::from_bytes(data),
             ));
         }
-        let archive = ArchiveReader::read_owned(writer.finish().unwrap()).unwrap();
+        let archive = Archive::open(writer.finish().unwrap()).unwrap();
         let output = Rc::new(RefCell::new(Vec::new()));
         // The original exact-window reader needs 2,163,802 bytes for the first
         // ordering and 2,098,243 for the second. Allow small bookkeeping changes,
         // but not a third dictionary.
-        let options = ArchiveReadOptions::new()
-            .with_max_reader_workspace_bytes(2_200_000)
-            .with_max_rar50_buffered_member_bytes(dictionary as u64);
+        let options = ReadOptions::new()
+            .max_reader_workspace_bytes(2_200_000)
+            .max_rar50_buffered_member_bytes(dictionary as u64);
         archive
-            .extract_to_with_options(options, |_| {
+            .with(|_| options)
+            .extract_to(reading::writers(|_| {
                 Ok(Box::new(Capture(output.clone())) as Box<dyn Write>)
-            })
+            }))
             .unwrap();
         assert_eq!(*output.borrow(), expected);
     }
@@ -366,21 +361,25 @@ fn members_over_the_batch_budget_stream_inline_under_a_small_workspace() {
         ] {
             builder.add_bytes(name, data.clone(), None, None).unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         // Smaller than the big member: buffering it on a worker would be refused.
-        let options = ArchiveReadOptions::new().with_max_reader_workspace_bytes(8 << 20);
+        let options = ReadOptions::new()
+            .max_reader_workspace_bytes(8 << 20)
+            .threads(4);
         let output = Rc::new(RefCell::new(Vec::new()));
         archive
-            .extract_to_parallel_buffered_with_options(options, |_| {
+            .with(|_| options.clone())
+            .extract_to(reading::writers(|_| {
                 Ok(Box::new(Capture(output.clone())) as Box<dyn Write>)
-            })
+            }))
             .unwrap_or_else(|error| panic!("{version:?}: {error}"));
         assert!(
             *output.borrow() == [&small[..], &big, &small].concat(),
             "{version:?}"
         );
         archive
-            .test_with_options(options)
+            .with(|_| options)
+            .test()
             .unwrap_or_else(|error| panic!("{version:?}: {error}"));
     }
 }

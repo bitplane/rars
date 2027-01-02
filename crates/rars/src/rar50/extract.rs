@@ -39,7 +39,7 @@ mod write_lane {
         }
     }
 }
-use super::{blake2sp, Archive, ExtractedEntryMeta, FileHeader, FileRedirection};
+use super::{blake2sp, Archive, ExtractedEntryMeta, FileHeader};
 use crate::codec::rar50::{
     DecodeMode, DecodedChunk, HistoryRetention, ReaderState, StreamDecodeError, FILTER_THREAD_BYTES,
 };
@@ -53,7 +53,7 @@ use crate::extraction_links::{LinkMode, Links};
 use crate::member_batches::{self, Plan};
 use crate::output_pipeline::{self, PipeError};
 use crate::read_progress::Counted;
-use crate::volume_extract::{LazyChain, VolumeFeed};
+use crate::volume_extract::LazyChain;
 use std::io::{Read, Write};
 use write_lane::Lane;
 
@@ -996,85 +996,6 @@ fn redirects(links: LinkMode, file: &FileHeader) -> bool {
     file.redirection.is_some() && !(links == LinkMode::AsPayload && file.packed_size() > 0)
 }
 
-/// Recovers the record behind each link from `files`, as links arrive in archive order.
-fn redirection_records<'f, R>(
-    files: impl Iterator<Item = &'f FileHeader> + 'f,
-    mut redirect: R,
-) -> impl FnMut(&crate::ExtractedEntryMeta, crate::ExtractedLink<'_>) -> Result<()> + 'f
-where
-    R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()> + 'f,
-{
-    let mut files = files.filter(|file| file.redirection.is_some() && !file.is_split_before());
-    move |meta, _| {
-        let file = files
-            .find(|file| file.name == meta.name)
-            .ok_or(Error::InvalidArgument("link has no redirection record"))?;
-        match &file.redirection {
-            Some(redirection) => redirect(&file.metadata(), redirection),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Archive {
-    pub fn extract_to<F>(&self, options: crate::ArchiveReadOptions<'_>, mut open: F) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        options.check_cancelled()?;
-        member_batches::Sequential::sequential(
-            self,
-            options,
-            &mut open,
-            Links::Skip,
-            None,
-            None,
-            None,
-        )
-        .map(|_| ())
-    }
-
-    /// A redirection type [`crate::ExtractedLink`] has no form for fails as unsupported.
-    pub fn extract_to_with_redirections<F, R>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        mut open: F,
-        redirect: R,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    {
-        options.check_cancelled()?;
-        let mut link = redirection_records(self.files(), redirect);
-        member_batches::Sequential::sequential(
-            self,
-            options,
-            &mut open,
-            Links::Emit(&mut link),
-            None,
-            None,
-            None,
-        )
-        .map(|_| ())
-    }
-
-    /// Decodes independent members in bounded batches, emitting in archive order.
-    /// Completed batches can have been emitted when a later batch fails. The
-    /// buffering limit bounds retained payload bytes, not aggregate decoder state.
-    /// A configured total output ceiling selects sequential extraction.
-    pub fn extract_to_parallel_buffered<F>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        mut open: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        member_batches::parallel(self, options, &mut open, Links::Skip, false, None)
-    }
-}
-
 impl member_batches::Family for Archive {
     type File = FileHeader;
     type Meta = ExtractedEntryMeta;
@@ -1358,7 +1279,6 @@ impl member_batches::Sequential for Archive {
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
         links: Links<'_>,
         selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
         settling: Option<&Settling<'_>>,
     ) -> Result<crate::ExtractionOutcome> {
         let selecting = selector.is_some();
@@ -1369,7 +1289,6 @@ impl member_batches::Sequential for Archive {
             open,
             links,
             selector,
-            on_error,
             settling,
             |budget| Lane::start(settling.filter(|_| !selecting), options, budget),
         )
@@ -1769,51 +1688,6 @@ fn rar50_buffered_decode_limit(options: crate::ArchiveReadOptions<'_>) -> u64 {
     options
         .rar50_buffered_decode_limit
         .unwrap_or(BUFFERED_DECODE_LIMIT)
-}
-
-/// Streams a RAR 5 multivolume archive set to caller-provided writers.
-/// Compressed logical members obey the same buffered-decode threshold as ordinary
-/// members. Above it, a filter the streaming decoder cannot hold returns a typed
-/// limit error. Direct sinks
-/// can receive data before an integrity or decoding failure; callers requiring
-/// verified publication must stage output until extraction succeeds.
-pub fn extract_volumes_to<F>(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
-    options.check_cancelled()?;
-    extract_volumes(volumes, options, &mut open, Links::Skip)
-}
-
-/// Reports each redirection as [`Archive::extract_to_with_redirections`] does.
-pub fn extract_volumes_to_with_redirections<F, R>(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-    redirect: R,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-{
-    options.check_cancelled()?;
-    let mut link = redirection_records(volumes.iter().flat_map(Archive::files), redirect);
-    extract_volumes(volumes, options, &mut open, Links::Emit(&mut link))
-}
-
-fn extract_volumes(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    links: Links<'_>,
-) -> Result<()> {
-    let mut volumes = volumes.iter().cloned().map(Ok);
-    let mut feed = VolumeFeed::complete(&mut volumes, options);
-    crate::volume_extract::extract(&mut feed, options, open, links, None)
 }
 
 fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>) -> Result<()> {
@@ -2308,15 +2182,18 @@ mod tests {
             }
         }
         let mut opened = Vec::new();
-        let error = archive
-            .extract_to_parallel_buffered(
-                crate::ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(64),
-                |meta| {
-                    opened.push(meta.name.clone());
-                    Ok(Box::new(std::io::sink()))
-                },
-            )
-            .unwrap_err();
+        let error = extract_parallel(
+            &archive,
+            crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(64),
+                ..Default::default()
+            },
+            |meta| {
+                opened.push(meta.name.clone());
+                Ok(Box::new(std::io::sink()))
+            },
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::AtEntry { source, .. }
             if matches!(*source, Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. }))));
         assert_eq!(opened, vec![b"first".to_vec()]);
@@ -2334,16 +2211,18 @@ mod tests {
         let archive = Archive::parse_owned(bytes).unwrap();
         for limit in [0, 32, 64, 128] {
             let mut opened = Vec::new();
-            archive
-                .extract_to_parallel_buffered(
-                    crate::ArchiveReadOptions::default()
-                        .with_max_rar50_buffered_member_bytes(limit),
-                    |meta| {
-                        opened.push(meta.name.clone());
-                        Ok(Box::new(std::io::sink()))
-                    },
-                )
-                .unwrap();
+            extract_parallel(
+                &archive,
+                crate::ArchiveReadOptions {
+                    rar50_buffered_decode_limit: Some(limit),
+                    ..Default::default()
+                },
+                |meta| {
+                    opened.push(meta.name.clone());
+                    Ok(Box::new(std::io::sink()))
+                },
+            )
+            .unwrap();
             assert_eq!(opened, vec![b"empty".to_vec(), b"data".to_vec()]);
         }
     }
@@ -2394,15 +2273,18 @@ mod tests {
         );
         let output = Rc::new(RefCell::new(Vec::new()));
         let mut seen = Vec::new();
-        archive
-            .extract_to_parallel_buffered(
-                crate::ArchiveReadOptions::new().with_max_reader_workspace_bytes(1 << 20),
-                |meta| {
-                    seen.push((meta.name.clone(), meta.is_directory));
-                    Ok(Box::new(Capture(output.clone())))
-                },
-            )
-            .unwrap();
+        extract_parallel(
+            &archive,
+            crate::ArchiveReadOptions {
+                max_reader_workspace_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+            |meta| {
+                seen.push((meta.name.clone(), meta.is_directory));
+                Ok(Box::new(Capture(output.clone())))
+            },
+        )
+        .unwrap();
         assert_eq!(seen, [(b"dir".to_vec(), true), (b"file".to_vec(), false)]);
         assert_eq!(&*output.borrow(), b"payload");
     }
@@ -2444,12 +2326,15 @@ mod tests {
         let archive = Archive::parse_owned(bytes).unwrap();
         assert!(!archive.files().next().unwrap().is_stored());
         let output = Rc::new(RefCell::new(Vec::new()));
-        archive
-            .extract_to(
-                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
-                |_| Ok(Box::new(Capture(output.clone()))),
-            )
-            .unwrap();
+        extract_serially(
+            &archive,
+            crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(0),
+                ..Default::default()
+            },
+            |_| Ok(Box::new(Capture(output.clone()))),
+        )
+        .unwrap();
         assert_eq!(*output.borrow(), data);
     }
 
@@ -2622,7 +2507,7 @@ mod tests {
         let captured = Rc::new(RefCell::new(Vec::new()));
         let sink = captured.clone();
 
-        extract_volumes_to(
+        extract_volumes(
             &volumes,
             crate::ArchiveReadOptions::default(),
             move |_meta| Ok(Box::new(Capture(sink.clone()))),
@@ -2696,11 +2581,10 @@ mod tests {
         bytes[start..start + 4].copy_from_slice(&header_crc.to_le_bytes());
         let archive = Archive::parse(&bytes).unwrap();
         let captured = Rc::new(RefCell::new(Vec::new()));
-        let error = archive
-            .extract_to(crate::ArchiveReadOptions::new(), |_| {
-                Ok(Box::new(Capture(captured.clone())))
-            })
-            .unwrap_err();
+        let error = extract_serially(&archive, crate::ArchiveReadOptions::new(), |_| {
+            Ok(Box::new(Capture(captured.clone())))
+        })
+        .unwrap_err();
         assert!(matches!(
             error.root_cause(),
             Error::ChecksumMismatch(crate::ChecksumDetail::Blake2sp)
@@ -2773,13 +2657,15 @@ mod tests {
 
             // The member is valid and extracts in full when buffering is allowed.
             let captured = Rc::new(RefCell::new(Vec::new()));
-            archive
-                .extract_to(
-                    crate::ArchiveReadOptions::new()
-                        .with_max_rar50_buffered_member_bytes(data.len() as u64),
-                    |_| Ok(Box::new(Capture(captured.clone()))),
-                )
-                .unwrap();
+            extract_serially(
+                &archive,
+                crate::ArchiveReadOptions {
+                    rar50_buffered_decode_limit: Some(data.len() as u64),
+                    ..Default::default()
+                },
+                |_| Ok(Box::new(Capture(captured.clone()))),
+            )
+            .unwrap();
             assert_eq!(*captured.borrow(), data);
 
             let mut out = Vec::new();
@@ -2888,7 +2774,8 @@ mod tests {
         ];
         let allowance = Allowance::default();
         let mut set = volumes.iter().cloned().map(Ok);
-        let mut feed = VolumeFeed::complete(&mut set, crate::ArchiveReadOptions::new());
+        let mut feed =
+            crate::volume_extract::VolumeFeed::complete(&mut set, crate::ArchiveReadOptions::new());
         let volume = feed.next().unwrap().unwrap();
         let first = volume.files().next().unwrap();
         let mut walk = volumes::SplitWalk::new(&mut feed, &volume, first, &allowance).unwrap();
@@ -3115,9 +3002,9 @@ mod tests {
             for parallel in [false, true] {
                 let open = |_: &ExtractedEntryMeta| Ok(Box::new(std::io::sink()) as Box<dyn Write>);
                 let result = if parallel {
-                    archive.extract_to_parallel_buffered(crate::ArchiveReadOptions::default(), open)
+                    extract_parallel(&archive, crate::ArchiveReadOptions::default(), open)
                 } else {
-                    archive.extract_to(crate::ArchiveReadOptions::default(), open)
+                    extract_serially(&archive, crate::ArchiveReadOptions::default(), open)
                 };
                 let error = result.expect_err("stored member size mismatch must fail");
                 assert!(matches!(error.root_cause(), Error::InvalidHeader(_)));
@@ -3139,11 +3026,10 @@ mod tests {
         std::fs::write(&path, &data[..data.len() - 3]).unwrap();
 
         let captured = Rc::new(RefCell::new(Vec::new()));
-        let error = archive
-            .extract_to(crate::ArchiveReadOptions::default(), |_| {
-                Ok(Box::new(Capture(captured.clone())))
-            })
-            .unwrap_err();
+        let error = extract_serially(&archive, crate::ArchiveReadOptions::default(), |_| {
+            Ok(Box::new(Capture(captured.clone())))
+        })
+        .unwrap_err();
         assert_eq!(*captured.borrow(), data[..data.len() - 3]);
         assert!(matches!(
             error.root_cause(),
@@ -3362,6 +3248,51 @@ mod tests {
         }
     }
 
+    fn walk(
+        archive: &Archive,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Links<'_>,
+    ) -> Result<()> {
+        member_batches::Sequential::sequential(archive, options, open, links, None, None)
+            .map(|_| ())
+    }
+
+    fn walk_volumes(
+        volumes: &[Archive],
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Links<'_>,
+    ) -> Result<()> {
+        let mut volumes = volumes.iter().cloned().map(Ok);
+        let mut feed = crate::volume_extract::VolumeFeed::complete(&mut volumes, options);
+        crate::volume_extract::extract(&mut feed, options, open, links, None)
+    }
+
+    pub(super) fn extract_serially(
+        archive: &Archive,
+        options: crate::ArchiveReadOptions<'_>,
+        mut open: impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    ) -> Result<()> {
+        walk(archive, options, &mut open, Links::Skip)
+    }
+
+    pub(super) fn extract_parallel(
+        archive: &Archive,
+        options: crate::ArchiveReadOptions<'_>,
+        mut open: impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    ) -> Result<()> {
+        member_batches::parallel(archive, options, &mut open, Links::Skip, false, None)
+    }
+
+    pub(super) fn extract_volumes(
+        volumes: &[Archive],
+        options: crate::ArchiveReadOptions<'_>,
+        mut open: impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    ) -> Result<()> {
+        walk_volumes(volumes, options, &mut open, Links::Skip)
+    }
+
     fn never_open(_meta: &ExtractedEntryMeta) -> Result<Box<dyn Write>> {
         panic!("open should not be invoked for this test");
     }
@@ -3370,7 +3301,7 @@ mod tests {
     fn extract_volumes_to_rejects_volume_state_violations() {
         let empty: Vec<Archive> = Vec::new();
         assert!(matches!(
-            extract_volumes_to(&empty, crate::ArchiveReadOptions::default(), never_open),
+            extract_volumes(&empty, crate::ArchiveReadOptions::default(), never_open),
             Err(Error::InvalidHeader(_))
         ));
 
@@ -3379,7 +3310,7 @@ mod tests {
             Vec::new(),
         )];
         assert!(matches!(
-            extract_volumes_to(
+            extract_volumes(
                 &only_continuation,
                 crate::ArchiveReadOptions::default(),
                 never_open,
@@ -3395,7 +3326,7 @@ mod tests {
             Vec::new(),
         )];
         assert!(matches!(
-            extract_volumes_to(
+            extract_volumes(
                 &interrupted,
                 crate::ArchiveReadOptions::default(),
                 never_open,
@@ -3407,11 +3338,10 @@ mod tests {
             let mut first = split_fragment_file(b"a.txt", HFL_SPLIT_AFTER);
             first.data_crc32 = wrong_crc;
             let incomplete = vec![archive_with_blocks(vec![Block::File(first)], Vec::new())];
-            let error =
-                extract_volumes_to(&incomplete, crate::ArchiveReadOptions::default(), |_| {
-                    Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-                })
-                .unwrap_err();
+            let error = extract_volumes(&incomplete, crate::ArchiveReadOptions::default(), |_| {
+                Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+            })
+            .unwrap_err();
             assert_eq!(error.root_cause(), &Error::MissingVolume);
         }
     }
@@ -3513,18 +3443,20 @@ mod tests {
         let archive = archive_with_blocks(vec![Block::File(directory), Block::File(link)], vec![]);
         for parallel in [false, true] {
             let mut opened = vec![];
-            let options = crate::ArchiveReadOptions::new()
-                .with_max_rar50_dictionary_bytes(0)
-                .with_max_member_output_bytes(0);
+            let options = crate::ArchiveReadOptions {
+                rar50_dictionary_size_limit: Some(0),
+                max_member_output_bytes: Some(0),
+                ..Default::default()
+            };
             let mut open = |meta: &ExtractedEntryMeta| {
                 opened.push(meta.name.clone());
                 assert!(meta.is_directory);
                 Ok(Box::new(std::io::sink()) as Box<dyn Write>)
             };
             if parallel {
-                archive.extract_to_parallel_buffered(options, &mut open)
+                extract_parallel(&archive, options, &mut open)
             } else {
-                extract_volumes_to(std::slice::from_ref(&archive), options, &mut open)
+                extract_volumes(std::slice::from_ref(&archive), options, &mut open)
             }
             .unwrap();
             assert_eq!(opened, [b"dir".to_vec()]);
@@ -3545,8 +3477,7 @@ mod tests {
                 vec![Block::File(split_fragment_file(b"split", flags))],
                 vec![],
             );
-            let error = archive
-                .extract_to_parallel_buffered(crate::ArchiveReadOptions::new(), never_open)
+            let error = extract_parallel(&archive, crate::ArchiveReadOptions::new(), never_open)
                 .unwrap_err();
             assert!(matches!(
                 error.root_cause(),
@@ -3589,8 +3520,8 @@ mod tests {
         volume2.blocks = vec![Block::File(last)];
         let captured = Rc::new(RefCell::new(Vec::new()));
         let mut volumes = [volume1, volume2];
-        let options = crate::ArchiveReadOptions::with_password(b"password");
-        extract_volumes_to(&volumes, options, |_| {
+        let options = crate::ArchiveReadOptions::with_optional_password(Some(b"password"));
+        extract_volumes(&volumes, options, |_| {
             Ok(Box::new(Capture(captured.clone())))
         })
         .unwrap();
@@ -3603,7 +3534,7 @@ mod tests {
         };
         last.data_crc32 = Some(last.data_crc32.unwrap() ^ 1);
         let error =
-            extract_volumes_to(&volumes, options, |_| Ok(Box::new(std::io::sink()))).unwrap_err();
+            extract_volumes(&volumes, options, |_| Ok(Box::new(std::io::sink()))).unwrap_err();
         assert!(matches!(
             error.root_cause(),
             Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
@@ -3625,9 +3556,12 @@ mod tests {
                 archive_with_blocks(vec![Block::File(last)], vec![]),
             ];
             for limit in [0, 1024] {
-                let error = extract_volumes_to(
+                let error = extract_volumes(
                     &volumes,
-                    crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(limit),
+                    crate::ArchiveReadOptions {
+                        rar50_buffered_decode_limit: Some(limit),
+                        ..Default::default()
+                    },
                     |_| Ok(Box::new(std::io::sink())),
                 )
                 .unwrap_err();
@@ -3689,8 +3623,7 @@ mod tests {
     fn archive_extract_to_rejects_split_entries_in_single_volume_archive() {
         let split = split_fragment_file(b"a.txt", HFL_SPLIT_AFTER);
         let archive = archive_with_blocks(vec![Block::File(split)], Vec::new());
-        let err = archive
-            .extract_to(crate::ArchiveReadOptions::default(), never_open)
+        let err = extract_serially(&archive, crate::ArchiveReadOptions::default(), never_open)
             .unwrap_err();
         assert!(
             matches!(err, Error::InvalidHeader(msg) if msg.contains("requires multivolume")),
@@ -3716,28 +3649,27 @@ mod tests {
             let archive = archive_with_blocks(vec![Block::File(redirect)], Vec::new());
             let archives = std::slice::from_ref(&archive);
             if !reported {
-                let options =
-                    crate::ArchiveReadOptions::default().with_max_rar50_dictionary_bytes(0);
+                let options = crate::ArchiveReadOptions {
+                    rar50_dictionary_size_limit: Some(0),
+                    ..Default::default()
+                };
                 if volumes {
-                    extract_volumes_to(archives, options, never_open).unwrap();
+                    extract_volumes(archives, options, never_open).unwrap();
                 } else {
-                    archive.extract_to(options, never_open).unwrap();
+                    extract_serially(&archive, options, never_open).unwrap();
                 }
                 continue;
             }
             let mut seen = Vec::new();
-            let report = |meta: &ExtractedEntryMeta, redirection: &FileRedirection| {
-                seen.push((meta.name.clone(), redirection.target_name.clone()));
+            let mut report = |meta: &crate::ExtractedEntryMeta, link: crate::ExtractedLink<'_>| {
+                seen.push((meta.name.clone(), link.target().to_vec()));
                 Ok(())
             };
             let options = crate::ArchiveReadOptions::default();
             if volumes {
-                extract_volumes_to_with_redirections(archives, options, never_open, report)
-                    .unwrap();
+                walk_volumes(archives, options, &mut never_open, Links::Emit(&mut report)).unwrap();
             } else {
-                archive
-                    .extract_to_with_redirections(options, never_open, report)
-                    .unwrap();
+                walk(&archive, options, &mut never_open, Links::Emit(&mut report)).unwrap();
             }
             assert_eq!(
                 seen,
@@ -3760,25 +3692,32 @@ mod tests {
             target_name: b"target".to_vec(),
         });
         let archive = archive_with_blocks(vec![Block::File(redirect)], Vec::new());
-        let options = crate::ArchiveReadOptions::new().with_max_total_output_bytes(0);
+        let options = crate::ArchiveReadOptions {
+            max_total_output_bytes: Some(0),
+            ..Default::default()
+        };
         for volumes in [false, true] {
             let mut seen = 0;
-            let mut redirect = |_: &ExtractedEntryMeta, _: &FileRedirection| {
+            let mut redirect = |_: &crate::ExtractedEntryMeta, _: crate::ExtractedLink<'_>| {
                 seen += 1;
                 Ok(())
             };
             if volumes {
-                extract_volumes_to_with_redirections(
+                walk_volumes(
                     std::slice::from_ref(&archive),
                     options,
-                    never_open,
-                    &mut redirect,
+                    &mut never_open,
+                    Links::Emit(&mut redirect),
                 )
                 .unwrap();
             } else {
-                archive
-                    .extract_to_with_redirections(options, never_open, &mut redirect)
-                    .unwrap();
+                walk(
+                    &archive,
+                    options,
+                    &mut never_open,
+                    Links::Emit(&mut redirect),
+                )
+                .unwrap();
             }
             assert_eq!(seen, 1);
         }
@@ -3799,14 +3738,15 @@ mod tests {
             flags: 0,
             target_name: b"target".to_vec(),
         });
-        let volumes = vec![crate::ParsedFile::Rar50Plus(archive_with_blocks(
+        let volume = crate::ParsedFile::Rar50Plus(archive_with_blocks(
             vec![Block::File(link), Block::File(stored(b"b.txt", b"bee", 1))],
             b"xbee".to_vec(),
-        ))];
+        ));
+        let archive = crate::Archive::open(crate::Input::opened(volume)).unwrap();
 
-        let read = crate::read_volume_members_at(&volumes, &[1], None).unwrap();
+        let read = archive.read(&archive.members().unwrap()[1]).unwrap();
 
-        assert_eq!(read, vec![Some(b"bee".to_vec())]);
+        assert_eq!(read, b"bee");
     }
 
     fn stored_split_result(payload: &[u8], last: impl FnOnce(&mut FileHeader)) -> Result<()> {
@@ -3920,9 +3860,9 @@ mod tests {
             for parallel in [false, true] {
                 let open = |_: &ExtractedEntryMeta| Ok(Box::new(std::io::sink()) as Box<dyn Write>);
                 let result = if parallel {
-                    archive.extract_to_parallel_buffered(crate::ArchiveReadOptions::default(), open)
+                    extract_parallel(&archive, crate::ArchiveReadOptions::default(), open)
                 } else {
-                    archive.extract_to(crate::ArchiveReadOptions::default(), open)
+                    extract_serially(&archive, crate::ArchiveReadOptions::default(), open)
                 };
                 result.unwrap();
             }
@@ -3981,9 +3921,9 @@ mod tests {
                             Ok(Box::new(std::io::sink()) as Box<dyn Write>)
                         };
                         let result = if parallel {
-                            archive.extract_to_parallel_buffered(options, open)
+                            extract_parallel(&archive, options, open)
                         } else {
-                            archive.extract_to(options, open)
+                            extract_serially(&archive, options, open)
                         };
                         if let Some(limit) = limit.filter(|limit| *limit < required) {
                             let error = result.unwrap_err();
@@ -4015,14 +3955,16 @@ mod tests {
         file.hash = None;
         let archive = archive_with_blocks(vec![Block::File(file)], Vec::new());
         for limit in [0, 1024] {
-            let options =
-                crate::ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(limit);
+            let options = crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(limit),
+                ..Default::default()
+            };
             for parallel in [false, true] {
                 let open = |_: &ExtractedEntryMeta| Ok(Box::new(std::io::sink()) as Box<dyn Write>);
                 let result = if parallel {
-                    archive.extract_to_parallel_buffered(options, open)
+                    extract_parallel(&archive, options, open)
                 } else {
-                    archive.extract_to(options, open)
+                    extract_serially(&archive, options, open)
                 };
                 let error = result.expect_err("truncated member must not succeed");
                 assert!(matches!(
@@ -4082,12 +4024,15 @@ mod key_cache_tests {
     fn sequential_members_sharing_a_key_derive_once() {
         let archive = archive();
         let before = crate::crypto::rar50::DERIVATIONS.with(std::cell::Cell::get);
-        archive
-            .extract_to(
-                crate::ArchiveReadOptions::with_password(b"password"),
-                |_| Ok(Box::new(std::io::sink())),
-            )
-            .unwrap();
+        member_batches::Sequential::sequential(
+            &archive,
+            crate::ArchiveReadOptions::with_optional_password(Some(b"password")),
+            &mut |_: &ExtractedEntryMeta| Ok(Box::new(std::io::sink()) as Box<dyn Write>),
+            Links::Skip,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             crate::crypto::rar50::DERIVATIONS.with(std::cell::Cell::get) - before,
             1
@@ -4110,7 +4055,7 @@ mod key_cache_tests {
                             archive,
                             file,
                             BUFFERED_DECODE_LIMIT,
-                            crate::ArchiveReadOptions::with_password(b"password"),
+                            crate::ArchiveReadOptions::with_optional_password(Some(b"password")),
                             LinkMode::Skip,
                             false,
                             &Allowance::default(),

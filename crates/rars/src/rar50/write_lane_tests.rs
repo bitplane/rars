@@ -120,15 +120,16 @@ fn run(archive: &Archive, threads: usize, setup: Setup<'_>) -> Run {
         log.lock().unwrap().events.push(Event::Handled(name));
         Ok(action)
     };
-    let options = crate::ArchiveReadOptions::new()
-        .with_threads(threads)
-        .with_max_rar50_buffered_member_bytes(1 << 20)
-        .with_cancellation(&cancellation)
-        .with_member_error_handler(&handler);
-    let result = crate::output_links::extract_rar50_settled_with_links(
-        archive,
+    let options = (crate::ArchiveReadOptions {
+        threads: Some(threads),
+        rar50_buffered_decode_limit: Some(1 << 20),
+        cancellation: Some(&cancellation),
+        ..Default::default()
+    })
+    .with_member_error_handler(&handler);
+    let result = crate::ParsedFile::Rar50Plus(archive.clone()).extract_settled(
         options,
-        |meta| {
+        &mut |meta| {
             let mut opened = log.lock().unwrap();
             opened.events.push(Event::Opened(meta.name.clone()));
             opened.files.push((meta.name.clone(), Vec::new()));
@@ -142,8 +143,8 @@ fn run(archive: &Archive, threads: usize, setup: Setup<'_>) -> Run {
                 caller,
             }))
         },
-        |_, _| Ok(()),
-        |meta, verified| {
+        &mut |_, _| Ok(()),
+        &mut |meta, verified| {
             let mut log = log.lock().unwrap();
             log.events.push(Event::Settled(meta.name.clone(), verified));
             let settles = log

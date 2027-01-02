@@ -1,6 +1,6 @@
 //! The RAR 2.9-4.x virtual machine, for filter programs other than the six
 //! standard ones. Decoding reaches it only when
-//! `ArchiveReadOptions::allow_rar3_vm_programs` is set. The `Program` wrapper
+//! `ReadOptions::rar3_vm_programs` is set. The `Program` wrapper
 //! with plain vectors exists for the unit tests and fuzz targets.
 use super::workspace::{Allowance, Buffer};
 use super::{Error, Result};

@@ -122,7 +122,10 @@ fn reader_prefix_retains_cancellation_io_error_and_eof_ordering() {
         };
         let error = ArchiveReader::read_reader_with_options(
             reader,
-            ArchiveReadOptions::new().with_cancellation(&token),
+            ArchiveReadOptions {
+                cancellation: Some(&token),
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert!(token.is_cancelled());
@@ -146,6 +149,7 @@ fn reader_prefix_retains_cancellation_io_error_and_eof_ordering() {
         fail: false,
         advertised_len: 32,
     };
-    let error = ArchiveReader::read_reader(reader).unwrap_err();
+    let error =
+        ArchiveReader::read_reader_with_options(reader, ArchiveReadOptions::default()).unwrap_err();
     assert!(matches!(error, Error::Io(ref source) if source.kind == io::ErrorKind::UnexpectedEof));
 }

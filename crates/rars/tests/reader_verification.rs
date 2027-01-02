@@ -1,11 +1,13 @@
 #![cfg(feature = "write")]
 
+use crate::extraction_links::edit_rar50;
+use crate::reading;
 use rars::codec::rar50::{DecodedChunk, Unpack50Decoder};
-use rars::rar50::{ArchiveEntry, Block, Rar50Writer, WriterOptions};
+use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions};
 use rars::{
-    test_volumes_with_options, test_volumes_with_options_and_callback, ArchiveReadOptions,
-    ArchiveReader, ArchiveVersion, Builder, EntrySource, Error, ErrorKind, FeatureSet, FilterKind,
-    FilterPolicy, FilterSpec, ParsedFile, ReadCancellation,
+    Archive, ArchiveMember, ArchiveVersion, Builder, EntrySource, Error, ErrorKind,
+    ExtractionDecision, FeatureSet, FilterKind, FilterPolicy, FilterSpec, Input, MemberSink,
+    ReadCancellation, ReadOptions, Result,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::{
@@ -35,6 +37,27 @@ fn encoded(data: Vec<u8>, policy: FilterPolicy) -> Vec<u8> {
         .unwrap()
 }
 
+struct Verified<F>(F);
+
+impl<F: FnMut(&ArchiveMember) -> Result<()>> MemberSink for Verified<F> {
+    fn member(&mut self, _: &ArchiveMember) -> Result<ExtractionDecision> {
+        Ok(ExtractionDecision::Extract(Box::new(io::sink())))
+    }
+
+    fn finished(&mut self, member: &ArchiveMember) -> Result<()> {
+        (self.0)(member)
+    }
+}
+
+fn verified(archive: &Archive<'_>) -> (Vec<Vec<u8>>, Result<()>) {
+    let mut names = Vec::new();
+    let result = archive.extract_to(Verified(|member: &ArchiveMember| {
+        names.push(member.meta.name.clone());
+        Ok(())
+    }));
+    (names, result.map(drop))
+}
+
 fn late_filtered() -> (Vec<u8>, Vec<u8>) {
     let mut data = b"abc"
         .iter()
@@ -55,43 +78,47 @@ fn verification_avoids_a_second_output_buffer_and_preserves_decode_routing() {
         .cycle()
         .take(4 * 1024 * 1024)
         .collect::<Vec<_>>();
-    let archive = ArchiveReader::read_owned(encoded(data, FilterPolicy::None)).unwrap();
-    let budget = ArchiveReadOptions::new().with_max_reader_workspace_bytes(1024 * 1024);
+    let archive = Archive::open(encoded(data, FilterPolicy::None)).unwrap();
+    let budget = ReadOptions::new().max_reader_workspace_bytes(1024 * 1024);
     assert_eq!(
-        archive.test_with_options(budget).unwrap_err().kind(),
+        archive.with(|_| budget.clone()).test().unwrap_err().kind(),
         ErrorKind::ResourceLimit
     );
     // Leave room for geometric output growth, but not a second 4 MiB
     // publication buffer retained beside the decoded bytes.
-    let buffered_budget =
-        ArchiveReadOptions::new().with_max_reader_workspace_bytes(7 * 1024 * 1024);
-    archive.test_with_options(buffered_budget).unwrap();
+    let buffered_budget = ReadOptions::new().max_reader_workspace_bytes(7 * 1024 * 1024);
+    archive.with(|_| buffered_budget.clone()).test().unwrap();
     // Ordinary publication would retain a second output buffer, so the batch
     // refuses the member within its share; it then streams inline with the
     // whole workspace, as sequential extraction does.
     archive
-        .extract_to_parallel_buffered_with_options(buffered_budget, |_| Ok(Box::new(io::sink())))
+        .with(|_| buffered_budget.clone())
+        .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
         .unwrap();
     archive
-        .test_with_options(budget.with_max_rar50_buffered_member_bytes(0))
+        .with(|_| budget.clone().max_rar50_buffered_member_bytes(0))
+        .test()
         .unwrap();
     assert_eq!(
         archive
-            .test_with_options(budget.with_max_rar50_buffered_member_bytes(u64::MAX))
+            .with(|_| budget.clone().max_rar50_buffered_member_bytes(u64::MAX))
+            .test()
             .unwrap_err()
             .kind(),
         ErrorKind::ResourceLimit
     );
     assert_eq!(
         archive
-            .test_with_options(budget.with_max_rar50_dictionary_bytes(DICTIONARY - 1))
+            .with(|_| budget.clone().max_rar50_dictionary_bytes(DICTIONARY - 1))
+            .test()
             .unwrap_err()
             .kind(),
         ErrorKind::ResourceLimit
     );
     assert_eq!(
         archive
-            .test_with_options(ArchiveReadOptions::new().with_max_reader_workspace_bytes(64 * 1024))
+            .with(|_| ReadOptions::new().max_reader_workspace_bytes(64 * 1024))
+            .test()
             .unwrap_err()
             .kind(),
         ErrorKind::ResourceLimit
@@ -101,11 +128,8 @@ fn verification_avoids_a_second_output_buffer_and_preserves_decode_routing() {
 #[test]
 fn filtered_verification_charges_total_output_once_and_preserves_explicit_routing() {
     let (bytes, data) = late_filtered();
-    let archive = ArchiveReader::read_owned(bytes.clone()).unwrap();
-    let ParsedFile::Rar50Plus(typed) = &archive else {
-        unreachable!()
-    };
-    let file = typed.files().next().unwrap();
+    let archive = Archive::open(bytes.clone()).unwrap();
+    let file = archive.as_rar50().unwrap().files().next().unwrap();
     let info = file.decoded_compression_info().unwrap();
     let mut emitted = 0;
     let result = Unpack50Decoder::new().decode_member_from_reader_with_dictionary_to_sink(
@@ -124,21 +148,17 @@ fn filtered_verification_charges_total_output_once_and_preserves_explicit_routin
     );
     result.unwrap();
     assert_eq!(emitted, data.len());
-    let exact = ArchiveReadOptions::new()
-        .with_max_member_output_bytes(data.len() as u64)
-        .with_max_total_output_bytes(data.len() as u64);
-    let mut seen = Vec::new();
-    archive
-        .test_with_options_and_callback(exact, |meta| {
-            seen.push(meta.name.clone());
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(seen, [b"payload".to_vec()]);
-    assert_eq!(archive.read_member_at(0, None).unwrap().unwrap(), data);
+    let exact = ReadOptions::new()
+        .max_member_output_bytes(data.len() as u64)
+        .max_total_output_bytes(data.len() as u64);
+    let given = archive.with(|_| exact.clone());
+    given.test().unwrap();
+    assert_eq!(verified(&given), (vec![b"payload".to_vec()], Ok(())));
+    assert_eq!(reading::read_at(&archive, 0).unwrap(), data);
     assert!(matches!(
         archive
-            .test_with_options(exact.with_max_total_output_bytes(data.len() as u64 - 1))
+            .with(|_| exact.clone().max_total_output_bytes(data.len() as u64 - 1))
+            .test()
             .unwrap_err()
             .root_cause(),
         Error::LimitExceeded(rars::LimitDetail {
@@ -147,10 +167,16 @@ fn filtered_verification_charges_total_output_once_and_preserves_explicit_routin
         })
     ));
     archive
-        .test_with_options(exact.with_max_rar50_buffered_member_bytes(0))
+        .with(|_| exact.clone().max_rar50_buffered_member_bytes(0))
+        .test()
         .unwrap();
     archive
-        .test_with_options(exact.with_max_rar50_buffered_member_bytes(data.len() as u64))
+        .with(|_| {
+            exact
+                .clone()
+                .max_rar50_buffered_member_bytes(data.len() as u64)
+        })
+        .test()
         .unwrap();
 }
 
@@ -193,12 +219,10 @@ fn reader(
     bytes: Vec<u8>,
     fail: bool,
     cancel_on_read: Option<ReadCancellation>,
-) -> (ParsedFile, Arc<AtomicUsize>) {
-    let archive = ArchiveReader::read(&bytes).unwrap();
-    let ParsedFile::Rar50Plus(typed) = archive else {
-        unreachable!()
-    };
-    let start = typed.files().next().unwrap().block.data_range.start as u64;
+) -> (Archive<'static>, Arc<AtomicUsize>) {
+    let archive = Archive::open(bytes.clone()).unwrap();
+    let file = archive.as_rar50().unwrap().files().next().unwrap();
+    let start = file.block.data_range.start as u64;
     let armed = Arc::new(AtomicBool::new(false));
     let attempts = Arc::new(AtomicUsize::new(0));
     let source = ProbeReader {
@@ -209,7 +233,7 @@ fn reader(
         fail,
         cancel_on_read,
     };
-    let archive = ArchiveReader::read_reader(source).unwrap();
+    let archive = Archive::open(Input::reader(source)).unwrap();
     armed.store(true, Ordering::Relaxed);
     (archive, attempts)
 }
@@ -219,7 +243,8 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
     let bytes = encoded(b"abc".repeat(128 * 1024), FilterPolicy::None);
     let (archive, attempts) = reader(bytes.clone(), true, None);
     let error = archive
-        .test_with_options(ArchiveReadOptions::new().with_max_member_output_bytes(1))
+        .with(|_| ReadOptions::new().max_member_output_bytes(1))
+        .test()
         .unwrap_err();
     assert!(matches!(
         error.root_cause(),
@@ -229,75 +254,54 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
         })
     ));
     assert_eq!(attempts.load(Ordering::Relaxed), 0);
-    assert_eq!(archive.test(None).unwrap_err().kind(), ErrorKind::Io);
+    assert_eq!(archive.test().unwrap_err().kind(), ErrorKind::Io);
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
-    let mut archive = ArchiveReader::read_owned(bytes).unwrap();
-    let ParsedFile::Rar50Plus(typed) = &mut archive else {
-        unreachable!()
-    };
-    for block in &mut typed.blocks {
-        if let Block::File(file) = block {
-            file.hash = None;
-            file.data_crc32 = Some(0);
-        }
+    let mut bytes = bytes;
+    edit_rar50(&mut bytes, b"payload", |file| file.crc32 = 0);
+    let archive = Archive::open(bytes).unwrap();
+    let (seen, result) = verified(&archive);
+    for error in [archive.test().unwrap_err(), result.unwrap_err()] {
+        assert!(matches!(
+            error.root_cause(),
+            Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+        ));
     }
-    let mut seen = 0;
-    let error = archive
-        .test_with_options_and_callback(ArchiveReadOptions::new(), |_| {
-            seen += 1;
-            Ok(())
-        })
-        .unwrap_err();
-    assert!(matches!(
-        error.root_cause(),
-        Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
-    ));
-    assert_eq!(
-        seen, 0,
-        "failed parallel verification publishes no metadata"
-    );
+    assert_eq!(seen, [b""; 0], "a failed member is not said to be verified");
 }
 
 #[test]
 fn cancellation_during_payload_read_is_not_hidden_or_reported_as_success() {
     let (bytes, _) = late_filtered();
-    let token = ReadCancellation::new();
-    let (archive, attempts) = reader(bytes, false, Some(token.clone()));
-    let mut seen = 0;
-    let error = archive
-        .test_with_options_and_callback(ArchiveReadOptions::new().with_cancellation(&token), |_| {
-            seen += 1;
-            Ok(())
-        })
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Cancelled);
-    assert_eq!(
-        attempts.load(Ordering::Relaxed),
-        1,
-        "default buffered verification reads the packed stream once"
-    );
-    assert_eq!(seen, 0);
+    type Read = fn(&Archive<'_>) -> (Vec<Vec<u8>>, Result<()>);
+    let test: Read = |archive| (Vec::new(), archive.test());
+    for read in [test, verified] {
+        let token = ReadCancellation::new();
+        let (archive, attempts) = reader(bytes.clone(), false, Some(token.clone()));
+        let (seen, result) = read(&archive.with(|options| options.cancellation(&token)));
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            1,
+            "default buffered verification reads the packed stream once"
+        );
+        assert_eq!(seen, [b""; 0]);
+    }
 }
 
 #[test]
 fn filtered_member_above_the_default_buffer_limit_streams_once() {
-    let (bytes, _) = late_filtered();
-    let (mut archive, attempts) = reader(bytes, false, None);
-    let required = 16 * 1024 * 1024 + 1;
-    let ParsedFile::Rar50Plus(typed) = &mut archive else {
-        unreachable!()
-    };
-    for block in &mut typed.blocks {
-        if let Block::File(file) = block {
-            file.unpacked_size = required;
-        }
-    }
+    let (mut bytes, _) = late_filtered();
+    edit_rar50(&mut bytes, b"payload", |file| {
+        file.unpacked_size = 16 * 1024 * 1024 + 1;
+    });
+    let (archive, attempts) = reader(bytes, false, None);
     // The size claims more output than the packed stream holds, so streaming
     // it ends early. What it produced matches the checksum, so the member
     // passes (#488), and the reader does not go back for a second pass.
-    archive.test(None).unwrap();
+    archive.test().unwrap();
     let error = archive
-        .test_with_options(ArchiveReadOptions::new().with_strict_member_sizes(true))
+        .with(|_| ReadOptions::new().strict_member_sizes(true))
+        .test()
         .unwrap_err();
     assert!(matches!(error.root_cause(), Error::MemberEndedEarly { .. }));
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
@@ -308,30 +312,28 @@ fn filtered_member_above_the_default_buffer_limit_streams_once() {
 fn filtered_encrypted_verification_detects_corruption() {
     let (_, data) = late_filtered();
     let policy = FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, 300 * 1024..data.len()));
-    let bytes = Rar50Writer::new(options())
+    let mut bytes = Rar50Writer::new(options())
         .entry(entry(b"payload", data.clone()).with_password(b"secret"))
         .filter_policy(policy)
         .finish()
         .unwrap();
-    let mut archive = ArchiveReader::read_owned(bytes).unwrap();
-    let exact =
-        ArchiveReadOptions::with_password(b"secret").with_max_total_output_bytes(data.len() as u64);
-    archive.test_with_options(exact).unwrap();
+    let archive = Archive::open(bytes.clone()).unwrap();
+    let exact = ReadOptions::new()
+        .password(b"secret")
+        .max_total_output_bytes(data.len() as u64);
+    archive.with(|_| exact.clone()).test().unwrap();
     assert_eq!(
-        archive.read_member_at(0, Some(b"secret")).unwrap().unwrap(),
+        reading::read_at(&archive.with(|options| options.password(b"secret")), 0).unwrap(),
         data
     );
-    let ParsedFile::Rar50Plus(typed) = &mut archive else {
-        unreachable!()
-    };
-    for block in &mut typed.blocks {
-        if let Block::File(file) = block {
-            file.hash = None;
-            file.data_crc32 = Some(0);
-        }
-    }
+    edit_rar50(&mut bytes, b"payload", |file| file.crc32 = 0);
+    let archive = Archive::open(bytes).unwrap();
     assert!(matches!(
-        archive.test_with_options(exact).unwrap_err().root_cause(),
+        archive
+            .with(|_| exact.clone())
+            .test()
+            .unwrap_err()
+            .root_cause(),
         Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
     ));
 }
@@ -346,13 +348,13 @@ fn callbacks_are_ordered_and_callback_cancellation_and_errors_abort() {
     builder
         .add_bytes(b"last".to_vec(), vec![], None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     let mut seen = Vec::new();
     archive
-        .test_with_options_and_callback(ArchiveReadOptions::new(), |meta| {
-            seen.push((meta.name.clone(), meta.is_directory));
+        .extract_to(Verified(|member: &ArchiveMember| {
+            seen.push((member.meta.name.clone(), member.meta.is_directory));
             Ok(())
-        })
+        }))
         .unwrap();
     assert_eq!(
         seen,
@@ -366,26 +368,24 @@ fn callbacks_are_ordered_and_callback_cancellation_and_errors_abort() {
     let mut seen = 0;
     assert_eq!(
         archive
-            .test_with_options_and_callback(
-                ArchiveReadOptions::new().with_cancellation(&token),
-                |_| {
-                    seen += 1;
-                    token.cancel();
-                    Ok(())
-                }
-            )
+            .with(|options| options.cancellation(&token))
+            .extract_to(Verified(|_: &ArchiveMember| {
+                seen += 1;
+                token.cancel();
+                Ok(())
+            }))
             .unwrap_err()
             .kind(),
         ErrorKind::Cancelled
     );
     assert_eq!(seen, 1);
+    let refuse = |_: &ArchiveMember| Err(Error::InvalidArgument("callback refused"));
     assert_eq!(
         archive
-            .test_with_options_and_callback(ArchiveReadOptions::new(), |_| Err(
-                Error::InvalidArgument("callback refused")
-            ))
-            .unwrap_err(),
-        Error::InvalidArgument("callback refused")
+            .extract_to(Verified(refuse))
+            .unwrap_err()
+            .root_cause(),
+        &Error::InvalidArgument("callback refused")
     );
 }
 
@@ -404,38 +404,23 @@ fn legacy_callbacks_and_volume_api_preserve_order_and_output_limits() {
         builder
             .add_bytes(b"last".to_vec(), b"last".to_vec(), None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let exact = ArchiveReadOptions::new().with_max_total_output_bytes(9);
-        let mut seen = Vec::new();
-        archive
-            .test_with_options_and_callback(exact, |meta| {
-                seen.push(meta.name.clone());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(seen, [b"first".to_vec(), b"dir".to_vec(), b"last".to_vec()]);
-        let mut volume_seen = Vec::new();
-        test_volumes_with_options_and_callback(std::slice::from_ref(&archive), exact, |meta| {
-            volume_seen.push(meta.name.clone());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(volume_seen, seen);
-        let mut seen = Vec::new();
-        let error = archive
-            .test_with_options_and_callback(exact.with_max_total_output_bytes(8), |meta| {
-                seen.push(meta.name.clone());
-                Ok(())
-            })
-            .unwrap_err();
-        assert!(matches!(
-            error.root_cause(),
-            Error::LimitExceeded(rars::LimitDetail {
-                kind: rars::LimitKind::TotalOutput,
-                ..
-            })
-        ));
-        assert_eq!(seen, [b"first".to_vec(), b"dir".to_vec()]);
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let exact = archive.with(|options| options.max_total_output_bytes(9));
+        exact.test().unwrap();
+        let names = [b"first".to_vec(), b"dir".to_vec(), b"last".to_vec()];
+        assert_eq!(verified(&exact), (names.to_vec(), Ok(())));
+        let short = archive.with(|options| options.max_total_output_bytes(8));
+        let (seen, result) = verified(&short);
+        for error in [short.test().unwrap_err(), result.unwrap_err()] {
+            assert!(matches!(
+                error.root_cause(),
+                Error::LimitExceeded(rars::LimitDetail {
+                    kind: rars::LimitKind::TotalOutput,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(seen, names[..2]);
     }
 }
 
@@ -453,24 +438,21 @@ fn solid_and_encrypted_verification_preserves_history_and_exact_output_budgets()
         for name in [b"first".to_vec(), b"second".to_vec()] {
             builder.add_bytes(name, data.clone(), None, None).unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let mut options =
-            ArchiveReadOptions::new().with_max_total_output_bytes((data.len() * 2) as u64);
-        options.password = encrypted.then_some(b"secret".as_slice());
-        let mut seen = Vec::new();
-        archive
-            .test_with_options_and_callback(options, |meta| {
-                seen.push(meta.name.clone());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(seen, [b"first".to_vec(), b"second".to_vec()]);
-        archive
-            .test_with_options(options.with_max_rar50_buffered_member_bytes(0))
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let options = reading::password(encrypted.then_some(b"secret"))
+            .max_total_output_bytes((data.len() * 2) as u64);
+        let given = archive.with(|_| options);
+        given.test().unwrap();
+        let names = vec![b"first".to_vec(), b"second".to_vec()];
+        assert_eq!(verified(&given), (names, Ok(())));
+        given
+            .with(|options| options.max_rar50_buffered_member_bytes(0))
+            .test()
             .unwrap();
         if encrypted {
             assert!(archive
-                .test_with_options(ArchiveReadOptions::with_password(b"wrong"))
+                .with(|_| ReadOptions::new().password(b"wrong"))
+                .test()
                 .is_err());
         }
     }
@@ -493,47 +475,19 @@ fn split_filtered_encrypted_and_solid_members_use_verification_without_duplicate
                 } else {
                     index.to_string()
                 };
-                ArchiveReader::read_path_with_options(
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("tests/fixtures/rar50")
-                        .join(format!("{prefix}.part{number}.rar")),
-                    ArchiveReadOptions::with_optional_password(password),
-                )
-                .unwrap()
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/rar50")
+                    .join(format!("{prefix}.part{number}.rar"))
             })
             .collect();
-        let mut expected = Vec::new();
-        rars::extract_volumes_to_with_options(
-            &volumes,
-            ArchiveReadOptions::with_optional_password(password)
-                .with_max_rar50_buffered_member_bytes(u64::MAX),
-            |meta| {
-                expected.push(meta.name.clone());
-                Ok(Box::new(io::sink()))
-            },
-        )
-        .unwrap();
-        let mut seen = Vec::new();
-        test_volumes_with_options_and_callback(
-            &volumes,
-            ArchiveReadOptions::with_optional_password(password),
-            |meta| {
-                seen.push(meta.name.clone());
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(seen, expected, "{prefix}");
+        let archive = Archive::open_with_options(volumes, reading::password(password)).unwrap();
+        archive.test().unwrap();
+        let members = archive.members().unwrap().iter();
+        let expected: Vec<_> = members.map(|member| member.meta.name.clone()).collect();
+        assert_eq!(verified(&archive), (expected.clone(), Ok(())), "{prefix}");
+        let buffered = archive.with(|options| options.max_rar50_buffered_member_bytes(u64::MAX));
+        assert_eq!(verified(&buffered), (expected, Ok(())), "{prefix}");
     }
-    let (bytes, data) = late_filtered();
-    let parsed = ArchiveReader::read_owned(bytes).unwrap();
-    // A real filtered archive also exercises the volume API with one physical
-    // volume; fragmented filters are covered below.
-    test_volumes_with_options(
-        &[parsed],
-        ArchiveReadOptions::new().with_max_total_output_bytes(data.len() as u64),
-    )
-    .unwrap();
 }
 
 #[test]
@@ -551,40 +505,27 @@ fn fragmented_filtered_verification_charges_once_and_preserves_scratch_limits() 
         &rars::WriterResources::new(64 * 1024 * 1024).with_temp_dir(root.to_path_buf()),
     )
     .unwrap();
-    let volumes = sink
-        .take()
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect::<Vec<_>>();
+    let volumes = sink.take();
     assert!(volumes.len() > 1);
-    let exact = ArchiveReadOptions::new().with_max_total_output_bytes(data.len() as u64);
-    let mut seen = Vec::new();
-    test_volumes_with_options_and_callback(&volumes, exact, |meta| {
-        seen.push(meta.name.clone());
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(seen, [b"payload".to_vec()]);
-    test_volumes_with_options(&volumes, exact.with_max_rar50_buffered_member_bytes(0)).unwrap();
+    let exact = ReadOptions::new().max_total_output_bytes(data.len() as u64);
+    let archive = Archive::open_with_options(volumes, exact).unwrap();
+    archive.test().unwrap();
+    assert_eq!(verified(&archive), (vec![b"payload".to_vec()], Ok(())));
+    let streamed = archive.with(|options| options.max_rar50_buffered_member_bytes(0));
+    streamed.test().unwrap();
     let scratch =
         rars::Rar50Scratch::new(&*root, 2 * 1024 * 1024).with_filter_memory_limit(128 * 1024);
-    test_volumes_with_options(
-        &volumes,
-        exact
-            .with_max_rar50_buffered_member_bytes(0)
-            .with_rar50_scratch(&scratch),
-    )
-    .unwrap();
+    streamed
+        .with(|options| options.rar50_scratch(scratch))
+        .test()
+        .unwrap();
     let small = rars::Rar50Scratch::new(&*root, 1).with_filter_memory_limit(128 * 1024);
     assert_eq!(
-        test_volumes_with_options(
-            &volumes,
-            exact
-                .with_max_rar50_buffered_member_bytes(0)
-                .with_rar50_scratch(&small)
-        )
-        .unwrap_err()
-        .kind(),
+        streamed
+            .with(|options| options.rar50_scratch(small))
+            .test()
+            .unwrap_err()
+            .kind(),
         ErrorKind::ResourceLimit
     );
 }
@@ -593,38 +534,33 @@ fn fragmented_filtered_verification_charges_once_and_preserves_scratch_limits() 
 fn split_callbacks_preserve_cancellation_errors_and_incomplete_volume_detection() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rar50");
     let volumes = (1..=3)
-        .map(|index| {
-            ArchiveReader::read_path(fixture.join(format!("multivol.part{index}.rar"))).unwrap()
-        })
+        .map(|index| fixture.join(format!("multivol.part{index}.rar")))
         .collect::<Vec<_>>();
+    let archive = Archive::open(&volumes[..]).unwrap();
     let token = ReadCancellation::new();
     let mut seen = 0;
-    let error = test_volumes_with_options_and_callback(
-        &volumes,
-        ArchiveReadOptions::new().with_cancellation(&token),
-        |_| {
+    let error = archive
+        .with(|options| options.cancellation(&token))
+        .extract_to(Verified(|_: &ArchiveMember| {
             seen += 1;
             token.cancel();
             Ok(())
-        },
-    )
-    .unwrap_err();
+        }))
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Cancelled);
     assert_eq!(seen, 1);
+    let refuse = |_: &ArchiveMember| Err(Error::InvalidArgument("callback refused"));
     assert_eq!(
-        test_volumes_with_options_and_callback(&volumes, ArchiveReadOptions::new(), |_| Err(
-            Error::InvalidArgument("callback refused")
-        ))
-        .unwrap_err(),
-        Error::InvalidArgument("callback refused")
+        archive
+            .extract_to(Verified(refuse))
+            .unwrap_err()
+            .root_cause(),
+        &Error::InvalidArgument("callback refused")
     );
-    let error = test_volumes_with_options(&volumes[..2], ArchiveReadOptions::new()).unwrap_err();
-    assert!(matches!(error.root_cause(), Error::MissingVolume));
-    let error = test_volumes_with_options(&volumes[1..], ArchiveReadOptions::new()).unwrap_err();
-    assert!(matches!(
-        error.root_cause(),
-        Error::InvalidHeader("RAR 5 split entry is missing its first part")
-    ));
+    for cut in [&volumes[..2], &volumes[1..]] {
+        let error = Archive::open(cut).unwrap().test().unwrap_err();
+        assert!(matches!(error.root_cause(), Error::MissingVolume));
+    }
 }
 
 #[test]
@@ -643,15 +579,10 @@ fn testing_reports_the_same_members_and_failure_at_any_thread_count() {
         }
         let mut bytes = builder.to_bytes().unwrap();
         let test = |bytes: &[u8], threads| {
-            let archive = ArchiveReader::read_owned(bytes.to_vec()).unwrap();
-            let mut seen = Vec::new();
-            let result = archive.test_with_options_and_callback(
-                ArchiveReadOptions::new().with_threads(threads),
-                |meta| {
-                    seen.push(meta.name.clone());
-                    Ok(())
-                },
-            );
+            let archive = Archive::open(bytes.to_vec()).unwrap();
+            let archive = archive.with(|options| options.threads(threads));
+            let (seen, result) = verified(&archive);
+            assert_eq!(archive.test(), result);
             (seen, result.map_err(|error| error.kind()))
         };
         let (seen, result) = test(&bytes, 1);

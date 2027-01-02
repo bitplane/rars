@@ -18,7 +18,9 @@ pub enum Input {
     /// A whole file, held in memory.
     Bytes(Vec<u8>),
     /// An open source, read from its start wherever it is positioned. It is
-    /// kept until the archive is dropped, and must not change before then.
+    /// kept until the archive is dropped, and must not change before then. Like a
+    /// file, one of an archive that isn't solid may still be cut short after
+    /// the members yet to be read, so reading them last to first can free space.
     Reader(Box<dyn ReadSeek>),
     /// From [`Archive::into_input`](crate::Archive::into_input).
     #[doc(hidden)]
@@ -26,14 +28,25 @@ pub enum Input {
 }
 
 #[doc(hidden)]
-pub struct OpenedFile(pub(crate) ParsedFile);
+pub struct OpenedFile(ParsedFile);
+
+impl OpenedFile {
+    pub(crate) fn into_parsed(self) -> ParsedFile {
+        self.0
+    }
+}
 
 impl Input {
     pub fn reader(reader: impl Read + Seek + Send + 'static) -> Self {
         Self::Reader(Box::new(reader))
     }
 
-    pub(super) fn parse(self, session: &mut ReadSession<'_>) -> Result<ParsedFile> {
+    /// Takes over a file that was parsed already.
+    pub(crate) fn opened(file: ParsedFile) -> Self {
+        Self::Opened(Box::new(OpenedFile(file)))
+    }
+
+    pub(crate) fn parse(self, session: &mut ReadSession<'_>) -> Result<ParsedFile> {
         match self {
             // It is opened again for each read, perhaps from another directory.
             Self::Path(path) => session.read_path(std::path::absolute(path)?),

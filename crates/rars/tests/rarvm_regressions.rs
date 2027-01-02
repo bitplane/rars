@@ -1,10 +1,10 @@
 use crate::fixtures;
+use crate::reading;
 use crate::sinks;
 use fixtures::fixture;
 
 use rars::crc32::crc32;
-use rars::rar15_40::Archive;
-use rars::{ArchiveReadOptions, Error, ErrorKind, Result};
+use rars::{Archive, Error, ErrorKind, ReadOptions, Result};
 
 struct CollectedEntry {
     name: Vec<u8>,
@@ -12,14 +12,17 @@ struct CollectedEntry {
 }
 
 fn collect_extract(archive: &Archive) -> Result<Vec<CollectedEntry>> {
-    collect_extract_with(archive, ArchiveReadOptions::default())
+    collect_extract_with(archive, ReadOptions::new())
 }
 
 fn collect_extract_with(
     archive: &Archive,
-    options: ArchiveReadOptions<'_>,
+    options: ReadOptions<'_>,
 ) -> Result<Vec<CollectedEntry>> {
-    let entries = sinks::collect(|open| archive.extract_to(options, open))?;
+    let entries = sinks::collect(|open| {
+        let archive = archive.with(|_| options);
+        archive.extract_to(reading::writers(open)).map(drop)
+    })?;
     Ok(entries
         .into_iter()
         .map(|(meta, data)| CollectedEntry {
@@ -35,10 +38,10 @@ fn solid_e8_filters_use_member_relative_offsets() {
     let expected_exe =
         std::fs::read(fixture("rar15_40/rarvm/solid_e8_filter_payload.exe")).unwrap();
     let archive =
-        Archive::parse_path(fixture("rar15_40/rarvm/solid_e8_filter_member_offset.rar")).unwrap();
-    let files: Vec<_> = archive.files().collect();
+        Archive::open(fixture("rar15_40/rarvm/solid_e8_filter_member_offset.rar")).unwrap();
+    let files: Vec<_> = archive.as_rar15_40().unwrap().files().collect();
 
-    assert!(archive.main.is_solid());
+    assert!(archive.as_rar15_40().unwrap().main.is_solid());
     assert_eq!(files.len(), 2);
     assert_eq!(files[0].name, b"lead.txt");
     assert_eq!(files[0].pack_size, 76);
@@ -57,14 +60,14 @@ fn solid_e8_filters_use_member_relative_offsets() {
 #[test]
 fn non_standard_vm_filter_uses_generic_executor() {
     let archive =
-        Archive::parse_path(fixture("rar15_40/rarvm/generic_delta_padding_mutation.rar")).unwrap();
-    let files: Vec<_> = archive.files().collect();
+        Archive::open(fixture("rar15_40/rarvm/generic_delta_padding_mutation.rar")).unwrap();
+    let files: Vec<_> = archive.as_rar15_40().unwrap().files().collect();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, b"itanium_synthetic_bundles.bin");
     assert_eq!(files[0].unp_size, 1_048_576);
     assert_eq!(files[0].file_crc, 0x3908_6451);
 
-    let options = ArchiveReadOptions::new().with_rar3_vm_programs(true);
+    let options = ReadOptions::new().rar3_vm_programs(true);
     let extracted = collect_extract_with(&archive, options).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].data.len(), 1_048_576);
@@ -74,7 +77,7 @@ fn non_standard_vm_filter_uses_generic_executor() {
 #[test]
 fn non_standard_vm_filter_is_refused_by_default() {
     let archive =
-        Archive::parse_path(fixture("rar15_40/rarvm/generic_delta_padding_mutation.rar")).unwrap();
+        Archive::open(fixture("rar15_40/rarvm/generic_delta_padding_mutation.rar")).unwrap();
 
     let error = match collect_extract(&archive) {
         Err(error) => error,
@@ -92,8 +95,7 @@ fn non_standard_vm_filter_is_refused_by_default() {
 fn standard_filters_run_without_allowing_vm_programs() {
     // Every other fixture here uses only the six standard programs, which run
     // as native code whatever the option says.
-    let archive =
-        Archive::parse_path(fixture("rar15_40/rarvm/ppmd_embedded_vm_filter.rar")).unwrap();
+    let archive = Archive::open(fixture("rar15_40/rarvm/ppmd_embedded_vm_filter.rar")).unwrap();
     let extracted = collect_extract(&archive).unwrap();
     assert_eq!(crc32(&extracted[0].data), 0xa0fa_ad59);
 }
@@ -103,9 +105,8 @@ fn ppmd_embedded_vm_filter_is_applied() {
     // Generated with RAR 3.00 using `-m5 -mc10:16t+ -mce+`: text/PPMd is
     // forced for the member while the x86 executable filter is also forced,
     // so the filter record is carried by PPMd escape 3 instead of LZ symbols.
-    let archive =
-        Archive::parse_path(fixture("rar15_40/rarvm/ppmd_embedded_vm_filter.rar")).unwrap();
-    let files: Vec<_> = archive.files().collect();
+    let archive = Archive::open(fixture("rar15_40/rarvm/ppmd_embedded_vm_filter.rar")).unwrap();
+    let files: Vec<_> = archive.as_rar15_40().unwrap().files().collect();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, b"ppmd_branch_mix.bin");
     assert_eq!(files[0].pack_size, 3_351);
@@ -123,8 +124,7 @@ fn wide_e8e9_filter_blocks_use_32_bit_encoded_sizes() {
     // WinRAR 6.02 (`-ma4 -m5 -mcE+`) cuts 64 KiB E8E9 blocks over a synthetic
     // executable image. A block size of 0x10000 does not fit the 16-bit
     // integer form, so the filter control stream carries 32-bit integers.
-    let archive =
-        Archive::parse_path(fixture("rar15_40/rarvm/x86_e8e9_64k_blocks_rar602.rar")).unwrap();
+    let archive = Archive::open(fixture("rar15_40/rarvm/x86_e8e9_64k_blocks_rar602.rar")).unwrap();
     let extracted = collect_extract(&archive).unwrap();
 
     assert_eq!(extracted.len(), 1);
@@ -141,7 +141,7 @@ fn vm_delta_filter_accepts_more_than_thirty_two_channels() {
             expected.push((channel * 7 + row * 3) as u8);
         }
     }
-    let archive = Archive::parse_path(fixture("rar15_40/rarvm/delta_64_channels.rar")).unwrap();
+    let archive = Archive::open(fixture("rar15_40/rarvm/delta_64_channels.rar")).unwrap();
 
     let extracted = collect_extract(&archive).unwrap();
 
@@ -162,9 +162,9 @@ fn generic_program_reads_static_data_through_a_called_subroutine() {
         .map(|(index, byte)| byte ^ table[index & 3])
         .collect();
     let archive =
-        Archive::parse_path(fixture("rar15_40/rarvm/generic_static_data_call_ret.rar")).unwrap();
+        Archive::open(fixture("rar15_40/rarvm/generic_static_data_call_ret.rar")).unwrap();
 
-    let options = ArchiveReadOptions::new().with_rar3_vm_programs(true);
+    let options = ReadOptions::new().rar3_vm_programs(true);
     let extracted = collect_extract_with(&archive, options).unwrap();
 
     assert_eq!(extracted.len(), 1);

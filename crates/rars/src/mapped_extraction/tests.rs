@@ -198,25 +198,20 @@ impl Set {
     fn expected_with(&self, restore_times: bool, restore_modes: bool) -> Tree {
         let plain = self.root.join("plain");
         fs::create_dir_all(&plain).unwrap();
-        let archives: Vec<crate::ParsedFile> = self
-            .volumes
-            .iter()
-            .zip(&self.names)
-            .map(|(bytes, name)| {
-                fs::write(plain.join(name), bytes).unwrap();
-                let options = crate::ArchiveReadOptions {
-                    password: self.password.as_deref(),
-                    ..Default::default()
-                };
-                crate::ArchiveReader::read_path_with_options(plain.join(name), options).unwrap()
-            })
-            .collect();
+        let volumes = self.volumes.iter().zip(&self.names).map(|(bytes, name)| {
+            fs::write(plain.join(name), bytes).unwrap();
+            plain.join(name)
+        });
+        let options = crate::ReadOptions::with_optional_password(self.password.as_deref());
+        let archive =
+            crate::Archive::open_with_options(volumes.collect::<Vec<_>>(), options).unwrap();
         let expected = self.root.join("expected");
-        let mut options = crate::ExtractDirOptions::default()
-            .with_restore_times(restore_times)
-            .with_restore_modes(restore_modes);
-        options.read.password = self.password.as_deref();
-        crate::extract_volumes_to_dir(&archives, &expected, &options).unwrap();
+        let options = crate::ExtractOptions::new()
+            .restore_times(restore_times)
+            .restore_modes(restore_modes);
+        archive
+            .extract_all_with_options(&expected, options)
+            .unwrap();
         tree(&expected)
     }
 
@@ -4267,7 +4262,7 @@ fn extraction_marks_its_last(set: &Set) -> bool {
         ..Default::default()
     };
     let last = set.volumes.last().unwrap().clone();
-    let archive = crate::ArchiveReader::read_owned_with_options(last, options).unwrap();
+    let archive = crate::ArchiveReader::read_with_options(&last, options).unwrap();
     archive.has_next_volume() == Some(false)
 }
 
@@ -5282,12 +5277,8 @@ fn a_member_whose_data_is_not_its_declared_size_fails_as_extractall_refuses_it()
             );
             assert!(tree(&set.out()).is_empty(), "{version:?} {declared}");
 
-            let archive = crate::ArchiveReader::read_owned(volume).unwrap();
-            let refused = crate::extract_volumes_to_dir(
-                &[archive],
-                set.root.join("expected"),
-                &crate::ExtractDirOptions::default(),
-            );
+            let archive = crate::Archive::open(volume).unwrap();
+            let refused = archive.extract_all(set.root.join("expected"));
             assert!(refused.is_err(), "{version:?} declaring {declared}");
         }
     }
@@ -6478,7 +6469,7 @@ fn a_set_whose_last_volumes_never_come_is_not_extracted_as_if_it_ended_there() {
                 builder.store(false)
             });
             for present in 1..volumes.len() {
-                let last = crate::ArchiveReader::read_owned(volumes[present - 1].clone()).unwrap();
+                let last = crate::ArchiveReader::read(&volumes[present - 1].clone()).unwrap();
                 if last.members().last().unwrap().meta.is_split_after {
                     continue;
                 }
@@ -9533,12 +9524,8 @@ fn a_member_never_replaces_what_is_already_in_its_place() {
             assert_eq!(tree(&set.out()).get(path), Some(entry), "{taken_by}");
         }
 
-        let archives: Vec<_> = volumes
-            .iter()
-            .map(|volume| crate::ArchiveReader::read_owned(volume.clone()).unwrap())
-            .collect();
-        let options = crate::ExtractDirOptions::default();
-        assert!(crate::extract_volumes_to_dir(&archives, set.out(), &options).is_err());
+        let archive = crate::Archive::open(&volumes[..]).unwrap();
+        assert!(archive.extract_all(set.out()).is_err());
     }
 }
 
@@ -9709,12 +9696,8 @@ fn a_member_is_not_taken_for_an_earlier_one_of_its_name() {
     let first = MemberState::Verified(Some(path.clone()));
     assert_eq!(states, [first, MemberState::Failed]);
     assert_eq!(fs::read(&path).unwrap(), data);
-    let archives: Vec<_> = volumes
-        .iter()
-        .map(|volume| crate::ArchiveReader::read_owned(volume.clone()).unwrap())
-        .collect();
-    let options = crate::ExtractDirOptions::default();
-    let refused = crate::extract_volumes_to_dir(&archives, set.root.join("expected"), &options);
+    let archive = crate::Archive::open(&volumes[..]).unwrap();
+    let refused = archive.extract_all(set.root.join("expected"));
     assert!(refused.is_err());
 }
 

@@ -1897,7 +1897,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures");
         let mut legacy = rars::rar13::Archive::parse_path_with_options(
             root.join("rar13/FCOMM.RAR"),
-            rars::ArchiveReadOptions::default(),
+            rars::ReadOptions::new(),
         )
         .unwrap();
         let entry = legacy
@@ -1914,7 +1914,7 @@ mod tests {
 
         let mut authenticity = rars::rar13::Archive::parse_path_with_options(
             root.join("rar13/rar140_av/rar140_av_patched.rar"),
-            rars::ArchiveReadOptions::default(),
+            rars::ReadOptions::new(),
         )
         .unwrap();
         authenticity.main.extra.clear();
@@ -1926,7 +1926,7 @@ mod tests {
 
         let mut legacy15 = rars::rar15_40::Archive::parse_path_with_options(
             root.join("rar15_40/rars_generated/comments.rar"),
-            rars::ArchiveReadOptions::default(),
+            rars::ReadOptions::new(),
         )
         .unwrap();
         let file = legacy15
@@ -1946,7 +1946,7 @@ mod tests {
 
         let mut modern = rars::rar50::Archive::parse_path_with_options(
             root.join("rar50/with_all_services.rar"),
-            rars::ArchiveReadOptions::default(),
+            rars::ReadOptions::new(),
         )
         .unwrap();
         let file = modern

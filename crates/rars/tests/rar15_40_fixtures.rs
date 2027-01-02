@@ -1,6 +1,7 @@
 #[cfg(feature = "write")]
 use crate::data;
 use crate::fixtures;
+use crate::reading;
 use crate::scratch;
 use crate::sinks;
 #[cfg(feature = "write")]
@@ -17,16 +18,19 @@ use crate::family_writers::rar15_40::{
     write_stored_archive_with_comment, write_stored_volumes, FileEntry, StoredEntry, WriterOptions,
 };
 use rars::crc32::crc32;
-use rars::rar15_40::{extract_volumes_to, Archive, Block, ExtractedEntryMeta, NewSubKind};
 #[cfg(feature = "recovery")]
-use rars::rar15_40::{repair_rev3_volumes_to, ProtectHeader};
+use rars::rar15_40::ProtectHeader;
+use rars::rar15_40::{Archive, Block, NewSubKind};
 #[cfg(feature = "write")]
 use rars::rar15_40::{FilterKind, FilterPolicy, FilterSpec, Rar29Method};
 #[cfg(feature = "write")]
 use rars::ArchiveVersion;
 #[cfg(feature = "write")]
 use rars::FeatureSet;
-use rars::{detect_archive_family, ArchiveFamily, ArchiveReadOptions, Error};
+use rars::{
+    detect_archive_family, ArchiveFamily, ArchiveMember, ArchiveMemberRef, Error,
+    ExtractionDecision, Source, StoredTimestamp,
+};
 use std::cell::RefCell;
 use std::io::Write;
 #[cfg(feature = "write")]
@@ -111,13 +115,17 @@ struct CollectedEntry {
 }
 
 impl CollectedEntry {
-    fn new((meta, data): (ExtractedEntryMeta, Vec<u8>)) -> Self {
+    fn new((member, data): (ArchiveMember, Vec<u8>)) -> Self {
+        let meta = member.meta;
+        let Some(StoredTimestamp::DosLocal(file_time)) = meta.stored_modification_time() else {
+            panic!("a DOS time");
+        };
         Self {
             name: meta.name,
             data,
-            file_time: meta.file_time,
-            attr: meta.attr,
-            host_os: meta.host_os,
+            file_time,
+            attr: meta.file_attr as u32,
+            host_os: meta.host_os.unwrap() as u8,
             is_directory: meta.is_directory,
         }
     }
@@ -169,9 +177,7 @@ fn reports_no_refinement_without_an_extended_time() {
 #[test]
 fn rejects_a_block_header_that_does_not_advance() {
     let data = std::fs::read(fixture("rar15_40/zero_head_size.rar")).unwrap();
-    assert!(Archive::parse(&data)
-        .and_then(|archive| collect_extract(&archive))
-        .is_err());
+    assert!(collect_extract(&data).is_err());
 }
 
 /// A compressed file header can legitimately describe an empty member without
@@ -190,7 +196,7 @@ fn extracts_a_compressed_empty_member_without_a_bitstream() {
     assert_eq!(file.pack_size, 0);
     assert_eq!(file.unp_size, 0);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&data).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"empty.bin");
     assert!(extracted[0].data.is_empty());
@@ -206,8 +212,7 @@ fn extracts_a_compressed_empty_member_without_a_bitstream() {
 #[test]
 fn rar15_ignores_a_cleared_solid_flag_below_unpack20() {
     let data = std::fs::read(fixture("rar15_40/solid_flag_cleared_rar15.rar")).unwrap();
-    let archive = Archive::parse(&data).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&data).unwrap();
 
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data.len(), 2700);
@@ -215,15 +220,26 @@ fn rar15_ignores_a_cleared_solid_flag_below_unpack20() {
     assert_eq!(extracted[0].data, extracted[1].data);
 }
 
-fn collect_extract(archive: &Archive) -> Result<Vec<CollectedEntry>, Error> {
-    collect_extract_with_password(archive, None)
+fn collect_extract(bytes: &[u8]) -> Result<Vec<CollectedEntry>, Error> {
+    collect_extract_with_password(bytes, None)
 }
 
 fn collect_extract_with_password(
-    archive: &Archive,
+    bytes: &[u8],
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = sinks::collect(|open| archive.extract_to(read_options(password), open))?;
+    extract_source(bytes.to_vec(), password)
+}
+
+fn extract_source(
+    source: impl Into<Source>,
+    password: Option<&[u8]>,
+) -> Result<Vec<CollectedEntry>, Error> {
+    let archive = rars::Archive::open_with_options(source, reading::password(password))?;
+    let entries = sinks::collect(|open| {
+        let sink = |member: &ArchiveMember| open(member).map(ExtractionDecision::Extract);
+        archive.extract_to(sink).map(drop)
+    })?;
     Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
@@ -250,27 +266,21 @@ fn collect_file_with_password(
 ) -> Result<CollectedEntry, Error> {
     let data = Rc::new(RefCell::new(Vec::new()));
     file.write_to(archive, password, &mut Capture(Rc::clone(&data)))?;
-    Ok(CollectedEntry::new((file.metadata(), data.take())))
+    Ok(CollectedEntry::new((
+        ArchiveMemberRef::Rar15To40(file).to_owned(),
+        data.take(),
+    )))
 }
 
-fn collect_extract_volumes(archives: &[Archive]) -> Result<Vec<CollectedEntry>, Error> {
-    collect_extract_volumes_with_password(archives, None)
+fn collect_extract_volumes(volumes: &[Vec<u8>]) -> Result<Vec<CollectedEntry>, Error> {
+    collect_extract_volumes_with_password(volumes, None)
 }
 
 fn collect_extract_volumes_with_password(
-    archives: &[Archive],
+    volumes: &[Vec<u8>],
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries =
-        sinks::collect(|open| extract_volumes_to(archives, read_options(password), open))?;
-    Ok(entries.into_iter().map(CollectedEntry::new).collect())
-}
-
-fn read_options(password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
-    match password {
-        Some(password) => ArchiveReadOptions::with_password(password),
-        None => ArchiveReadOptions::default(),
-    }
+    extract_source(volumes, password)
 }
 
 #[derive(Debug, Clone)]
@@ -318,21 +328,16 @@ fn run_reference_unrar(reference: &ReferenceUnrar, archive_path: &Path) -> std::
 }
 
 #[cfg(feature = "recovery")]
-fn repair_rev3_volumes(
-    data_volumes: &[Option<&[u8]>],
-    recovery_count: usize,
-    recovery_volumes: &[(usize, &[u8])],
-) -> Result<Vec<Vec<u8>>, Error> {
+fn repair_rev3_volumes(files: &[(&str, &[u8])]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut repair = rars::VolumeRepair::new();
+    for &(name, data) in files {
+        repair.add(Some(name.as_ref()), data.to_vec())?;
+    }
     let mut repaired = Vec::new();
-    repair_rev3_volumes_to(
-        data_volumes,
-        recovery_count,
-        recovery_volumes,
-        |_, bytes| {
-            repaired.push(bytes.to_vec());
-            Ok(())
-        },
-    )?;
+    repair.repair_to(|volume| {
+        repaired.push(volume.data.to_vec());
+        Ok(())
+    })?;
     Ok(repaired)
 }
 
@@ -401,7 +406,7 @@ fn generated_rar29_e8_filtered_archive_round_trips() {
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
     assert!(file.pack_size < file.unp_size);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-e8-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -425,8 +430,7 @@ fn forced_rar29_lz_round_trips_with_each_filter_policy() {
     ] {
         let bytes =
             write_rar29_compressed_archive_with_filter_policy(&entries, options, policy).unwrap();
-        let archive = Archive::parse(&bytes).unwrap();
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
     }
 }
 
@@ -451,7 +455,7 @@ fn forced_rar29_lz_stores_unprofitable_and_empty_members() {
             let file = archive.files().next().unwrap();
             assert_eq!(file.method, 0x30);
             assert_eq!(file.pack_size, payload.len() as u64);
-            assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+            assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
         }
     }
 }
@@ -479,7 +483,7 @@ fn rar29_level_zero_stores_even_with_a_filter_policy() {
         let file = archive.files().next().unwrap();
         assert_eq!(file.method, 0x30);
         assert_eq!(file.pack_size, payload.len() as u64);
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
     }
 }
 
@@ -515,7 +519,7 @@ fn solid_rar29_writer_respects_forced_lz_and_ppmd_engines() {
             let packed = file.packed_data(&archive).unwrap();
             assert_eq!(packed[0] & 0x80 != 0, method == Rar29Method::Ppmd);
         }
-        for member in collect_extract(&archive).unwrap() {
+        for member in collect_extract(&bytes).unwrap() {
             assert_eq!(member.data, payload, "{method:?}");
         }
     }
@@ -547,7 +551,7 @@ fn generated_rar29_auto_filtered_archive_round_trips() {
     let plain_archive = Archive::parse(&plain).unwrap();
     let plain_file = plain_archive.files().next().unwrap();
     assert!(file.pack_size <= plain_file.pack_size);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-auto-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -571,7 +575,7 @@ fn generated_rar29_auto_filtered_archive_considers_delta_candidates() {
     let explicit_file = explicit_archive.files().next().unwrap();
 
     assert!(auto_file.pack_size <= explicit_file.pack_size);
-    let extracted = collect_extract(&auto_archive).unwrap();
+    let extracted = collect_extract(&auto).unwrap();
     assert_eq!(extracted[0].name, b"rar29-auto-delta-candidate.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -597,7 +601,7 @@ fn generated_rar29_auto_filtered_archive_considers_audio_candidates() {
     let explicit_file = explicit_archive.files().next().unwrap();
 
     assert!(auto_file.pack_size <= explicit_file.pack_size);
-    let extracted = collect_extract(&auto_archive).unwrap();
+    let extracted = collect_extract(&auto).unwrap();
     assert_eq!(extracted[0].name, b"rar29-auto-audio-candidate.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -631,7 +635,7 @@ fn generated_rar29_auto_filtered_archive_considers_rgb_candidates() {
     let explicit_file = explicit_archive.files().next().unwrap();
 
     assert!(auto_file.pack_size <= explicit_file.pack_size);
-    let extracted = collect_extract(&auto_archive).unwrap();
+    let extracted = collect_extract(&auto).unwrap();
     assert_eq!(extracted[0].name, b"rar29-auto-rgb-candidate.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -655,7 +659,7 @@ fn generated_rar29_auto_filtered_archive_considers_itanium_candidates() {
     let explicit_file = explicit_archive.files().next().unwrap();
 
     assert!(auto_file.pack_size <= explicit_file.pack_size);
-    let extracted = collect_extract(&auto_archive).unwrap();
+    let extracted = collect_extract(&auto).unwrap();
     assert_eq!(extracted[0].name, b"rar29-auto-itanium-candidate.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -701,7 +705,7 @@ fn generated_rar29_segmented_e8_filtered_archive_round_trips() {
 
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-segmented-e8-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -737,7 +741,7 @@ fn generated_rar29_solid_e8_filtered_archive_round_trips() {
     assert!(archive.main.is_solid());
     assert!(!files[0].is_solid());
     assert!(files[1].is_solid());
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-solid-e8-first.bin");
     assert_eq!(extracted[0].data, first);
     assert_eq!(extracted[1].name, b"rar29-solid-e8-second.bin");
@@ -767,10 +771,10 @@ fn generated_rar29_encrypted_e8_filtered_archive_round_trips() {
     assert!(file.is_encrypted());
     assert!(file.salt.is_some());
     assert_eq!(
-        member_failure(collect_extract_with_password(&archive, Some(b"wrong"))),
+        member_failure(collect_extract_with_password(&bytes, Some(b"wrong"))),
         Some(Error::WrongPasswordOrCorruptData)
     );
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"password")).unwrap();
     assert_eq!(extracted[0].name, b"rar29-encrypted-e8-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -801,7 +805,7 @@ fn generated_rar30_header_encrypted_e8_filtered_archive_round_trips() {
     assert_eq!(file.name, b"rar30-header-encrypted-e8-filtered.bin");
     assert!(file.is_encrypted());
     assert!(file.salt.is_some());
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"password")).unwrap();
     assert_eq!(extracted[0].data, payload);
 }
 
@@ -943,7 +947,7 @@ fn generated_rar29_e8e9_filtered_archive_round_trips() {
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
     assert!(file.pack_size < file.unp_size);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-e8e9-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -973,7 +977,7 @@ fn generated_rar29_segmented_delta_filtered_archive_round_trips() {
 
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-segmented-delta-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -1043,7 +1047,7 @@ fn generated_rar29_segmented_itanium_filtered_archive_round_trips() {
 
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-segmented-itanium-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -1114,7 +1118,7 @@ fn generated_rar29_segmented_rgb_filtered_archive_round_trips() {
 
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-segmented-rgb-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -1182,7 +1186,7 @@ fn generated_rar29_segmented_audio_filtered_archive_round_trips() {
 
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].name, b"rar29-segmented-audio-filtered.bin");
     assert_eq!(extracted[0].data, payload);
 }
@@ -1209,7 +1213,7 @@ fn generated_rar29_large_delta_filter_uses_multiple_vm_records() {
 
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, payload);
 }
 
@@ -1235,7 +1239,7 @@ fn generated_rar29_large_audio_filter_uses_multiple_redeclared_vm_records() {
 
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, payload);
 }
 
@@ -1466,11 +1470,9 @@ fn extract_to_reports_rar15_entry_context_on_write_failure() {
     }
 
     let bytes = std::fs::read(fixture("rar15_40/rars_generated/stored.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
+    let archive = rars::Archive::open(bytes).unwrap();
     let error = archive
-        .extract_to(ArchiveReadOptions::default(), |_meta| {
-            Ok(Box::new(FailWriter))
-        })
+        .extract_to(reading::writers(|_meta| Ok(Box::new(FailWriter))))
         .unwrap_err();
 
     match error {
@@ -1511,7 +1513,7 @@ fn extracts_file_data_when_a_nested_legacy_comment_header_is_malformed() {
             archive.files().next().unwrap().file_comment().unwrap(),
             None
         );
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, b"payload");
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, b"payload");
     }
 }
 
@@ -1549,35 +1551,22 @@ fn extracts_stored_newsub_comments_with_and_without_encryption() {
             .unwrap()
             .file
             .is_stored());
-        let options = ArchiveReadOptions::with_optional_password(password);
+        let archive = rars::Archive::open(bytes).unwrap();
+        let with_password = archive.with(|_| reading::password(password));
+        let limited = |limit| {
+            with_password
+                .with(|options| options.max_member_output_bytes(limit))
+                .comment()
+        };
+        assert_eq!(with_password.comment().unwrap().unwrap(), plain);
+        assert_eq!(limited(plain.len() as u64).unwrap().unwrap(), plain);
         assert_eq!(
-            archive
-                .archive_comment_with_options(options)
-                .unwrap()
-                .unwrap(),
-            plain
-        );
-        assert_eq!(
-            archive
-                .archive_comment_with_options(
-                    options.with_max_member_output_bytes(plain.len() as u64)
-                )
-                .unwrap()
-                .unwrap(),
-            plain
-        );
-        assert_eq!(
-            archive
-                .archive_comment_with_options(
-                    options.with_max_member_output_bytes(plain.len() as u64 - 1)
-                )
-                .unwrap_err()
-                .kind(),
+            limited(plain.len() as u64 - 1).unwrap_err().kind(),
             rars::ErrorKind::ResourceLimit
         );
         if password.is_some() {
             assert_eq!(
-                archive.archive_comment().unwrap_err().kind(),
+                archive.comment().unwrap_err().kind(),
                 rars::ErrorKind::PasswordRequired
             );
         }
@@ -1627,37 +1616,28 @@ fn extracts_compressed_legacy_comment_blocks_with_rar15_and_rar20_coding() {
         bytes[7..9].copy_from_slice(&crc.to_le_bytes());
         bytes.extend_from_slice(&comment);
         bytes.extend_from_slice(&original[20..]);
-        let parsed = Archive::parse(&bytes).unwrap();
-        assert_eq!(parsed.archive_comment().unwrap().unwrap(), plain);
+        let parsed = rars::Archive::open(bytes.clone()).unwrap();
+        assert_eq!(parsed.comment().unwrap().unwrap(), plain);
         assert_eq!(
             parsed
-                .archive_comment_with_options(
-                    ArchiveReadOptions::new().with_max_reader_workspace_bytes(1024),
-                )
+                .with(|options| options.max_reader_workspace_bytes(1024))
+                .comment()
                 .unwrap_err()
                 .kind(),
             rars::ErrorKind::ResourceLimit,
             "{version:?} compressed comment must allocate a decoder",
         );
-        assert_eq!(
+        let limited = |limit| {
             parsed
-                .archive_comment_with_options(
-                    ArchiveReadOptions::new().with_max_member_output_bytes(plain.len() as u64),
-                )
-                .unwrap()
-                .unwrap(),
-            plain
-        );
+                .with(|options| options.max_member_output_bytes(limit))
+                .comment()
+        };
+        assert_eq!(limited(plain.len() as u64).unwrap().unwrap(), plain);
         assert_eq!(
-            parsed
-                .archive_comment_with_options(
-                    ArchiveReadOptions::new().with_max_member_output_bytes(plain.len() as u64 - 1),
-                )
-                .unwrap_err()
-                .kind(),
+            limited(plain.len() as u64 - 1).unwrap_err().kind(),
             rars::ErrorKind::ResourceLimit
         );
-        assert_eq!(collect_extract(&parsed).unwrap()[0].data, plain);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, plain);
     }
 }
 
@@ -1684,13 +1664,7 @@ fn extracts_stored_solid_flagged_member_via_parallel_entry_point() {
     let archive = Archive::parse(&bytes).unwrap();
     assert!(!archive.main.is_solid());
     assert!(archive.files().next().unwrap().is_solid());
-    let output = Rc::new(RefCell::new(Vec::new()));
-    archive
-        .extract_to_parallel_buffered(ArchiveReadOptions::new(), |_| {
-            Ok(Box::new(Capture(output.clone())))
-        })
-        .unwrap();
-    assert_eq!(*output.borrow(), b"payload");
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, b"payload");
 }
 
 #[test]
@@ -1703,28 +1677,20 @@ fn rejects_unsupported_stored_split_cipher_without_decoding_or_diagnostics() {
         password: Some(b"secret"),
         ..STORED_ENTRY
     };
-    let parts = volume_size::sized_for_payload(64, |volume_size| {
+    let mut parts = volume_size::sized_for_payload(64, |volume_size| {
         write_stored_volumes(entry, WriterOptions::default(), volume_size)
     })
     .unwrap();
     assert!(parts.len() > 1);
-    let mut archives: Vec<_> = parts
-        .iter()
-        .map(|bytes| Archive::parse(bytes).unwrap())
-        .collect();
-    for archive in &mut archives {
-        for block in &mut archive.blocks {
-            if let Block::File(file) = block {
-                file.unp_ver = 17;
-            }
-        }
+    for part in &mut parts {
+        let archive = Archive::parse(part).unwrap();
+        let block = &archive.files().next().unwrap().block;
+        part[block.offset + 24] = 17;
+        rewrite_header_crc(part, block.offset, block.head_size as usize);
+        let archive = Archive::parse(part).unwrap();
+        assert_eq!(archive.files().next().unwrap().unp_ver, 17);
     }
-    let error = extract_volumes_to(
-        &archives,
-        ArchiveReadOptions::with_password(b"secret"),
-        |_| Ok(Box::new(std::io::sink())),
-    )
-    .unwrap_err();
+    let error = collect_extract_volumes_with_password(&parts, Some(b"secret")).unwrap_err();
     assert!(matches!(
         error.root_cause(),
         Error::UnsupportedFeature {
@@ -1829,7 +1795,7 @@ fn writes_store_only_rar15_archive_that_reader_extracts() {
     assert_eq!(files[0].method, 0x30);
     assert_eq!(files[0].file_crc, crc32(entries[0].data));
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data, entries[0].data);
     assert_eq!(extracted[1].data, entries[1].data);
@@ -1858,7 +1824,7 @@ fn writes_stored_rar15_archive_comment_that_reader_decodes() {
         archive.archive_comment().unwrap().as_deref(),
         Some(&b"archive note\n"[..])
     );
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, entries[0].data);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, entries[0].data);
 }
 
 #[test]
@@ -1882,7 +1848,7 @@ fn writes_rar15_file_comments_that_reader_decodes() {
         Some(&b"stored note\r\n"[..])
     );
     assert_eq!(
-        collect_extract(&stored_archive).unwrap()[0].data,
+        collect_extract(&stored_bytes).unwrap()[0].data,
         stored[0].data
     );
 
@@ -1905,7 +1871,7 @@ fn writes_rar15_file_comments_that_reader_decodes() {
         Some(&b"compressed note"[..])
     );
     assert_eq!(
-        collect_extract(&compressed_archive).unwrap()[0].data,
+        collect_extract(&compressed_bytes).unwrap()[0].data,
         compressed[0].data
     );
 }
@@ -1932,7 +1898,10 @@ fn writes_rar20_old_style_comments_that_reader_decodes() {
         archive.archive_comment().unwrap().as_deref(),
         Some(b"rar20 archive note\r\n".as_slice())
     );
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, stored[0].data);
+    assert_eq!(
+        collect_extract(&archive_bytes).unwrap()[0].data,
+        stored[0].data
+    );
 
     let file_features = FeatureSet::store_only();
     let compressed = [FileEntry {
@@ -1956,7 +1925,7 @@ fn writes_rar20_old_style_comments_that_reader_decodes() {
         Some(b"rar20 file note".as_slice())
     );
     assert_eq!(
-        collect_extract(&archive).unwrap()[0].data,
+        collect_extract(&file_bytes).unwrap()[0].data,
         compressed[0].data
     );
 }
@@ -1983,7 +1952,10 @@ fn writes_rar29_comments_that_reader_decodes() {
         archive.archive_comment().unwrap().as_deref(),
         Some(b"rar29 archive note\r\n".as_slice())
     );
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, stored[0].data);
+    assert_eq!(
+        collect_extract(&archive_bytes).unwrap()[0].data,
+        stored[0].data
+    );
 
     let file_features = FeatureSet::store_only();
     let compressed = [FileEntry {
@@ -2007,7 +1979,7 @@ fn writes_rar29_comments_that_reader_decodes() {
         Some(b"rar29 file note".as_slice())
     );
     assert_eq!(
-        collect_extract(&archive).unwrap()[0].data,
+        collect_extract(&file_bytes).unwrap()[0].data,
         compressed[0].data
     );
 }
@@ -2044,7 +2016,7 @@ fn writes_rar29_archive_comment_with_empty_auto_members() {
     let files: Vec<_> = archive.files().collect();
     assert_eq!(files.len(), 2);
     assert!(files.iter().all(|file| file.method == 0x30));
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert!(extracted.iter().all(|entry| entry.data.is_empty()));
 }
@@ -2081,7 +2053,7 @@ fn writes_rar3_newsub_archive_comment_that_reader_decodes() {
             archive.archive_comment().unwrap().as_deref(),
             Some(b"rar3 NEWSUB archive note\r\n".as_slice())
         );
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, entries[0].data);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, entries[0].data);
     }
 }
 
@@ -2109,7 +2081,7 @@ fn rar15_writer_downgrades_unix_metadata_for_unrar_compatibility() {
     assert_eq!(file.host_os, 0);
     assert_eq!(file.attr, 0x20);
     assert!(!file.is_directory());
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, entries[0].data);
+    assert_eq!(collect_extract(&rar15).unwrap()[0].data, entries[0].data);
 
     let rar20 = write_stored_archive(
         &entries,
@@ -2150,7 +2122,7 @@ fn writes_compressed_rar15_archive_that_reader_extracts() {
     assert_eq!(files[0].method, 0x33);
     assert_eq!(files[0].file_crc, crc32(entries[0].data));
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data, entries[0].data);
     assert_eq!(extracted[1].data, entries[1].data);
@@ -2179,7 +2151,7 @@ fn rar15_writer_levels_control_unpack15_encoder_policy() {
         let file = archive.files().next().unwrap();
         assert_eq!(file.method, 0x30 + level);
         packed_sizes[usize::from(level)] = file.pack_size;
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, data);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, data);
     }
     assert!(packed_sizes[5] < packed_sizes[1]);
 }
@@ -2210,7 +2182,7 @@ fn rar15_solid_level_zero_stores_each_member_without_a_solid_dependency() {
     .unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     assert!(archive.files().all(|file| file.method == 0x30));
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, entries[0].data);
     assert_eq!(extracted[1].data, entries[1].data);
 }
@@ -2287,7 +2259,7 @@ fn later_legacy_solid_level_zero_stores_each_member() {
             archive.files().all(|file| file.method == 0x30),
             "{target:?}"
         );
-        let extracted = collect_extract(&archive).unwrap();
+        let extracted = collect_extract(&bytes).unwrap();
         assert_eq!(extracted[0].data, entries[0].data, "{target:?}");
         assert_eq!(extracted[1].data, entries[1].data, "{target:?}");
     }
@@ -2340,7 +2312,7 @@ fn writes_literal_compressed_rar20_archive_that_reader_extracts() {
     assert!(files[2].pack_size < files[2].unp_size / 4);
     assert!(files[3].pack_size < files[3].unp_size / 2);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 4);
     assert_eq!(extracted[0].data, entries[0].data);
     assert_eq!(extracted[1].data, entries[1].data);
@@ -2376,15 +2348,14 @@ fn rar20_writer_uses_audio_block_for_pcm_like_payload_when_smaller() {
     assert_eq!(file.unp_ver, 20);
     assert_eq!(file.method, 0x33);
     assert!(file.pack_size < lz_packed.len() as u64);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 }
 
 #[test]
 #[cfg(feature = "write")]
 fn rar20_writer_uses_audio_block_for_synthetic_speech_fixture() {
     let source = std::fs::read(fixture("rar15_40/rar250/unpack20_audio_text.rar")).unwrap();
-    let source_archive = Archive::parse(&source).unwrap();
-    let source_entries = collect_extract(&source_archive).unwrap();
+    let source_entries = collect_extract(&source).unwrap();
     let payload = &source_entries[0].data;
     let lz_packed = rars::codec::rar20::unpack20_encode(payload).unwrap();
     let entries = [FileEntry {
@@ -2405,7 +2376,7 @@ fn rar20_writer_uses_audio_block_for_synthetic_speech_fixture() {
     assert_eq!(file.method, 0x33);
     assert!(file.pack_size < lz_packed.len() as u64);
     assert!(file.pack_size < file.unp_size / 2);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, *payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, *payload);
 }
 
 #[test]
@@ -2414,7 +2385,7 @@ fn rar20_writer_uses_repeat_last_for_regular_pcm_fixture() {
     let source = std::fs::read(fixture("rar15_40/rar250/AUDIO.RAR")).unwrap();
     let source_archive = Archive::parse(&source).unwrap();
     let source_file = source_archive.files().next().unwrap();
-    let source_entries = collect_extract(&source_archive).unwrap();
+    let source_entries = collect_extract(&source).unwrap();
     let payload = &source_entries[0].data;
     let entries = [FileEntry {
         name: b"PCM_LR.WAV",
@@ -2434,7 +2405,7 @@ fn rar20_writer_uses_repeat_last_for_regular_pcm_fixture() {
     assert_eq!(file.method, 0x33);
     assert!(file.pack_size < file.unp_size / 8);
     assert!(file.pack_size < source_file.pack_size * 2);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, *payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, *payload);
 }
 
 #[test]
@@ -2459,7 +2430,7 @@ fn rar20_writer_stamps_requested_method_levels() {
 
         assert_eq!(file.method, 0x30 + level);
         assert_eq!(file.block.flags & 0x00e0, 0);
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
     }
 }
 
@@ -2489,7 +2460,7 @@ fn rar20_writer_stores_member_when_lz_payload_would_grow() {
 
     assert!(matches!(file.method, 0x30 | 0x35));
     assert!(file.pack_size <= payload.len() as u64);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 }
 
 #[test]
@@ -2538,7 +2509,7 @@ fn writes_literal_compressed_rar29_archive_that_reader_extracts() {
     assert!(files[2].pack_size < files[2].unp_size / 4);
     assert!(files[3].pack_size < files[3].unp_size / 2);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 4);
     assert_eq!(extracted[0].data, entries[0].data);
     assert_eq!(extracted[1].data, entries[1].data);
@@ -2580,7 +2551,7 @@ fn writes_solid_compressed_rar29_rar30_and_rar40_archives_that_reader_extracts()
         let independent_lz = rars::codec::rar29::unpack29_encode(entries[1].data).unwrap();
         assert!(files[1].pack_size < independent_lz.len() as u64);
 
-        let extracted = collect_extract(&archive).unwrap();
+        let extracted = collect_extract(&bytes).unwrap();
         assert_eq!(extracted.len(), 2);
         assert_eq!(extracted[0].data, entries[0].data);
         assert_eq!(extracted[1].data, entries[1].data);
@@ -2624,7 +2595,7 @@ fn writes_solid_compressed_rar20_archive_that_reader_extracts() {
     assert!(files.iter().all(|file| file.unp_ver == 20));
     assert!(files[1].pack_size < files[0].pack_size);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data, first_data);
     assert_eq!(extracted[1].data, second_data);
@@ -2682,7 +2653,7 @@ fn writes_solid_rar20_archive_across_table_boundary_and_multiple_history_members
     let independent_third = independent_third.files().next().unwrap();
     assert!(files[2].pack_size < independent_third.pack_size);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 3);
     assert_eq!(extracted[0].data, first_data);
     assert_eq!(extracted[1].data, second_data);
@@ -2709,7 +2680,7 @@ fn compressed_rar29_writer_stores_incompressible_member_when_smaller() {
 
     assert_eq!(file.method, 0x30);
     assert_eq!(file.pack_size, data.len() as u64);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, data);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, data);
 }
 
 #[test]
@@ -2754,7 +2725,7 @@ fn solid_rar29_writer_stores_incompressible_member_and_resets_solid_run() {
     assert!(!files[1].is_solid());
     assert!(!files[2].is_solid());
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, first_data);
     assert_eq!(extracted[1].data, randomish);
     assert_eq!(extracted[2].data, second_data);
@@ -2806,7 +2777,7 @@ fn solid_rar29_explicit_filter_codes_members_into_one_chain() {
     assert!(!files[1].is_solid());
     assert!(!files[2].is_solid());
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, first_data);
     assert_eq!(extracted[1].data, randomish);
     assert_eq!(extracted[2].data, second_data);
@@ -2849,7 +2820,7 @@ fn a_solid_chain_survives_asking_for_no_filter() {
         files[0].pack_size
     );
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, payload);
     assert_eq!(extracted[1].data, payload);
 }
@@ -2888,8 +2859,7 @@ fn an_empty_member_is_written_under_every_explicit_filter() {
         )
         .unwrap_or_else(|err| panic!("{kind:?}: {err}"));
 
-        let archive = Archive::parse(&bytes).unwrap();
-        let extracted = collect_extract(&archive).unwrap();
+        let extracted = collect_extract(&bytes).unwrap();
         assert_eq!(extracted[0].data, b"");
         assert_eq!(extracted[1].data, payload);
     }
@@ -2957,7 +2927,7 @@ fn an_empty_member_keeps_a_filtered_solid_chain_intact() {
         files[0].pack_size
     );
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, payload);
     assert_eq!(extracted[1].data, b"");
     assert_eq!(extracted[2].data, payload);
@@ -3021,7 +2991,7 @@ fn a_solid_rar29_chain_survives_a_filter_and_stays_solid() {
         files[0].pack_size
     );
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, first);
     assert_eq!(extracted[1].data, second);
 }
@@ -3099,7 +3069,7 @@ fn a_solid_rar29_chain_searches_for_a_filter() {
     let files: Vec<_> = archive.files().collect();
     assert!(!files[0].is_solid());
     assert!(files[1].is_solid());
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&searched).unwrap();
     assert_eq!(extracted[0].data, first);
     assert_eq!(extracted[1].data, second);
 }
@@ -3136,8 +3106,7 @@ fn a_solid_rar29_search_never_loses_to_leaving_the_bytes_alone() {
         searched.len(),
         plain.len()
     );
-    let archive = Archive::parse(&searched).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&searched).unwrap();
     assert_eq!(extracted[0].data, noise);
     assert_eq!(extracted[1].data, noise);
 }
@@ -3163,7 +3132,7 @@ fn auto_filtered_rar29_writer_stores_incompressible_member_when_smaller() {
 
     assert_eq!(file.method, 0x30);
     assert_eq!(file.pack_size, data.len() as u64);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, data);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, data);
 }
 
 #[test]
@@ -3203,7 +3172,7 @@ fn auto_filtered_rar29_writer_chooses_ppmd_for_text_when_smaller() {
     // what shows which engine answered.
     assert_eq!(file.method, 0x33);
     assert_eq!(file.pack_size, ppmd_packed.len() as u64);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 }
 
 #[test]
@@ -3230,7 +3199,7 @@ fn default_rar29_writer_uses_auto_policy_for_text() {
     // what shows which engine answered.
     assert_eq!(file.method, 0x33);
     assert_eq!(file.pack_size, ppmd_packed.len() as u64);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 }
 
 #[test]
@@ -3263,8 +3232,8 @@ fn auto_filtered_rar29_writer_improves_x86_relative_calls() {
         FilterPolicy::Auto,
     )
     .unwrap();
-    let auto = Archive::parse(&auto).unwrap();
-    let auto_file = auto.files().next().unwrap();
+    let auto_archive = Archive::parse(&auto).unwrap();
+    let auto_file = auto_archive.files().next().unwrap();
 
     assert_eq!(auto_file.method, 0x33);
     assert!(
@@ -3303,11 +3272,10 @@ fn default_rar29_writer_uses_auto_policy_for_x86() {
         write_rar29_compressed_archive_with_filter_policy(&entries, options, FilterPolicy::Auto)
             .unwrap();
     let default_archive = Archive::parse(&default).unwrap();
-    let auto_archive = Archive::parse(&explicit_auto).unwrap();
 
     assert_eq!(default, explicit_auto);
     assert_eq!(default_archive.files().next().unwrap().method, 0x33);
-    assert_eq!(collect_extract(&auto_archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&explicit_auto).unwrap()[0].data, payload);
 }
 
 #[test]
@@ -3346,14 +3314,8 @@ fn rar29_family_writer_levels_increase_lz_match_effort() {
             level_three_file.pack_size < level_one_file.pack_size,
             "{target:?}"
         );
-        assert_eq!(
-            collect_extract(&level_one_archive).unwrap()[0].data,
-            payload
-        );
-        assert_eq!(
-            collect_extract(&level_three_archive).unwrap()[0].data,
-            payload
-        );
+        assert_eq!(collect_extract(&level_one).unwrap()[0].data, payload);
+        assert_eq!(collect_extract(&level_three).unwrap()[0].data, payload);
     }
 }
 
@@ -3402,7 +3364,7 @@ fn the_writer_fits_the_dictionary_to_the_member() {
                 expected_flags,
                 "{target:?} declared the wrong dictionary for {content} bytes"
             );
-            assert_eq!(collect_extract(&archive).unwrap()[0].data, data);
+            assert_eq!(collect_extract(&bytes).unwrap()[0].data, data);
         }
     }
 }
@@ -3427,7 +3389,7 @@ fn rar29_family_writer_stamps_requested_dictionary_size() {
         let file = archive.files().next().unwrap();
 
         assert_eq!(file.block.flags & 0x00e0, flags);
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, entries[0].data);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, entries[0].data);
     }
 }
 
@@ -3456,7 +3418,7 @@ fn rar29_family_compressed_writer_level_zero_stores_member() {
 
         assert_eq!(file.method, 0x30, "{target:?}");
         assert_eq!(file.pack_size, payload.len() as u64, "{target:?}");
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
     }
 }
 
@@ -3485,7 +3447,7 @@ fn rar29_family_writer_stamps_requested_lz_method_levels() {
             let file = archive.files().next().unwrap();
 
             assert_eq!(file.method, 0x30 + level, "{target:?} level {level}");
-            assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+            assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
         }
     }
 }
@@ -3513,7 +3475,7 @@ fn rar29_family_writer_stores_small_incompressible_member_when_smaller() {
 
     assert_eq!(file.method, 0x30);
     assert_eq!(file.pack_size, data.len() as u64);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, data);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, data);
 }
 
 #[test]
@@ -3548,8 +3510,8 @@ fn rar29_family_writer_level_three_uses_lz_and_level_five_uses_auto_policy() {
             "{target:?} level 5"
         );
         assert!(auto_file.pack_size <= lz_file.pack_size, "{target:?}");
-        assert_eq!(collect_extract(&lz_archive).unwrap()[0].data, payload);
-        assert_eq!(collect_extract(&auto_archive).unwrap()[0].data, payload);
+        assert_eq!(collect_extract(&lz).unwrap()[0].data, payload);
+        assert_eq!(collect_extract(&auto).unwrap()[0].data, payload);
     }
 }
 
@@ -3594,7 +3556,7 @@ fn rar29_family_writer_middle_levels_use_lz_filter_policy_without_ppmd() {
 
             assert_eq!(file.method, expected_method, "{target:?} level {level}");
             assert!(file.pack_size < plain_lz_size, "{target:?} level {level}");
-            assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+            assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
         }
     }
 }
@@ -3631,10 +3593,7 @@ fn rar29_family_level_four_stamps_method_and_round_trips_lazy_payload() {
 
         assert_eq!(level_three_file.method, 0x33, "{target:?}");
         assert_eq!(level_four_file.method, 0x34, "{target:?}");
-        assert_eq!(
-            collect_extract(&level_four_archive).unwrap()[0].data,
-            payload
-        );
+        assert_eq!(collect_extract(&level_four).unwrap()[0].data, payload);
     }
 }
 
@@ -3678,7 +3637,7 @@ fn default_rar29_writer_uses_auto_policy_for_audio_shaped_data() {
     assert_eq!(default_file.method, 0x33);
     assert!(default_file.pack_size <= audio_file.pack_size);
     assert!(default_file.pack_size < ppmd_file.pack_size);
-    assert_eq!(collect_extract(&default_archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&default).unwrap()[0].data, payload);
 }
 
 #[test]
@@ -3725,9 +3684,9 @@ fn auto_filtered_rar29_writer_spans_separated_x86_call_clusters() {
         FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, code_start..code_end)),
     )
     .unwrap();
-    let auto = Archive::parse(&auto).unwrap();
+    let auto_archive = Archive::parse(&auto).unwrap();
     let span = Archive::parse(&span).unwrap();
-    let auto_file = auto.files().next().unwrap();
+    let auto_file = auto_archive.files().next().unwrap();
     let span_file = span.files().next().unwrap();
 
     assert_eq!(auto_file.method, 0x33);
@@ -3771,7 +3730,7 @@ fn ppmd_rar29_writer_stamps_the_level_and_still_reads_back_as_ppmd() {
         "and the payload is still PPMd"
     );
     assert_eq!(file.unp_ver, 29);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 
     let default_route = write_compressed_archive(
         &entries,
@@ -3815,7 +3774,7 @@ fn ppmd_rar29_writer_uses_period_compatible_lz_escapes_for_repeated_data() {
 
     assert_eq!(file.method, 0x33);
     assert_eq!(file.pack_size, codec_packed.len() as u64);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&ppmd).unwrap()[0].data, payload);
 }
 
 #[test]
@@ -3839,7 +3798,7 @@ fn ppmd_rar29_writer_embeds_vm_filter_record() {
     let file = archive.files().next().unwrap();
 
     assert_eq!(file.method, 0x33);
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 }
 
 #[test]
@@ -3871,7 +3830,7 @@ fn solid_rar29_forced_ppmd_keeps_explicit_filters_self_contained() {
     .unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     assert!(archive.main.is_solid());
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted[0].data, first);
     assert_eq!(extracted[1].data, second);
 }
@@ -3906,7 +3865,7 @@ fn writes_solid_compressed_rar15_archive_that_reader_extracts() {
     assert!(!files[0].is_solid());
     assert!(files[1].is_solid());
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data, entries[0].data);
     assert_eq!(extracted[1].data, entries[1].data);
@@ -4026,8 +3985,12 @@ fn writes_password_protected_archives_that_reader_extracts_with_password() {
             // A second write of the same member draws a fresh salt.
             let again = write();
             assert_ne!(again, bytes, "{case}");
-            let again = Archive::parse(&again).unwrap();
-            assert_ne!(again.files().next().unwrap().salt, file.salt, "{case}");
+            let again_archive = Archive::parse(&again).unwrap();
+            assert_ne!(
+                again_archive.files().next().unwrap().salt,
+                file.salt,
+                "{case}"
+            );
             assert_eq!(
                 collect_extract_with_password(&again, Some(PASSWORD)).unwrap()[0].data,
                 members[0].1,
@@ -4037,19 +4000,19 @@ fn writes_password_protected_archives_that_reader_extracts_with_password() {
 
         if !header_encryption {
             assert_eq!(
-                member_failure(collect_extract(&archive)),
+                member_failure(collect_extract(&bytes)),
                 Some(Error::NeedPassword),
                 "{case}"
             );
         }
         if !header_encryption {
             assert_eq!(
-                member_failure(collect_extract_with_password(&archive, Some(b"wrong"))),
+                member_failure(collect_extract_with_password(&bytes, Some(b"wrong"))),
                 Some(Error::WrongPasswordOrCorruptData),
                 "{case}"
             );
         }
-        let extracted = collect_extract_with_password(&archive, Some(PASSWORD)).unwrap();
+        let extracted = collect_extract_with_password(&bytes, Some(PASSWORD)).unwrap();
         assert_eq!(extracted.len(), members.len(), "{case}");
         for (entry, &(_, data)) in extracted.iter().zip(members) {
             assert_eq!(entry.data, data, "{case}");
@@ -4084,7 +4047,7 @@ fn writes_stored_rar15_volume_set_that_reader_reassembles() {
     assert!(archives[3].files().next().unwrap().is_split_before());
     assert!(!archives[3].files().next().unwrap().is_split_after());
 
-    let extracted = collect_extract_volumes(&archives).unwrap();
+    let extracted = collect_extract_volumes(&parts).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, entry.name);
     assert_eq!(extracted[0].data, entry.data);
@@ -4116,7 +4079,7 @@ fn a_volume_set_that_fits_in_one_volume_is_written_not_refused() {
     assert!(!file.is_split_before());
     assert!(!file.is_split_after());
 
-    let extracted = collect_extract_volumes(&archives).unwrap();
+    let extracted = collect_extract_volumes(&parts).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].data, entry.data);
 }
@@ -4166,7 +4129,7 @@ fn solid_compressed_volume_sets_keep_the_solid_main_flag() {
             archives.iter().all(|archive| archive.main.is_solid()),
             "{target:?}"
         );
-        let extracted = collect_extract_volumes_with_password(&archives, entry.password).unwrap();
+        let extracted = collect_extract_volumes_with_password(&parts, entry.password).unwrap();
         assert_eq!(extracted[0].data, data, "{target:?}");
     }
 }
@@ -4195,7 +4158,7 @@ fn compressed_rar29_volumes_keep_requested_dictionary_size() {
     assert!(archives
         .iter()
         .all(|archive| archive.files().next().unwrap().block.flags & 0x00e0 == 0x00a0));
-    assert_eq!(collect_extract_volumes(&archives).unwrap()[0].data, data);
+    assert_eq!(collect_extract_volumes(&parts).unwrap()[0].data, data);
 }
 
 #[test]
@@ -4216,8 +4179,7 @@ fn extracts_rars_generated_rar15_writer_oracles() {
         "rars_generated/solid.rar",
     ] {
         let bytes = std::fs::read(fixture(format!("rar15_40/{fixture_name}"))).unwrap();
-        let archive = Archive::parse(&bytes).unwrap();
-        let extracted = collect_extract(&archive).unwrap();
+        let extracted = collect_extract(&bytes).unwrap();
 
         assert_eq!(extracted[0].name, b"payload.txt");
         assert_eq!(extracted[0].data, RARS_GENERATED_PAYLOAD);
@@ -4260,7 +4222,7 @@ fn extracts_rars_generated_rar15_comment_oracle() {
         Some(&b"file-note"[..])
     );
     assert_eq!(
-        collect_extract(&comment_archive).unwrap()[0].data,
+        collect_extract(&comment_bytes).unwrap()[0].data,
         RARS_GENERATED_PAYLOAD
     );
 }
@@ -4284,30 +4246,27 @@ fn writer_matches_rars_generated_rar15_comment_oracle() {
 #[cfg(feature = "encryption")]
 fn extracts_rars_generated_rar15_encryption_oracle() {
     let encrypted_bytes = std::fs::read(fixture("rar15_40/rars_generated/encrypted.rar")).unwrap();
-    let encrypted_archive = Archive::parse(&encrypted_bytes).unwrap();
     assert_eq!(
-        member_failure(collect_extract(&encrypted_archive)),
+        member_failure(collect_extract(&encrypted_bytes)),
         Some(Error::NeedPassword)
     );
     assert_eq!(
-        collect_extract_with_password(&encrypted_archive, Some(b"pass")).unwrap()[0].data,
+        collect_extract_with_password(&encrypted_bytes, Some(b"pass")).unwrap()[0].data,
         RARS_GENERATED_PAYLOAD
     );
 }
 
 #[test]
 fn extracts_rars_generated_rar15_stored_volume_oracle() {
-    let stored_archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rars_generated/split-store.rar",
         "rars_generated/split-store.r00",
         "rars_generated/split-store.r01",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
-    let stored = collect_extract_volumes(&stored_archives).unwrap();
+    let stored = collect_extract_volumes(&volumes).unwrap();
     assert_eq!(stored[0].name, b"payload.txt");
     assert_eq!(stored[0].data, RARS_GENERATED_PAYLOAD);
 }
@@ -4315,22 +4274,19 @@ fn extracts_rars_generated_rar15_stored_volume_oracle() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extracts_rars_generated_rar15_encrypted_volume_oracle() {
-    let encrypted_archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rars_generated/split-encrypted.rar",
         "rars_generated/split-encrypted.r00",
         "rars_generated/split-encrypted.r01",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
     assert!(matches!(
-        collect_extract_volumes(&encrypted_archives),
+        collect_extract_volumes(&volumes),
         Err(Error::NeedPassword)
     ));
-    let encrypted =
-        collect_extract_volumes_with_password(&encrypted_archives, Some(b"pass")).unwrap();
+    let encrypted = collect_extract_volumes_with_password(&volumes, Some(b"pass")).unwrap();
     assert_eq!(encrypted[0].name, b"payload.txt");
     assert_eq!(encrypted[0].data, RARS_GENERATED_PAYLOAD);
 }
@@ -4532,7 +4488,7 @@ fn an_encrypted_member_with_a_comment_keeps_its_header_checksum() {
         let file = archive.files().next().unwrap();
         assert_eq!(file.file_comment().unwrap().as_deref(), Some(&b"note"[..]));
         assert_eq!(
-            collect_extract_with_password(&archive, Some(b"pw")).unwrap()[0].data,
+            collect_extract_with_password(&bytes, Some(b"pw")).unwrap()[0].data,
             b"salted and commented\n"
         );
     }
@@ -4548,11 +4504,11 @@ fn extracts_rar202_encrypted_files_with_rar20_cipher() {
     assert_eq!(files.len(), 2);
     assert!(files.iter().all(|file| file.is_encrypted()));
     assert_eq!(
-        member_failure(collect_extract(&archive)),
+        member_failure(collect_extract(&bytes)),
         Some(Error::NeedPassword)
     );
 
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].name, b"FILE1.TXT");
     assert_eq!(extracted[0].data, b"file1\r\n");
@@ -4566,11 +4522,10 @@ fn extracts_rar202_encrypted_files_with_rar20_cipher() {
 #[cfg(feature = "encryption")]
 fn rejects_wrong_password_for_rar20_encrypted_file_as_password_error() {
     let bytes = std::fs::read(fixture("rar15_40/rar202/comment_psw.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(
         member_failure(collect_extract_with_password(
-            &archive,
+            &bytes,
             Some(b"wrong-password")
         )),
         Some(Error::WrongPasswordOrCorruptData)
@@ -4617,7 +4572,7 @@ fn extracts_rar300_header_encrypted_archive_with_password() {
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.method, 0x33);
 
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].data, b"Hello, RAR 3.x fixture world.\n");
     assert_eq!(crc32(&extracted[0].data), 0xa538535e);
@@ -4626,16 +4581,13 @@ fn extracts_rar300_header_encrypted_archive_with_password() {
 #[test]
 #[cfg(feature = "encryption")]
 fn parses_rar300_header_encrypted_archive_from_path_with_password() {
-    let archive = Archive::parse_path_with_password(
-        fixture("rar15_40/encrypted/header_rar300_password.rar"),
-        Some(b"password"),
-    )
-    .unwrap();
+    let path = fixture("rar15_40/encrypted/header_rar300_password.rar");
+    let archive = Archive::parse_path_with_password(&path, Some(b"password")).unwrap();
     let file = archive.files().next().unwrap();
 
     assert!(archive.main.has_encrypted_headers());
     assert_eq!(file.name, b"hello.txt");
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = extract_source(path, Some(b"password")).unwrap();
     assert_eq!(extracted[0].data, b"Hello, RAR 3.x fixture world.\n");
 }
 
@@ -4700,11 +4652,11 @@ fn extracts_rar300_aes_encrypted_file_with_password() {
         Some([0x4a, 0x81, 0x67, 0x7d, 0xc0, 0x3d, 0x5f, 0x83])
     );
     assert_eq!(
-        member_failure(collect_extract(&archive)),
+        member_failure(collect_extract(&bytes)),
         Some(Error::NeedPassword)
     );
 
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"hello.txt");
     assert_eq!(extracted[0].data, b"Hello, RAR 3.x fixture world.\n");
@@ -4715,11 +4667,10 @@ fn extracts_rar300_aes_encrypted_file_with_password() {
 #[cfg(feature = "encryption")]
 fn rejects_wrong_password_for_rar3_encrypted_file_as_password_error() {
     let bytes = std::fs::read(fixture("rar15_40/encrypted/per_file_rar300_password.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(
         member_failure(collect_extract_with_password(
-            &archive,
+            &bytes,
             Some(b"wrong-password")
         )),
         Some(Error::WrongPasswordOrCorruptData)
@@ -4761,11 +4712,11 @@ fn extracts_rar4_encrypted_member_with_correct_password() {
     assert_eq!(file.method, 0x33);
     assert_eq!(file.unp_ver, 29);
     assert_eq!(
-        member_failure(collect_extract(&archive)),
+        member_failure(collect_extract(&bytes)),
         Some(Error::NeedPassword)
     );
 
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"file1.txt");
     assert_eq!(extracted[0].data, b"file1\n");
@@ -4781,7 +4732,7 @@ fn extracts_rar4_header_encrypted_member_with_correct_password() {
     let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
     assert!(archive.main.has_encrypted_headers());
 
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"file1.txt");
     assert_eq!(extracted[0].data, b"file1\n");
@@ -4801,7 +4752,7 @@ fn decodes_rar4_compact_unicode_name_before_extraction() {
     assert_eq!(file.name, "新建文本文档.txt".as_bytes());
     assert!(file.is_encrypted());
 
-    let extracted = collect_extract_with_password(&archive, Some(b"test")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"test")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, "新建文本文档.txt".as_bytes());
     assert_eq!(extracted[0].data, b"aaaaaaaaaa");
@@ -4828,7 +4779,7 @@ fn extracts_rar4_encrypted_files_and_directories_archive() {
     assert!(files[..3].iter().all(|file| file.is_encrypted()));
     assert!(files[3..].iter().all(|file| file.is_directory()));
 
-    let extracted = collect_extract_with_password(&archive, Some(b"test")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"test")).unwrap();
     assert_eq!(extracted.len(), 6);
     assert_eq!(extracted[0].name, b"exe\\test.exe");
     assert_eq!(extracted[0].data.len(), 45056);
@@ -4865,18 +4816,18 @@ fn extracts_rar4_mixed_visible_names_known_password_fixture() {
     assert_eq!(crc32(&stored.data), 0x578a2019);
 
     assert_eq!(
-        member_failure(collect_extract(&archive)),
+        member_failure(collect_extract(&bytes)),
         Some(Error::NeedPassword)
     );
     assert_eq!(
         member_failure(collect_extract_with_password(
-            &archive,
+            &bytes,
             Some(b"wrong-password")
         )),
         Some(Error::WrongPasswordOrCorruptData)
     );
 
-    let extracted = collect_extract_with_password(&archive, Some(b"known-pass")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"known-pass")).unwrap();
     assert_eq!(extracted.len(), 3);
     assert_eq!(extracted[0].name, b"1File.txt");
     assert_eq!(extracted[0].data, b"1File");
@@ -4893,7 +4844,7 @@ fn extracts_rar300_stored_file_and_verifies_crc32() {
     let bytes = std::fs::read(fixture("rar15_40/rar300/with_comment_rar300.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"hello.txt");
     assert_eq!(extracted[0].data, b"Hello, RAR 3.x fixture world.\n");
@@ -4926,9 +4877,8 @@ fn rejects_corrupt_rar15_40_stored_payload_checksum() {
         .position(|window| window == needle)
         .expect("stored payload in fixture");
     bytes[offset] ^= 0x01;
-    let archive = Archive::parse(&bytes).unwrap();
 
-    match collect_extract(&archive) {
+    match collect_extract(&bytes) {
         Err(Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })) => {}
         Err(Error::AtEntry { source, .. })
             if matches!(
@@ -4963,7 +4913,7 @@ fn extracts_large_solid_rar300_with_reused_tables() {
     assert!(files.iter().all(|file| file.method == 0x33));
     assert!(files.iter().all(|file| file.unp_ver == 29));
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 3);
     assert_eq!(extracted[0].name, b"hello.txt");
     assert_eq!(extracted[0].data, b"Hello, RAR 3.x fixture world.\n");
@@ -4979,9 +4929,8 @@ fn extracts_large_solid_rar300_with_reused_tables() {
 #[test]
 fn extracts_simple_solid_rar300_entries_with_codec_state() {
     let bytes = std::fs::read(fixture("rar15_40/rar300/solid_simple_rar300.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].name, b"one.txt");
     assert_eq!(
@@ -5000,9 +4949,8 @@ fn extracts_simple_solid_rar300_entries_with_codec_state() {
 #[test]
 fn extracts_compressed_rar300_lz_file() {
     let bytes = std::fs::read(fixture("rar15_40/rar300/compressed_text_rar300.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"text.txt");
     assert_eq!(extracted[0].data, expected_compressed_text_payload());
@@ -5022,7 +4970,7 @@ fn extracts_rar154_unp15_compressed_file() {
     assert_eq!(file.pack_size, 2068);
     assert_eq!(file.unp_size, 4198);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"README.md");
     assert_eq!(extracted[0].data, expected);
@@ -5042,11 +4990,11 @@ fn extracts_rar154_crypt15_encrypted_compressed_file() {
     assert_eq!(file.method, 0x33);
     assert_eq!(file.unp_ver, 15);
     assert_eq!(
-        member_failure(collect_extract(&archive)),
+        member_failure(collect_extract(&bytes)),
         Some(Error::NeedPassword)
     );
 
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
+    let extracted = collect_extract_with_password(&bytes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"README.md");
     assert_eq!(extracted[0].data, expected);
@@ -5057,11 +5005,10 @@ fn extracts_rar154_crypt15_encrypted_compressed_file() {
 #[cfg(feature = "encryption")]
 fn rejects_wrong_password_for_rar15_encrypted_file_as_password_error() {
     let bytes = std::fs::read(fixture("rar15_40/rar154/readme_154_password.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(
         member_failure(collect_extract_with_password(
-            &archive,
+            &bytes,
             Some(b"wrong-password")
         )),
         Some(Error::WrongPasswordOrCorruptData)
@@ -5075,7 +5022,7 @@ fn extracts_rar154_unp15_solid_flagged_file() {
     let archive = Archive::parse(&bytes).unwrap();
 
     assert!(archive.main.is_solid());
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"README.md");
     assert_eq!(extracted[0].data, expected);
@@ -5090,7 +5037,7 @@ fn extracts_rar154_unp15_multi_file_archive() {
     assert_eq!(files.len(), 17);
     assert!(files.iter().all(|file| file.unp_ver == 15));
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 17);
     let expected = expected_doc_154_best_manifest();
     for (entry, (name, size, crc)) in extracted.iter().zip(expected) {
@@ -5103,8 +5050,7 @@ fn extracts_rar154_unp15_multi_file_archive() {
 #[test]
 fn extracts_rar154_unp15_audio_shaped_windows_archive() {
     let bytes = std::fs::read(fixture("rar15_40/rar154/audio_win_names_unpack15.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
 
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].name, b"SyntheticSpeech.wav");
@@ -5118,8 +5064,7 @@ fn extracts_rar154_unp15_audio_shaped_windows_archive() {
 #[test]
 fn extracts_rar154_unp15_audio_shaped_dos_archive() {
     let bytes = std::fs::read(fixture("rar15_40/rar154/audio_dos_names_unpack15.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
 
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].name, b"SYNTHE~1.WAV");
@@ -5142,7 +5087,7 @@ fn extracts_rar250_unp20_lz_file() {
     assert_eq!(file.pack_size, 54);
     assert_eq!(file.unp_size, 2300);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"PLAIN.TXT");
     assert_eq!(extracted[0].data.len(), 2300);
@@ -5170,7 +5115,7 @@ fn parses_rar250_protect_head_recovery_record() {
     assert_eq!(protect.block.offset % 512, 59);
 }
 
-fn rewrite_recovery_header_crc(bytes: &mut [u8], offset: usize, head_size: usize) {
+fn rewrite_header_crc(bytes: &mut [u8], offset: usize, head_size: usize) {
     let crc = (crc32(&bytes[offset + 2..offset + head_size]) & 0xffff) as u16;
     bytes[offset..offset + 2].copy_from_slice(&crc.to_le_bytes());
 }
@@ -5183,11 +5128,10 @@ fn rar250_recovery_rejects_invalid_mark_in_archive_bytes() {
     let protect = clean.protect_records().next().unwrap();
     let start = protect.block.offset;
     bytes[start + 18] ^= 1;
-    rewrite_recovery_header_crc(&mut bytes, start, protect.block.head_size as usize);
+    rewrite_header_crc(&mut bytes, start, protect.block.head_size as usize);
 
-    let malformed = Archive::parse(&bytes).unwrap();
     assert!(matches!(
-        malformed.repair_protect_head(),
+        rars::repair(bytes.clone()),
         Err(Error::InvalidHeader("RAR 2.x recovery mark is invalid"))
     ));
 }
@@ -5204,11 +5148,10 @@ fn rar250_recovery_rejects_zero_parity_record_in_archive_bytes() {
     bytes.drain(parity_start..protect.data_range.end);
     bytes[start + 7..start + 11].copy_from_slice(&(tag_len as u32).to_le_bytes());
     bytes[start + 12..start + 14].copy_from_slice(&0u16.to_le_bytes());
-    rewrite_recovery_header_crc(&mut bytes, start, protect.block.head_size as usize);
+    rewrite_header_crc(&mut bytes, start, protect.block.head_size as usize);
 
-    let malformed = Archive::parse(&bytes).unwrap();
     assert!(matches!(
-        malformed.repair_protect_head(),
+        rars::repair(bytes.clone()),
         Err(Error::InvalidHeader(
             "RAR 2.x recovery record has no parity sectors"
         ))
@@ -5233,12 +5176,11 @@ fn rar250_recovery_rejects_protected_range_past_archive_end() {
     let add_size = protect.block.add_size.unwrap() as u32 + extra_tags as u32;
     bytes[start + 7..start + 11].copy_from_slice(&add_size.to_le_bytes());
     bytes[start + 14..start + 18].copy_from_slice(&declared_blocks.to_le_bytes());
-    rewrite_recovery_header_crc(&mut bytes, start, protect.block.head_size as usize);
+    rewrite_header_crc(&mut bytes, start, protect.block.head_size as usize);
 
-    let malformed = Archive::parse(&bytes).unwrap();
     assert!((declared_blocks as usize) * 512 > bytes.len());
     assert!(matches!(
-        malformed.repair_protect_head(),
+        rars::repair(bytes.clone()),
         Err(Error::InvalidHeader(
             "RAR 2.x protected sector range is invalid"
         ))
@@ -5253,16 +5195,16 @@ fn rar250_parser_skips_inconsistent_recovery_header_geometry() {
     let clean = Archive::parse(&original).unwrap();
     let protect = clean.protect_records().next().unwrap();
     let start = protect.block.offset;
-    let members = collect_extract(&clean).unwrap();
+    let members = collect_extract(&original).unwrap();
 
     let mut short_header = original.clone();
     short_header[start + 5..start + 7].copy_from_slice(&25u16.to_le_bytes());
-    rewrite_recovery_header_crc(&mut short_header, start, 25);
+    rewrite_header_crc(&mut short_header, start, 25);
 
     let mut wrong_data_size = original;
     let add_size = protect.block.add_size.unwrap() as u32 - 1;
     wrong_data_size[start + 7..start + 11].copy_from_slice(&add_size.to_le_bytes());
-    rewrite_recovery_header_crc(&mut wrong_data_size, start, 26);
+    rewrite_header_crc(&mut wrong_data_size, start, 26);
 
     for (bytes, reason) in [
         (short_header, "RAR 2.x recovery header size is invalid"),
@@ -5279,35 +5221,12 @@ fn rar250_parser_skips_inconsistent_recovery_header_geometry() {
             (start as u64, reason)
         );
         assert_eq!(archive.protect_records().count(), 0, "{reason}");
-        let extracted = collect_extract(&archive).unwrap();
+        let extracted = collect_extract(&bytes).unwrap();
         assert_eq!(extracted.len(), members.len(), "{reason}");
         for (got, want) in extracted.iter().zip(&members) {
             assert_eq!((&got.name, &got.data), (&want.name, &want.data), "{reason}");
         }
     }
-}
-
-#[test]
-#[cfg(feature = "recovery")]
-fn rar250_repair_rejects_inconsistent_public_protection_metadata() {
-    let bytes = std::fs::read(fixture("rar15_40/rar250_protect_head_rr5.rar")).unwrap();
-    let mut archive = Archive::parse(&bytes).unwrap();
-    let protect = archive
-        .blocks
-        .iter_mut()
-        .find_map(|block| match block {
-            Block::Protect(protect) => Some(protect),
-            _ => None,
-        })
-        .unwrap();
-    protect.data_range.end -= 1;
-
-    assert!(matches!(
-        archive.repair_protect_head(),
-        Err(Error::InvalidHeader(
-            "RAR 2.x recovery data size is invalid"
-        ))
-    ));
 }
 
 #[test]
@@ -5431,7 +5350,9 @@ fn sfx_cut_inside_trailing_recovery_record_still_tests() {
         assert!(archive
             .new_subs()
             .all(|sub| sub.kind != NewSubKind::RecoveryRecord));
-        let extracted = collect_extract(archive).unwrap();
+    }
+    for source in [Source::from(cut.clone()), Source::from(&path)] {
+        let extracted = extract_source(source, None).unwrap();
         assert_eq!(extracted.len(), 2);
         assert_eq!(extracted[0].data, first);
         assert_eq!(extracted[1].data, second);
@@ -5555,7 +5476,9 @@ fn cut_after_the_last_member_reads_it_and_says_where() {
                     (truncation.block.clone(), truncation.offset as usize)
                 });
                 assert_eq!(truncation, expected, "{context}");
-                let extracted = collect_extract(&archive).unwrap();
+            }
+            for source in [Source::from(bytes[..cut].to_vec()), Source::from(&path)] {
+                let extracted = extract_source(source, None).unwrap();
                 assert_eq!(extracted.len(), 2, "{context}");
                 assert_eq!(extracted[0].data, first, "{context}");
                 assert_eq!(extracted[1].data, second, "{context}");
@@ -5579,8 +5502,7 @@ fn cut_after_the_last_member_reads_it_and_says_where() {
 #[cfg(feature = "recovery")]
 fn intact_rar300_recovery_record_leaves_archive_unchanged() {
     let bytes = std::fs::read(fixture("rar15_40/rar300/with_recovery_rar300.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
-    let repaired = archive.repair_protect_head_with_report().unwrap();
+    let repaired = rars::repair(bytes.clone()).unwrap();
 
     assert_eq!(repaired.data, bytes);
     assert!(!repaired.report.changed);
@@ -5599,7 +5521,7 @@ fn preserves_unknown_rar300_service_records_without_hiding_files() {
     let name_start = start + 32;
     assert_eq!(&bytes[name_start..name_start + 2], b"RR");
     bytes[name_start..name_start + 2].copy_from_slice(b"XY");
-    rewrite_recovery_header_crc(&mut bytes, start, recovery.file.block.head_size as usize);
+    rewrite_header_crc(&mut bytes, start, recovery.file.block.head_size as usize);
 
     let parsed = Archive::parse(&bytes).unwrap();
     assert!(matches!(
@@ -5627,58 +5549,12 @@ fn rar300_recovery_rejects_stored_size_mismatch_in_archive_bytes() {
     let start = recovery.file.block.offset;
     let wrong_size = recovery.file.unp_size as u32 - 1;
     bytes[start + 11..start + 15].copy_from_slice(&wrong_size.to_le_bytes());
-    rewrite_recovery_header_crc(&mut bytes, start, recovery.file.block.head_size as usize);
+    rewrite_header_crc(&mut bytes, start, recovery.file.block.head_size as usize);
 
-    let malformed = Archive::parse(&bytes).unwrap();
     assert!(matches!(
-        malformed.repair_protect_head(),
+        rars::repair(bytes.clone()),
         Err(Error::InvalidHeader(
             "RAR 3.x recovery record packed size does not match unpacked size"
-        ))
-    ));
-}
-
-#[test]
-#[cfg(feature = "recovery")]
-fn rar300_repair_rejects_inconsistent_public_recovery_metadata() {
-    fn recovery_file(archive: &mut Archive) -> &mut rars::rar15_40::FileHeader {
-        archive
-            .blocks
-            .iter_mut()
-            .find_map(|block| match block {
-                Block::NewSub(sub) if sub.kind == NewSubKind::RecoveryRecord => Some(&mut sub.file),
-                _ => None,
-            })
-            .unwrap()
-    }
-
-    let bytes = std::fs::read(fixture("rar15_40/rar300/with_recovery_rar300.rar")).unwrap();
-    let original = Archive::parse(&bytes).unwrap();
-
-    let mut short_payload = original.clone();
-    recovery_file(&mut short_payload).packed_range.end -= 1;
-    assert!(matches!(
-        short_payload.repair_protect_head(),
-        Err(Error::InvalidHeader(
-            "RAR 3.x recovery data size does not match unpacked size"
-        ))
-    ));
-
-    let mut past_source = original.clone();
-    recovery_file(&mut past_source).block.offset = bytes.len() + 1;
-    assert!(matches!(
-        past_source.repair_protect_head(),
-        Err(Error::InvalidHeader(
-            "RAR 3.x recovery protected range is invalid"
-        ))
-    ));
-
-    let mut no_protected_sectors = original;
-    recovery_file(&mut no_protected_sectors).block.offset = 0;
-    assert!(matches!(
-        no_protected_sectors.repair_protect_head(),
-        Err(Error::InvalidHeader(
-            "RAR 3.x recovery record has no protected sectors"
         ))
     ));
 }
@@ -5703,11 +5579,10 @@ fn rar300_recovery_rejects_malformed_stored_body_lengths() {
         bytes.drain(packed.start + kept..packed.end);
         bytes[start + 7..start + 11].copy_from_slice(&(kept as u32).to_le_bytes());
         bytes[start + 11..start + 15].copy_from_slice(&(kept as u32).to_le_bytes());
-        rewrite_recovery_header_crc(&mut bytes, start, recovery.file.block.head_size as usize);
+        rewrite_header_crc(&mut bytes, start, recovery.file.block.head_size as usize);
 
-        let malformed = Archive::parse(&bytes).unwrap();
         assert!(matches!(
-            malformed.repair_protect_head(),
+            rars::repair(bytes.clone()),
             Err(Error::InvalidHeader(
                 "RAR 3.x recovery data size is invalid"
             ))
@@ -5718,17 +5593,18 @@ fn rar300_recovery_rejects_malformed_stored_body_lengths() {
 #[test]
 #[cfg(feature = "recovery")]
 fn encrypted_rar300_newsub_recovery_is_rejected_before_decoding() {
-    let bytes = std::fs::read(fixture("rar15_40/rar300/with_recovery_rar300.rar")).unwrap();
-    let mut archive = Archive::parse(&bytes).unwrap();
-    let recovery = archive.blocks.iter_mut().find_map(|block| match block {
-        Block::NewSub(sub) if sub.kind == NewSubKind::RecoveryRecord => Some(sub),
-        _ => None,
-    });
-    let recovery = recovery.unwrap();
-    recovery.file.block.flags |= 0x0004; // FHD_PASSWORD
+    let mut bytes = std::fs::read(fixture("rar15_40/rar300/with_recovery_rar300.rar")).unwrap();
+    let archive = Archive::parse(&bytes).unwrap();
+    let recovery = archive
+        .new_subs()
+        .find(|sub| sub.kind == NewSubKind::RecoveryRecord)
+        .unwrap();
+    let block = &recovery.file.block;
+    bytes[block.offset + 3] |= 0x04; // FHD_PASSWORD
+    rewrite_header_crc(&mut bytes, block.offset, block.head_size as usize);
 
     assert!(matches!(
-        archive.repair_protect_head(),
+        rars::repair(bytes.clone()),
         Err(Error::UnsupportedFeature {
             family: rars::ArchiveFamily::Rar15To40,
             feature: "encrypted NEWSUB recovery record",
@@ -5773,7 +5649,7 @@ fn rejects_corrupt_compressed_rar300_newsub_recovery_record_fixture() {
     assert_eq!(recovery.file.name, b"RR");
     assert_eq!(recovery.file.method, 0x33);
 
-    let err = archive.repair_protect_head().unwrap_err();
+    let err = rars::repair(bytes.clone()).unwrap_err();
     assert!(matches!(
         err,
         Error::InvalidHeader(_)
@@ -5793,14 +5669,12 @@ fn repairs_rar250_protect_head_single_damaged_sector() {
     let mut damaged = bytes.clone();
     damaged[damage_offset..damage_offset + 64].fill(0xa5);
 
-    let damaged_archive = Archive::parse(&damaged).unwrap();
-    assert!(collect_extract(&damaged_archive).is_err());
+    assert!(collect_extract(&damaged).is_err());
 
-    let repaired = damaged_archive.repair_protect_head().unwrap();
+    let repaired = rars::repair(damaged.clone()).unwrap().data;
 
     assert_eq!(repaired, bytes);
-    let repaired_archive = Archive::parse(&repaired).unwrap();
-    let extracted = collect_extract(&repaired_archive).unwrap();
+    let extracted = collect_extract(&repaired).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"BIG.BIN");
     assert_eq!(crc32(&extracted[0].data), 0x9a0e0c8c);
@@ -5818,9 +5692,8 @@ fn rar250_recovery_rejects_damage_beyond_parity_capacity() {
     for sector in 1..=6 {
         bytes[sector * 512 + 16] ^= 0x55;
     }
-    let damaged = Archive::parse(&bytes).unwrap();
     assert!(matches!(
-        damaged.repair_protect_head(),
+        rars::repair(bytes.clone()),
         Err(Error::InvalidHeader(
             "RAR 2.x recovery damage exceeds parity sector count"
         ))
@@ -5837,15 +5710,14 @@ fn rar250_recovery_rejects_incorrect_parity() {
 
     bytes[512 + 16] ^= 0x55;
     bytes[parity_start + 512 + 16] ^= 0x01;
-    let damaged = Archive::parse(&bytes).unwrap();
-    let result = damaged.repair_protect_head();
+    let result = rars::repair(bytes.clone());
     assert!(
         matches!(
             result,
             Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. }))
         ),
         "{:?}",
-        result.as_ref().map(Vec::len)
+        result.as_ref().map(|repaired| repaired.data.len())
     );
 }
 
@@ -5861,15 +5733,14 @@ fn protect_head_repairs_the_short_sector_before_the_record() {
     let damage_offset = protect.block.offset - 16;
     damaged[damage_offset..damage_offset + 8].fill(0xa5);
 
-    let damaged_archive = Archive::parse(&damaged).unwrap();
-    assert!(collect_extract(&damaged_archive).is_err());
+    assert!(collect_extract(&damaged).is_err());
 
     // RAR 2.50 counts the sector zero-padded at the record, in its tag and
     // its parity group both.
-    let repaired = damaged_archive.repair_protect_head().unwrap();
+    let repaired = rars::repair(damaged.clone()).unwrap().data;
 
     assert_eq!(repaired, bytes);
-    assert!(collect_extract(&Archive::parse(&repaired).unwrap()).is_ok());
+    assert!(collect_extract(&repaired).is_ok());
 }
 
 #[test]
@@ -5888,14 +5759,12 @@ fn protect_head_repairs_last_stable_sector_before_metadata_overlap() {
     let mut damaged = bytes.clone();
     damaged[damage_offset..damage_offset + 64].fill(0xa5);
 
-    let damaged_archive = Archive::parse(&damaged).unwrap();
-    assert!(collect_extract(&damaged_archive).is_err());
+    assert!(collect_extract(&damaged).is_err());
 
-    let repaired = damaged_archive.repair_protect_head().unwrap();
+    let repaired = rars::repair(damaged.clone()).unwrap().data;
 
     assert_eq!(repaired, bytes);
-    let repaired_archive = Archive::parse(&repaired).unwrap();
-    let extracted = collect_extract(&repaired_archive).unwrap();
+    let extracted = collect_extract(&repaired).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"BIG.BIN");
     assert_eq!(crc32(&extracted[0].data), 0x9a0e0c8c);
@@ -5908,14 +5777,12 @@ fn repairs_rar300_newsub_recovery_single_damaged_sector() {
     let mut damaged = bytes.clone();
     damaged[512 + 16..512 + 80].fill(0xa5);
 
-    let damaged_archive = Archive::parse(&damaged).unwrap();
-    assert!(collect_extract(&damaged_archive).is_err());
+    assert!(collect_extract(&damaged).is_err());
 
-    let repaired = damaged_archive.repair_protect_head().unwrap();
+    let repaired = rars::repair(damaged.clone()).unwrap().data;
 
     assert_eq!(repaired, bytes);
-    let repaired_archive = Archive::parse(&repaired).unwrap();
-    let extracted = collect_extract(&repaired_archive).unwrap();
+    let extracted = collect_extract(&repaired).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"bigtext_64k.bin");
     assert_eq!(crc32(&extracted[0].data), 0xddc95682);
@@ -5935,15 +5802,14 @@ fn rar300_recovery_rejects_incorrect_parity() {
 
     bytes[512 + 16] ^= 0x55;
     bytes[parity_start + 512 + 16] ^= 0x01;
-    let damaged = Archive::parse(&bytes).unwrap();
-    let result = damaged.repair_protect_head();
+    let result = rars::repair(bytes.clone());
     assert!(
         matches!(
             result,
             Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. }))
         ),
         "{:?}",
-        result.as_ref().map(Vec::len)
+        result.as_ref().map(|repaired| repaired.data.len())
     );
 }
 
@@ -5964,9 +5830,8 @@ fn rar300_recovery_rejects_damage_beyond_parity_capacity() {
     for sector in 1..=parity_sectors + 1 {
         bytes[sector * 512 + 16] ^= 0x55;
     }
-    let damaged = Archive::parse(&bytes).unwrap();
     assert!(matches!(
-        damaged.repair_protect_head(),
+        rars::repair(bytes.clone()),
         Err(Error::InvalidHeader(
             "RAR 3.x recovery damage exceeds parity sector count"
         ))
@@ -5989,9 +5854,8 @@ fn rar300_recovery_rejects_two_damaged_sectors_in_one_parity_group() {
 
     bytes[512 + 16] ^= 0x55;
     bytes[(1 + parity_sectors) * 512 + 16] ^= 0x55;
-    let damaged = Archive::parse(&bytes).unwrap();
     assert!(matches!(
-        damaged.repair_protect_head(),
+        rars::repair(bytes.clone()),
         Err(Error::InvalidHeader(
             "RAR 3.x recovery cannot repair multiple sectors in the same parity group"
         ))
@@ -6009,20 +5873,17 @@ fn repairs_compressed_rar300_newsub_recovery_single_damaged_sector() {
     let mut damaged = compressed.clone();
     damaged[512 + 16..512 + 80].fill(0xa5);
 
-    let damaged_archive = Archive::parse(&damaged).unwrap();
-    assert!(collect_extract(&damaged_archive).is_err());
+    assert!(collect_extract(&damaged).is_err());
 
-    let repaired = damaged_archive.repair_protect_head().unwrap();
+    let repaired = rars::repair(damaged.clone()).unwrap().data;
 
     assert_eq!(repaired, compressed);
-    let repaired_archive = Archive::parse(&repaired).unwrap();
-    let extracted = collect_extract(&repaired_archive).unwrap();
+    let extracted = collect_extract(&repaired).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"bigtext_64k.bin");
     assert_eq!(crc32(&extracted[0].data), 0xddc95682);
 
-    let expected_archive = Archive::parse(&expected).unwrap();
-    let expected_extracted = collect_extract(&expected_archive).unwrap();
+    let expected_extracted = collect_extract(&expected).unwrap();
     assert_eq!(extracted[0].data, expected_extracted[0].data);
 }
 
@@ -6041,13 +5902,12 @@ fn newsub_recovery_repairs_trailing_partial_sector_before_record() {
     let damage_offset = recovery.file.block.offset - 16;
     damaged[damage_offset..damage_offset + 8].fill(0xa5);
 
-    let damaged_archive = Archive::parse(&damaged).unwrap();
-    assert!(collect_extract(&damaged_archive).is_err());
+    assert!(collect_extract(&damaged).is_err());
 
-    let repaired = damaged_archive.repair_protect_head().unwrap();
+    let repaired = rars::repair(damaged.clone()).unwrap().data;
 
     assert_eq!(repaired, bytes);
-    let extracted = collect_extract(&Archive::parse(&repaired).unwrap()).unwrap();
+    let extracted = collect_extract(&repaired).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"bigtext_64k.bin");
     assert_eq!(crc32(&extracted[0].data), 0xddc95682);
@@ -6064,9 +5924,8 @@ fn rejects_rar250_protect_head_same_group_damage() {
     damaged[512 + 10] ^= 0x55;
     damaged[512 * 6 + 10] ^= 0x55;
 
-    let damaged_archive = Archive::parse(&damaged).unwrap();
     assert!(matches!(
-        damaged_archive.repair_protect_head(),
+        rars::repair(damaged.clone()),
         Err(Error::InvalidHeader(
             "RAR 2.x recovery cannot repair multiple sectors in the same parity group"
         ))
@@ -6082,21 +5941,16 @@ fn repairs_rar300_old_style_recovery_volume_set() {
     let part4 = std::fs::read(fixture("rar15_40/rar300/rev_oldstyle.part4.rar")).unwrap();
     let rev1 = std::fs::read(fixture("rar15_40/rar300/rev_oldstyle.part4_2_1.rev")).unwrap();
 
-    let repaired = repair_rev3_volumes(
-        &[Some(&part1), None, Some(&part3), Some(&part4)],
-        2,
-        &[(0, rev1.as_slice())],
-    )
+    let repaired = repair_rev3_volumes(&[
+        ("rev_oldstyle.part1.rar", &part1),
+        ("rev_oldstyle.part3.rar", &part3),
+        ("rev_oldstyle.part4.rar", &part4),
+        ("rev_oldstyle.part4_2_1.rev", &rev1),
+    ])
     .unwrap();
 
     assert_eq!(repaired[1], part2);
-    let extracted = collect_extract_volumes(&[
-        Archive::parse(&repaired[0]).unwrap(),
-        Archive::parse(&repaired[1]).unwrap(),
-        Archive::parse(&repaired[2]).unwrap(),
-        Archive::parse(&repaired[3]).unwrap(),
-    ])
-    .unwrap();
+    let extracted = collect_extract_volumes(&repaired).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(crc32(&extracted[0].data), 0xf3a82e44);
 }
@@ -6112,21 +5966,17 @@ fn repairs_rar4_new_style_recovery_volume_set_with_zeroed_rev_trailer() {
     let len = rev1.len();
     rev1[len - 7..].fill(0);
 
-    let repaired = repair_rev3_volumes(
-        &[Some(&part1), None, Some(&part3), Some(&part4)],
-        2,
-        &[(0, rev1.as_slice())],
-    )
+    let repaired = repair_rev3_volumes(&[
+        ("rev_newstyle.part1.rar", &part1),
+        ("rev_newstyle.part3.rar", &part3),
+        ("rev_newstyle.part4.rar", &part4),
+        // Without its trailer, only an old-style name says which it is.
+        ("rev_newstyle.part4_2_1.rev", &rev1),
+    ])
     .unwrap();
 
     assert_eq!(repaired[1], part2);
-    let extracted = collect_extract_volumes(&[
-        Archive::parse(&repaired[0]).unwrap(),
-        Archive::parse(&repaired[1]).unwrap(),
-        Archive::parse(&repaired[2]).unwrap(),
-        Archive::parse(&repaired[3]).unwrap(),
-    ])
-    .unwrap();
+    let extracted = collect_extract_volumes(&repaired).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(crc32(&extracted[0].data), 0x442c5489);
 }
@@ -6144,7 +5994,7 @@ fn extracts_rar250_unp20_multimedia_switch_lz_file() {
     assert_eq!(file.unp_size, 32768);
     assert_eq!(rar15_first_file_data_peek(&bytes), 0x0040);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"PCM_LR.WAV");
     assert_eq!(extracted[0].data, expected_rar250_multimedia_payload());
@@ -6167,7 +6017,7 @@ fn extracts_synthetic_unp20_audio_block_archive() {
         assert_eq!(file.unp_ver, 20);
         assert_eq!(file.unp_size, samples as u64);
 
-        let extracted = collect_extract(&archive).unwrap();
+        let extracted = collect_extract(&bytes).unwrap();
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].name, format!("AUDIO{channels}.BIN").as_bytes());
         assert_eq!(extracted[0].data, vec![0; samples]);
@@ -6186,7 +6036,7 @@ fn extracts_rar250_unp20_audio_shaped_and_text_lz_archive() {
     assert!(files.iter().all(|file| file.unp_ver == 20));
     assert_eq!(rar15_first_file_data_peek(&bytes), 0x1819);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].name, b"SyntheticSpeech.wav");
     assert_eq!(crc32(&extracted[0].data), files[0].file_crc);
@@ -6210,7 +6060,7 @@ fn extracts_rar250_unp20_solid_members() {
     assert!(files[1].is_solid());
     assert_eq!(rar15_file_data_peeks(&bytes), [0x0dcd, 0xdfbe]);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data, expected_rar250_solid1_payload());
     assert_eq!(extracted[1].data, expected_rar250_solid2_payload());
@@ -6229,7 +6079,7 @@ fn extracts_rar250_unp20_large_lz_file() {
     assert_eq!(file.unp_ver, 20);
     assert_eq!(file.unp_size, 167_936);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"BIGLZ.BIN");
     assert_eq!(extracted[0].data, expected_rar250_big_lz_payload());
@@ -6259,7 +6109,7 @@ fn extracts_rar250_unp20_keep_tables_archive() {
     assert_eq!(files[1].unp_size, 395);
     assert_eq!(files[1].file_crc, 0x0c63e952);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(crc32(&extracted[0].data), 0x65106d81);
     assert_eq!(crc32(&extracted[1].data), 0x0c63e952);
@@ -6277,7 +6127,7 @@ fn extracts_rar250_unp20_explicit_multiblock_archive() {
     assert_eq!(file.pack_size, 4_761);
     assert_eq!(file.unp_size, 16_384);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].data.len(), 16_384);
     assert_eq!(crc32(&extracted[0].data), 0xa24d_a8f8);
@@ -6324,8 +6174,7 @@ fn extracts_rar300_standard_rarvm_filter_fixtures() {
         ),
     ] {
         let bytes = std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap();
-        let archive = Archive::parse(&bytes).unwrap();
-        let extracted = collect_extract(&archive).unwrap();
+        let extracted = collect_extract(&bytes).unwrap();
         assert_eq!(extracted.len(), 1, "{name}");
         assert_eq!(extracted[0].name, entry_name, "{name}");
         assert_eq!(extracted[0].data.len(), size, "{name}");
@@ -6346,7 +6195,7 @@ fn extracts_rar300_ppmd_text_file() {
     assert_eq!(file.pack_size, 13_276);
     assert_eq!(file.unp_size, 130_048);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"lorem_127k.txt");
     assert_eq!(extracted[0].data, expected);
@@ -6365,7 +6214,7 @@ fn extracts_rar300_mct_escape_input_that_selected_lz() {
     assert_eq!(file.unp_ver, 29);
     assert_eq!(file.unp_size, 65_536);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"escape_64k.bin");
     assert_eq!(extracted[0].data, expected);
@@ -6386,7 +6235,7 @@ fn extracts_rar300_ppmd_mixed_archive() {
     assert_eq!(files[0].unp_ver, 29);
     assert_eq!(files[1].unp_ver, 29);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data, expected_text);
     assert_eq!(extracted[1].data, expected_binary);
@@ -6409,7 +6258,7 @@ fn extracts_rar300_solid_ppmd_archive() {
     assert!(!files[0].is_solid());
     assert!(files[1].is_solid());
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data, expected_a);
     assert_eq!(extracted[1].data, expected_b);
@@ -6436,7 +6285,7 @@ fn extracts_solid_ppmd_archive_whose_model_restarts_when_memory_runs_out() {
         0x45bf2a6f, 0x97127c47, 0x1abc5380, 0xb26f123f, 0x12586d67, 0x0c0d9159, 0x0b0189d6,
         0xe18acb60,
     ];
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 8);
     for (index, (entry, crc)) in extracted.iter().zip(expected_crcs).enumerate() {
         assert_eq!(entry.name, format!("part{index}.txt").as_bytes());
@@ -6483,38 +6332,24 @@ fn rejects_split_rar15_40_entries_until_volume_reassembly_exists() {
             archive.files().next().unwrap().is_split_before(),
             split_before
         );
-        assert!(matches!(
-            collect_extract(&archive),
-            Err(Error::InvalidHeader(
-                "RAR 1.5 split entry requires multivolume extraction"
-            ))
-        ));
-        assert!(matches!(
-            archive.extract_to_parallel_buffered(ArchiveReadOptions::new(), |_| {
-                Ok(Box::new(std::io::sink()))
-            }),
-            Err(Error::InvalidHeader(
-                "RAR 1.5 split entry requires multivolume extraction"
-            ))
-        ));
+        let error = collect_extract(&bytes).unwrap_err();
+        assert_eq!(error.root_cause(), &Error::MissingVolume, "{path}");
     }
 }
 
 #[test]
 fn extracts_stored_rar300_old_numbered_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar300/stored_multivol_rar300.rar",
         "rar300/stored_multivol_rar300.r00",
         "rar300/stored_multivol_rar300.r01",
         "rar300/stored_multivol_rar300.r02",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
 
-    let extracted = collect_extract_volumes(&archives).unwrap();
+    let extracted = collect_extract_volumes(&volumes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"stored-volume.txt");
     assert_eq!(extracted[0].data, expected_stored_volume_payload());
@@ -6523,25 +6358,23 @@ fn extracts_stored_rar300_old_numbered_volume_set() {
 
 #[test]
 fn rejects_incomplete_rar300_stored_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar300/stored_multivol_rar300.rar",
         "rar300/stored_multivol_rar300.r00",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
 
     assert!(matches!(
-        collect_extract_volumes(&archives),
+        collect_extract_volumes(&volumes),
         Err(Error::InVolume { index: 2, ref source }) if **source == Error::MissingVolume
     ));
 }
 
 #[test]
 fn extracts_compressed_rar300_old_numbered_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar300/compressed_multivol_prng_rar300.rar",
         "rar300/compressed_multivol_prng_rar300.r00",
         "rar300/compressed_multivol_prng_rar300.r01",
@@ -6549,12 +6382,10 @@ fn extracts_compressed_rar300_old_numbered_volume_set() {
         "rar300/compressed_multivol_prng_rar300.r03",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
 
-    let extracted = collect_extract_volumes(&archives).unwrap();
+    let extracted = collect_extract_volumes(&volumes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"cvolume.bin");
     assert_eq!(extracted[0].data.len(), 4096);
@@ -6563,21 +6394,23 @@ fn extracts_compressed_rar300_old_numbered_volume_set() {
 
 #[test]
 fn extracts_compressed_rar300_new_numbered_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar300/multivol_newnaming_rar300.part01.rar",
         "rar300/multivol_newnaming_rar300.part02.rar",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
+    let archives: Vec<_> = volumes
+        .iter()
+        .map(|volume| Archive::parse(volume).unwrap())
+        .collect();
 
     assert!(archives.iter().all(|archive| archive.main.is_volume()));
     assert!(archives
         .iter()
         .all(|archive| archive.main.uses_new_numbering()));
-    let extracted = collect_extract_volumes(&archives).unwrap();
+    let extracted = collect_extract_volumes(&volumes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"bigtext_64k.bin");
     assert_eq!(extracted[0].data.len(), 65_536);
@@ -6587,15 +6420,17 @@ fn extracts_compressed_rar300_new_numbered_volume_set() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extracts_encrypted_rar300_old_numbered_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar300/encrypted_multivol_rar300.rar",
         "rar300/encrypted_multivol_rar300.r00",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
+    let archives: Vec<_> = volumes
+        .iter()
+        .map(|volume| Archive::parse(volume).unwrap())
+        .collect();
     let first = archives[0].files().next().unwrap();
     let second = archives[1].files().next().unwrap();
 
@@ -6603,11 +6438,11 @@ fn extracts_encrypted_rar300_old_numbered_volume_set() {
     assert!(second.is_encrypted());
     assert_eq!(first.salt, second.salt);
     assert!(matches!(
-        collect_extract_volumes(&archives),
+        collect_extract_volumes(&volumes),
         Err(Error::NeedPassword)
     ));
 
-    let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
+    let extracted = collect_extract_volumes_with_password(&volumes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"bigtext_64k.bin");
     assert_eq!(extracted[0].data.len(), 65_536);
@@ -6617,15 +6452,17 @@ fn extracts_encrypted_rar300_old_numbered_volume_set() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extracts_encrypted_rar300_new_numbered_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar300/encrypted_newnaming_rar300.part01.rar",
         "rar300/encrypted_newnaming_rar300.part02.rar",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
+    let archives: Vec<_> = volumes
+        .iter()
+        .map(|volume| Archive::parse(volume).unwrap())
+        .collect();
 
     assert!(archives
         .iter()
@@ -6634,11 +6471,11 @@ fn extracts_encrypted_rar300_new_numbered_volume_set() {
         .iter()
         .all(|archive| archive.files().next().unwrap().is_encrypted()));
     assert!(matches!(
-        collect_extract_volumes(&archives),
+        collect_extract_volumes(&volumes),
         Err(Error::NeedPassword)
     ));
 
-    let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
+    let extracted = collect_extract_volumes_with_password(&volumes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"bigtext_64k.bin");
     assert_eq!(extracted[0].data.len(), 65_536);
@@ -6648,19 +6485,17 @@ fn extracts_encrypted_rar300_new_numbered_volume_set() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extracts_header_encrypted_rar300_old_numbered_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar300/header_encrypted_multivol_rar300.rar",
         "rar300/header_encrypted_multivol_rar300.r00",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse_with_password(
-            &std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap(),
-            Some(b"password"),
-        )
-        .unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
+    let archives: Vec<_> = volumes
+        .iter()
+        .map(|volume| Archive::parse_with_password(volume, Some(b"password")).unwrap())
+        .collect();
     let first = archives[0].files().next().unwrap();
     let second = archives[1].files().next().unwrap();
 
@@ -6670,11 +6505,11 @@ fn extracts_header_encrypted_rar300_old_numbered_volume_set() {
     assert!(first.is_encrypted());
     assert!(second.is_encrypted());
     assert!(matches!(
-        collect_extract_volumes(&archives),
+        collect_extract_volumes(&volumes),
         Err(Error::NeedPassword)
     ));
 
-    let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
+    let extracted = collect_extract_volumes_with_password(&volumes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"bigtext_64k.bin");
     assert_eq!(extracted[0].data.len(), 65_536);
@@ -6684,19 +6519,17 @@ fn extracts_header_encrypted_rar300_old_numbered_volume_set() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extracts_header_encrypted_rar300_new_numbered_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar300/header_encrypted_newnaming_rar300.part01.rar",
         "rar300/header_encrypted_newnaming_rar300.part02.rar",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse_with_password(
-            &std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap(),
-            Some(b"password"),
-        )
-        .unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
+    let archives: Vec<_> = volumes
+        .iter()
+        .map(|volume| Archive::parse_with_password(volume, Some(b"password")).unwrap())
+        .collect();
 
     assert!(archives
         .iter()
@@ -6705,11 +6538,11 @@ fn extracts_header_encrypted_rar300_new_numbered_volume_set() {
         .iter()
         .all(|archive| archive.main.uses_new_numbering()));
     assert!(matches!(
-        collect_extract_volumes(&archives),
+        collect_extract_volumes(&volumes),
         Err(Error::NeedPassword)
     ));
 
-    let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
+    let extracted = collect_extract_volumes_with_password(&volumes, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"bigtext_64k.bin");
     assert_eq!(extracted[0].data.len(), 65_536);
@@ -6718,18 +6551,16 @@ fn extracts_header_encrypted_rar300_new_numbered_volume_set() {
 
 #[test]
 fn extracts_rar154_unp15_old_numbered_volume_set() {
-    let archives: Vec<_> = [
+    let volumes: Vec<_> = [
         "rar154/random.rar",
         "rar154/random.r00",
         "rar154/random.r01",
     ]
     .into_iter()
-    .map(|name| {
-        Archive::parse(&std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap()).unwrap()
-    })
+    .map(|name| std::fs::read(fixture(format!("rar15_40/{name}"))).unwrap())
     .collect();
 
-    let extracted = collect_extract_volumes(&archives).unwrap();
+    let extracted = collect_extract_volumes(&volumes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"random.bin");
     assert_eq!(extracted[0].data.len(), 2_097_152);
@@ -7044,7 +6875,7 @@ fn rar29_chooses_engine_and_filter_independently() {
         let archive = Archive::parse(&bytes).unwrap();
         let file = archive.files().next().unwrap();
         let pack_size = file.pack_size;
-        let extracted = collect_extract(&archive).unwrap();
+        let extracted = collect_extract(&bytes).unwrap();
         assert_eq!(extracted[0].data, payload, "round trip failed");
         pack_size == ppmd_packed.len() as u64
     };
@@ -7100,8 +6931,7 @@ fn rar29_auto_filter_round_trips_a_member_with_two_distant_code_regions() {
     )
     .unwrap();
 
-    let archive = Archive::parse(&bytes).unwrap();
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 }
 
 /// A chunking remainder shorter than the filter's scanline width is left
@@ -7129,8 +6959,7 @@ fn rar29_rgb_filter_handles_a_length_that_leaves_a_short_trailing_chunk() {
     )
     .unwrap();
 
-    let archive = Archive::parse(&bytes).unwrap();
-    assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+    assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 }
 
 /// A filter record's start is read relative to the head of the block that
@@ -7171,8 +7000,7 @@ fn rar29_applies_a_filter_that_starts_beyond_the_dictionary() {
         )
         .unwrap();
 
-        let archive = Archive::parse(&bytes).unwrap();
-        assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
+        assert_eq!(collect_extract(&bytes).unwrap()[0].data, payload);
 
         // A round trip alone would not have caught this, because the decoder
         // read the offsets back the same way the writer wrote them. The size
@@ -7299,8 +7127,7 @@ fn streaming_and_buffered_writers_agree_byte_for_byte() {
                     Ok(buffered) => {
                         assert!(streamed_result.is_ok(), "{label}: streaming refused what the buffered writer accepted: {streamed_result:?}");
                         assert_eq!(streamed, buffered, "{label}: archives differ");
-                        let archive = Archive::parse(&streamed).unwrap();
-                        let extracted = collect_extract(&archive)
+                        let extracted = collect_extract(&streamed)
                             .unwrap_or_else(|error| panic!("{label}: {error:?}"));
                         assert_eq!(extracted.len(), members.len(), "{label}");
                         for (got, (_, want)) in extracted.iter().zip(&members) {
@@ -7353,8 +7180,7 @@ fn a_stored_member_round_trips_from_a_file_on_disk() {
     )
     .unwrap();
 
-    let archive = Archive::parse(&bytes).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].data, payload);
     assert_eq!(crc32(&extracted[0].data), crc32(&payload));
@@ -7391,8 +7217,7 @@ fn a_member_larger_than_the_budget_is_written_anyway() {
     )
     .unwrap();
 
-    let archive = Archive::parse(&bytes).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 4);
     for entry in &extracted {
         assert_eq!(entry.data, payload);
@@ -7625,8 +7450,7 @@ fn a_solid_rar15_run_survives_a_member_that_does_not_compress() {
     let entries = file_entries(&members);
 
     let bytes = write_compressed_archive(&entries, solid_options(ArchiveVersion::Rar15)).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), members.len());
     for (got, (_, want)) in extracted.iter().zip(&members) {
         assert_eq!(&got.data, want);
@@ -7671,9 +7495,8 @@ fn an_empty_member_does_not_restart_a_broken_solid_chain() {
         ArchiveVersion::Rar40,
     ] {
         let bytes = write_compressed_archive(&entries, solid_options(target)).unwrap();
-        let archive = Archive::parse(&bytes).unwrap();
         let extracted =
-            collect_extract(&archive).unwrap_or_else(|error| panic!("{target}: {error:?}"));
+            collect_extract(&bytes).unwrap_or_else(|error| panic!("{target}: {error:?}"));
         assert_eq!(extracted.len(), members.len(), "{target}");
         for (got, (_, want)) in extracted.iter().zip(&members) {
             assert_eq!(&got.data, want, "{target}");
@@ -7725,8 +7548,7 @@ fn a_solid_chain_can_start_with_an_empty_member() {
         for method in methods {
             let options = solid_options(target).with_method(method);
             let bytes = write_compressed_archive(&entries, options).unwrap();
-            let archive = Archive::parse(&bytes).unwrap();
-            let extracted = collect_extract(&archive)
+            let extracted = collect_extract(&bytes)
                 .unwrap_or_else(|error| panic!("{target} {method:?}: {error:?}"));
             assert_eq!(extracted.len(), members.len());
             for (got, (_, want)) in extracted.iter().zip(members) {
@@ -7775,9 +7597,8 @@ fn unix_owner_fixture_with_corrupted_owner() -> Vec<u8> {
 #[test]
 fn extracts_rar20_archive_with_unix_owner_subblock() {
     let bytes = std::fs::read(fixture("rar15_40/wild/rarfile_unix_owner.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
 
-    let extracted = collect_extract(&archive).unwrap();
+    let extracted = collect_extract(&bytes).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"file.txt");
     assert_eq!(extracted[0].data, b"foo\n");
@@ -7795,9 +7616,8 @@ fn rejects_rar20_unix_owner_subblock_with_corrupted_owner_name() {
 
 #[test]
 fn extracts_rar20_archive_with_unix_owner_subblock_from_path() {
-    let archive = Archive::parse_path(fixture("rar15_40/wild/rarfile_unix_owner.rar")).unwrap();
-
-    let extracted = collect_extract(&archive).unwrap();
+    let path = fixture("rar15_40/wild/rarfile_unix_owner.rar");
+    let extracted = extract_source(path, None).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"file.txt");
     assert_eq!(extracted[0].data, b"foo\n");
@@ -7821,13 +7641,11 @@ fn final_match_past_the_declared_size_truncates_and_feeds_the_solid_member() {
     for name in ["rar15", "rar20", "rar29"] {
         let bytes =
             std::fs::read(fixture(format!("rar15_40/final_match_overrun/{name}.rar"))).unwrap();
-        let archive = Archive::parse(&bytes).unwrap();
-        let entries: Vec<_> =
-            sinks::collect(|open| archive.extract_to(ArchiveReadOptions::default(), open))
-                .unwrap_or_else(|error| panic!("{name}: {error}"))
-                .into_iter()
-                .map(|(_, data)| data)
-                .collect();
+        let entries: Vec<_> = collect_extract(&bytes)
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .into_iter()
+            .map(|entry| entry.data)
+            .collect();
         let [first, second] = &entries[..] else {
             panic!("{name}: expected two members");
         };
@@ -7916,14 +7734,11 @@ fn protect_head_repair_reads_the_archive_in_blocks_not_whole() {
     let mut damaged = bytes.clone();
     damaged[512 + 16..512 + 80].fill(0xa5);
     let largest = std::sync::Arc::new(AtomicUsize::new(0));
-    let archive = rars::ArchiveReader::read_reader(LargestRead {
+    let repaired = rars::repair(rars::Input::reader(LargestRead {
         input: std::io::Cursor::new(damaged.clone()),
         largest: largest.clone(),
-    })
+    }))
     .unwrap();
-    largest.store(0, Ordering::Relaxed);
-
-    let repaired = archive.repair_recovery_with_report(None).unwrap();
 
     assert_eq!(repaired.data, bytes);
     assert!(repaired.report.data_repaired);

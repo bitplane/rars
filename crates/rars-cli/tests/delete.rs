@@ -15,16 +15,20 @@ fn rars() -> Command {
 
 /// Each member's name and data, in archive order; directories hold none.
 fn members(archive: &Path, password: Option<&[u8]>) -> Vec<(String, Vec<u8>)> {
-    let options = rars::ArchiveReadOptions::with_optional_password(password);
-    let read = rars::ArchiveReader::read_path_with_options(archive, options).unwrap();
+    let options = match password {
+        Some(password) => rars::ReadOptions::new().password(password),
+        None => rars::ReadOptions::new(),
+    };
+    let read = rars::Archive::open_with_options(archive, options).unwrap();
     read.members()
-        .enumerate()
-        .map(|(index, member)| {
-            let data = read
-                .read_member_at(index, password)
-                .unwrap()
-                .unwrap_or_default();
-            (String::from_utf8(member.meta.name).unwrap(), data)
+        .unwrap()
+        .iter()
+        .map(|member| {
+            let data = match member.meta.has_payload() {
+                true => read.read(member).unwrap(),
+                false => Vec::new(),
+            };
+            (String::from_utf8(member.meta.name.clone()).unwrap(), data)
         })
         .collect()
 }
@@ -198,8 +202,12 @@ fn a_solid_archive_is_compressed_again_and_stays_solid() {
         let root = scratch::case(&format!("delete-solid-{format}"));
         let archive = packed(&root, &["--solid", "--format", format]);
         succeeded(delete(&archive, &["one.txt"]));
-        let read = rars::ArchiveReader::read_path(&archive).unwrap();
-        assert!(read.is_solid(), "{format}");
+        let read = rars::Archive::open(&archive).unwrap();
+        let solid = match read.as_rar50() {
+            Some(archive) => archive.main.is_solid(),
+            None => read.as_rar15_40().unwrap().main.is_solid(),
+        };
+        assert!(solid, "{format}");
         assert_eq!(
             members(&archive, None),
             [
@@ -222,12 +230,10 @@ fn an_archive_with_encrypted_headers_needs_its_password() {
         assert_eq!(fs::read(&archive).unwrap(), before);
     }
     succeeded(delete(&archive, &["--password", "secret", "two.txt"]));
-    let read = rars::ArchiveReader::read_path_with_options(
-        &archive,
-        rars::ArchiveReadOptions::with_optional_password(Some(b"secret")),
-    )
-    .unwrap();
-    assert!(read.has_encrypted_headers());
+    let read =
+        rars::Archive::open_with_options(&archive, rars::ReadOptions::new().password(b"secret"))
+            .unwrap();
+    assert!(read.as_rar50().unwrap().main.encrypted_headers);
     assert_eq!(
         members(&archive, Some(b"secret")),
         [

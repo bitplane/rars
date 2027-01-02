@@ -2,8 +2,7 @@ use super::{write_archive_reporting, ArchiveEntry, ArchiveExtras, WriterOptions}
 use crate::test_data::xorshift;
 use crate::write_stream::CallerOutput;
 use crate::{
-    ArchiveReadOptions, ArchiveReader, EntrySource, FeatureSet, FilterKind, FilterPolicy,
-    WriterResources,
+    Archive, EntrySource, FeatureSet, FilterKind, FilterPolicy, ReadOptions, WriterResources,
 };
 use std::io::Cursor;
 
@@ -129,24 +128,14 @@ fn streamed_with(
 }
 
 fn assert_holds(archive: &[u8], members: &[Vec<u8>], lock: Encryption) {
-    let password = lock.password();
-    let options = if lock.headers {
-        ArchiveReadOptions::with_password(PASSWORD)
-    } else {
-        ArchiveReadOptions::new()
-    };
-    let reader = ArchiveReader::read_with_options(archive, options).unwrap();
-    reader.test(password).unwrap();
+    let options = ReadOptions::with_optional_password(lock.headers.then_some(PASSWORD));
+    let archive = Archive::open_with_options(archive.to_vec(), options).unwrap();
+    let archive = archive.with(|_| ReadOptions::with_optional_password(lock.password()));
+    archive.test().unwrap();
     for (index, data) in members.iter().enumerate() {
         let name = format!("member{index}.bin");
-        assert_eq!(
-            reader
-                .read_member(name.as_bytes(), password)
-                .unwrap()
-                .as_ref(),
-            Some(data),
-            "{name}"
-        );
+        let member = archive.get(name.as_bytes()).unwrap().unwrap();
+        assert_eq!(&archive.read(member).unwrap(), data, "{name}");
     }
 }
 
@@ -624,10 +613,7 @@ fn a_record_read_back_covers_headers_patched_in_place() {
             damaged[300 * 1024..300 * 1024 + 64]
                 .iter_mut()
                 .for_each(|byte| *byte ^= 0xff);
-            let read_options = match lock.password() {
-                Some(password) => ArchiveReadOptions::with_password(password),
-                None => ArchiveReadOptions::new(),
-            };
+            let read_options = crate::ArchiveReadOptions::with_optional_password(lock.password());
             let repaired =
                 crate::rar50::repair_inline_recovery_bytes_with_options(&damaged, read_options)
                     .unwrap();

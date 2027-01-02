@@ -12,7 +12,7 @@ use family_writers::rar50::ArchiveExtras;
 use rars::atomic64::AtomicU64;
 use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
-    ArchiveReader, ArchiveVersion, Builder, EntrySource, ErrorKind, FeatureSet, WriteOperation,
+    Archive, ArchiveVersion, Builder, EntrySource, ErrorKind, FeatureSet, WriteOperation,
     WriteProgress, WriteProgressEvent, WriterResources,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,10 +126,11 @@ fn thread_counts() -> &'static [usize] {
 }
 
 fn assert_archive(bytes: &[u8], expected: &[u8], dictionary: Option<u64>, compressed: bool) {
-    let archive = ArchiveReader::read(bytes).unwrap();
-    archive.test(None).unwrap();
+    let archive = Archive::open(bytes.to_vec()).unwrap();
+    archive.test().unwrap();
     for name in [b"first".as_slice(), b"second".as_slice()] {
-        assert_eq!(archive.read_member(name, None).unwrap().unwrap(), expected);
+        let member = archive.get(name).unwrap().unwrap();
+        assert_eq!(archive.read(member).unwrap(), expected);
     }
     let files: Vec<_> = archive.as_rar50().unwrap().files().collect();
     assert_eq!(files.len(), 2);

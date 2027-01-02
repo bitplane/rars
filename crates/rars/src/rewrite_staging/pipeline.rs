@@ -221,7 +221,10 @@ pub(super) fn run<T>(
                     archive,
                     later_volumes,
                     indices,
-                    options.with_cancellation(&worker.cancellation),
+                    ArchiveReadOptions {
+                        cancellation: Some(&worker.cancellation),
+                        ..options
+                    },
                     staging,
                     progress,
                     Some(worker),
@@ -436,7 +439,7 @@ mod tests {
         builder
             .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
         let staging = RewriteStaging {
             directory: root.to_path_buf(),
             max_staged_bytes: 7,
@@ -481,7 +484,7 @@ mod tests {
         builder
             .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
         let staging = RewriteStaging {
             directory: root.to_path_buf(),
             max_staged_bytes: 7,
@@ -522,7 +525,7 @@ mod tests {
             let name = format!("f{index}").into_bytes();
             original.add_bytes(name, bytes.clone(), None, None).unwrap();
         }
-        let archive = ArchiveReader::read_owned(original.to_bytes().unwrap()).unwrap();
+        let archive = ArchiveReader::read(&original.to_bytes().unwrap()).unwrap();
         let staging = RewriteStaging {
             directory: root.to_path_buf(),
             max_staged_bytes: SIZE as u64,
@@ -554,12 +557,11 @@ mod tests {
                         },
                     )
                     .unwrap_or_else(|error| panic!("{case}: {error}"));
-                let volumes: Vec<_> = parts
-                    .into_iter()
-                    .map(|part| ArchiveReader::read_owned(part).unwrap())
-                    .collect();
                 let out = crate::scratch::case("rewrite-streamed-volume-output");
-                crate::extract_volumes_to_dir(&volumes, &*out, &Default::default()).unwrap();
+                crate::Archive::open(parts)
+                    .unwrap()
+                    .extract_all(&*out)
+                    .unwrap();
                 for (index, bytes) in data.iter().enumerate() {
                     let read = std::fs::read(out.join(format!("f{index}"))).unwrap();
                     assert!(read == *bytes, "{case} f{index}");

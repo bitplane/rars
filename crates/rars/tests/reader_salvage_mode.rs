@@ -1,8 +1,9 @@
 #![cfg(feature = "write")]
-//! `ArchiveReadOptions::with_salvage`: a damaged archive delivers what it
+//! `ReadOptions::salvage`: a damaged archive delivers what it
 //! still holds, with each problem reported beside the bytes. Every archive
 //! here is written by rars and then damaged.
 
+use crate::reading;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::scratch;
 use crate::sinks;
@@ -14,9 +15,9 @@ use crate::family_writers::rar15_40::{write_compressed_archive, FileEntry, Write
 use rars::rar15_40::Rar29Method;
 use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions as Rar50WriterOptions};
 use rars::{
-    ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, EntrySource, Error,
-    ExtractionErrorAction, FeatureSet, FilterKind, FilterPolicy, FilterSpec, HeaderDamageKind,
-    ParsedFile, Rar50Scratch,
+    Archive, ArchiveMember, ArchiveVersion, Builder, EntrySource, Error, ExtractionErrorAction,
+    FeatureSet, FilterKind, FilterPolicy, FilterSpec, HeaderDamage, HeaderDamageKind, Input,
+    Rar50Scratch, ReadOptions,
 };
 use std::io::{self, Write};
 use std::ops::Range;
@@ -72,31 +73,27 @@ fn build(version: ArchiveVersion, solid: bool, members: &[(Vec<u8>, Vec<u8>)]) -
 
 /// Member `index`'s header and packed data in the file.
 fn member_ranges(bytes: &[u8], index: usize) -> (Range<usize>, Range<usize>) {
-    match ArchiveReader::read(bytes).unwrap() {
-        ParsedFile::Rar15To40(archive) => {
-            let file = archive.files().nth(index).unwrap();
-            let start = file.block.offset;
-            (
-                start..start + usize::from(file.block.head_size),
-                file.packed_range.clone(),
-            )
-        }
-        ParsedFile::Rar50Plus(archive) => {
-            let file = archive.files().nth(index).unwrap();
-            (
-                file.block.offset..file.block.data_range.start,
-                file.block.data_range.clone(),
-            )
-        }
-        ParsedFile::Rar13(archive) => {
-            let entry = &archive.entries[index];
-            let head = usize::from(entry.header.head_size);
-            (
-                entry.packed_range.start - head..entry.packed_range.start,
-                entry.packed_range.clone(),
-            )
-        }
-        _ => unreachable!("a RAR 1.3-5 archive"),
+    let archive = Archive::open(bytes.to_vec()).unwrap();
+    if let Some(archive) = archive.as_rar15_40() {
+        let file = archive.files().nth(index).unwrap();
+        let start = file.block.offset;
+        (
+            start..start + usize::from(file.block.head_size),
+            file.packed_range.clone(),
+        )
+    } else if let Some(archive) = archive.as_rar50() {
+        let file = archive.files().nth(index).unwrap();
+        (
+            file.block.offset..file.block.data_range.start,
+            file.block.data_range.clone(),
+        )
+    } else {
+        let entry = &archive.as_rar13().unwrap().entries[index];
+        let head = usize::from(entry.header.head_size);
+        (
+            entry.packed_range.start - head..entry.packed_range.start,
+            entry.packed_range.clone(),
+        )
     }
 }
 
@@ -199,12 +196,11 @@ impl Failures {
 
 /// Extracts every member, returning each output opened, by name.
 fn extract(
-    archive: &ParsedFile,
-    options: ArchiveReadOptions<'_>,
+    archive: &Archive<'_>,
+    options: ReadOptions<'_>,
 ) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let outputs = Mutex::new(Vec::new());
-    archive.extract_with_links(
-        options,
+    archive.with(|_| options).extract_to(reading::with_links(
         |meta| {
             let buffer = Arc::new(Mutex::new(Vec::new()));
             outputs
@@ -214,13 +210,18 @@ fn extract(
             Ok(Box::new(SyncCapture(buffer)) as Box<dyn Write>)
         },
         |_, _| Ok(()),
-    )?;
+    ))?;
     Ok(outputs
         .into_inner()
         .unwrap()
         .into_iter()
         .map(|(name, buffer)| (name, buffer.lock().unwrap().clone()))
         .collect())
+}
+
+fn header_damage(archive: &Archive<'_>) -> Vec<HeaderDamage> {
+    let damage = archive.header_damage().unwrap().into_iter();
+    damage.map(|(_, damage)| damage).collect()
 }
 
 fn output<'a>(outputs: &'a [(Vec<u8>, Vec<u8>)], name: &[u8]) -> &'a [u8] {
@@ -247,7 +248,7 @@ fn opened_empty(outputs: &[(Vec<u8>, Vec<u8>)], name: &[u8]) -> bool {
 fn salvage(
     bytes: &[u8],
     buffered_limit: Option<u64>,
-) -> (ParsedFile, Outputs, Vec<(Vec<u8>, String)>) {
+) -> (Archive<'static>, Outputs, Vec<(Vec<u8>, String)>) {
     salvage_with(bytes, buffered_limit, None)
 }
 
@@ -257,25 +258,22 @@ fn salvage_with(
     bytes: &[u8],
     buffered_limit: Option<u64>,
     scratch: Option<&Rar50Scratch>,
-) -> (ParsedFile, Outputs, Vec<(Vec<u8>, String)>) {
+) -> (Archive<'static>, Outputs, Vec<(Vec<u8>, String)>) {
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-    let mut options = ArchiveReadOptions::new()
-        .with_salvage(true)
-        .with_member_error_handler(&handler);
+    let mut options = ReadOptions::new().salvage(true);
     if let Some(limit) = buffered_limit {
-        options = options.with_max_rar50_buffered_member_bytes(limit);
+        options = options.max_rar50_buffered_member_bytes(limit);
     }
     if let Some(scratch) = scratch {
-        options = options.with_rar50_scratch(scratch);
+        options = options.rar50_scratch(scratch.clone());
     }
-    let archive = ArchiveReader::read_with_options(bytes, options).unwrap();
-    let outputs = extract(&archive, options).unwrap();
+    let archive = Archive::open_with_options(bytes.to_vec(), options.clone()).unwrap();
+    let options = options.on_member_error(&handler);
+    let outputs = extract(&archive, options.clone()).unwrap();
     // Testing reports the same members.
     let extracted = failures.take();
-    archive
-        .test_with_options_and_callback(options, |_| Ok(()))
-        .unwrap();
+    archive.with(|_| options).test().unwrap();
     let tested = failures.take();
     let names = |list: &[(Vec<u8>, String)]| {
         list.iter()
@@ -302,8 +300,8 @@ fn a_member_that_fails_its_checksum_is_delivered_whole_with_the_failure() {
             // gets none of its bytes.
             let failures = Failures::default();
             let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-            let strict = ArchiveReadOptions::new().with_member_error_handler(&handler);
-            let archive = ArchiveReader::read_with_options(&bytes, strict).unwrap();
+            let strict = ReadOptions::new().on_member_error(&handler);
+            let archive = Archive::open_with_options(bytes.clone(), strict.clone()).unwrap();
             let outputs = extract(&archive, strict).unwrap();
             assert_eq!(failures.take().len(), 1, "{case}");
             if version == ArchiveVersion::Rar50 {
@@ -311,7 +309,7 @@ fn a_member_that_fails_its_checksum_is_delivered_whole_with_the_failure() {
             }
 
             let (archive, outputs, failed) = salvage(&bytes, None);
-            assert!(archive.header_damage().is_empty(), "{case}");
+            assert!(header_damage(&archive).is_empty(), "{case}");
             assert_eq!(failed.len(), 1, "{case}: {failed:?}");
             assert_eq!(failed[0].0, b"m2.txt", "{case}");
             assert!(
@@ -363,8 +361,8 @@ fn a_member_that_fails_partway_delivers_what_decoded_before_the_failure() {
                 let failures = Failures::default();
                 let handler =
                     |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-                let strict = ArchiveReadOptions::new().with_member_error_handler(&handler);
-                let archive = ArchiveReader::read(&bytes).unwrap();
+                let strict = ReadOptions::new().on_member_error(&handler);
+                let archive = Archive::open(bytes.clone()).unwrap();
                 let outputs = extract(&archive, strict).unwrap();
                 assert!(opened_empty(&outputs, b"m2.txt"), "{case}");
             }
@@ -403,10 +401,7 @@ fn a_damaged_member_delivers_the_bytes_before_the_damage() {
         for solid in [false, true] {
             let case = format!("{version:?} solid={solid}");
             let mut bytes = build(version, solid, &members);
-            let packed = match ArchiveReader::read(&bytes).unwrap() {
-                ParsedFile::Rar13(archive) => archive.entries[2].packed_range.clone(),
-                _ => member_ranges(&bytes, 2).1,
-            };
+            let (_, packed) = member_ranges(&bytes, 2);
             bytes[packed.start + packed.len() / 2] ^= 0x55;
             let (_, outputs, failed) = salvage(&bytes, None);
             assert_eq!(failed[0].0, b"m2.txt", "{case}");
@@ -476,7 +471,7 @@ fn salvage_on(
     bytes: &[u8],
     path: Rar50Path,
     streamed_above: u64,
-) -> (ParsedFile, Outputs, Vec<(Vec<u8>, String)>) {
+) -> (Archive<'static>, Outputs, Vec<(Vec<u8>, String)>) {
     match path {
         Rar50Path::Buffered => salvage(bytes, None),
         Rar50Path::Streaming => salvage(bytes, Some(streamed_above)),
@@ -501,8 +496,8 @@ fn a_rar50_member_that_runs_past_its_declared_size_delivers_the_declared_bytes()
             let mut bytes = build(ArchiveVersion::Rar50, solid, &members);
             declare_rar50_size(&mut bytes, 2, 1000);
 
-            let archive = ArchiveReader::read(&bytes).unwrap();
-            assert!(extract(&archive, ArchiveReadOptions::new()).is_err());
+            let archive = Archive::open(bytes.clone()).unwrap();
+            assert!(extract(&archive, ReadOptions::new()).is_err());
 
             let (_, outputs, failed) = salvage_on(&bytes, path, 100);
             assert_eq!(
@@ -536,11 +531,11 @@ fn the_member_output_ceiling_bounds_a_rar50_run_on() {
     for limit in [1000, 100_000] {
         let failures = Failures::default();
         let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-        let options = ArchiveReadOptions::new()
-            .with_salvage(true)
-            .with_member_error_handler(&handler)
-            .with_max_member_output_bytes(limit);
-        let archive = ArchiveReader::read_with_options(&bytes, options).unwrap();
+        let options = ReadOptions::new()
+            .salvage(true)
+            .on_member_error(&handler)
+            .max_member_output_bytes(limit);
+        let archive = Archive::open_with_options(bytes.clone(), options.clone()).unwrap();
         let outputs = extract(&archive, options).unwrap();
         let failed = failures.take();
         assert_eq!(output(&outputs, b"m2.txt"), &members[2].1[..1000]);
@@ -566,27 +561,20 @@ fn a_header_that_fails_its_checksum_is_read_as_stored_and_reported() {
             // The member's name is the last field before RAR 5's extra
             // area, and the first after RAR 1.5-4's fixed fields.
             let name_at = if version == ArchiveVersion::Rar50 {
-                let extra = match ArchiveReader::read(&bytes).unwrap() {
-                    ParsedFile::Rar50Plus(archive) => archive
-                        .files()
-                        .nth(2)
-                        .unwrap()
-                        .block
-                        .extra_area_size
-                        .unwrap_or(0),
-                    _ => unreachable!(),
-                };
+                let archive = Archive::open(bytes.clone()).unwrap();
+                let file = archive.as_rar50().unwrap().files().nth(2).unwrap();
+                let extra = file.block.extra_area_size.unwrap_or(0);
                 header.end - usize::try_from(extra).unwrap() - 1
             } else {
                 header.start + 32 + 1
             };
             let mut damaged = bytes.clone();
             damaged[name_at] ^= 0x01;
-            assert!(ArchiveReader::read(&damaged).is_err(), "{case}");
+            assert!(Archive::open(damaged.clone()).is_err(), "{case}");
 
             let (archive, outputs, failed) = salvage(&damaged, None);
-            assert_eq!(archive.header_damage().len(), 1, "{case}");
-            let damage = &archive.header_damage()[0];
+            assert_eq!(header_damage(&archive).len(), 1, "{case}");
+            let damage = &header_damage(&archive)[0];
             assert_eq!(damage.offset, header.start as u64, "{case}");
             assert!(
                 matches!(damage.kind, HeaderDamageKind::Checksum { .. }),
@@ -611,14 +599,14 @@ fn a_rar50_header_that_does_not_parse_ends_the_walk_with_the_members_before_it()
     let (header, _) = member_ranges(&bytes, 2);
     // A header size that never ends, and no header after it to resync to.
     bytes[header.start + 4..].fill(0xff);
-    assert!(ArchiveReader::read(&bytes).is_err());
+    assert!(Archive::open(bytes.clone()).is_err());
 
     let (archive, outputs, failed) = salvage(&bytes, None);
     assert!(failed.is_empty(), "{failed:?}");
-    assert_eq!(archive.header_damage().len(), 1);
-    assert_eq!(archive.header_damage()[0].offset, header.start as u64);
+    assert_eq!(header_damage(&archive).len(), 1);
+    assert_eq!(header_damage(&archive)[0].offset, header.start as u64);
     assert!(matches!(
-        archive.header_damage()[0].kind,
+        header_damage(&archive)[0].kind,
         HeaderDamageKind::Unreadable { .. }
     ));
     assert_eq!(outputs, members[..2]);
@@ -653,9 +641,9 @@ fn a_malformed_optional_rar50_record_is_dropped_and_the_member_read() {
             let damaged = add_rar50_record(&bytes, 2, record);
             // Without salvage the archive or the member fails, or the
             // member is taken for a link.
-            let strict = ArchiveReader::read(&damaged)
+            let strict = Archive::open(damaged.clone())
                 .ok()
-                .and_then(|archive| extract(&archive, ArchiveReadOptions::new()).ok());
+                .and_then(|archive| extract(&archive, ReadOptions::new()).ok());
             let delivered = strict.is_some_and(|outputs| {
                 outputs
                     .iter()
@@ -665,14 +653,14 @@ fn a_malformed_optional_rar50_record_is_dropped_and_the_member_read() {
 
             let (archive, outputs, failed) = salvage(&damaged, None);
             assert!(failed.is_empty(), "{case}: {failed:?}");
-            assert_eq!(archive.header_damage().len(), 1, "{case}");
+            assert_eq!(header_damage(&archive).len(), 1, "{case}");
             assert!(
                 matches!(
-                    archive.header_damage()[0].kind,
+                    header_damage(&archive)[0].kind,
                     HeaderDamageKind::DroppedRecord { record, .. } if record == *kind
                 ),
                 "{case}: {:?}",
-                archive.header_damage()
+                header_damage(&archive)
             );
             assert_eq!(outputs, members, "{case}");
         }
@@ -686,7 +674,7 @@ fn salvage_changes_nothing_for_a_whole_archive() {
         for solid in [false, true] {
             let bytes = build(version, solid, &members);
             let (archive, outputs, failed) = salvage(&bytes, None);
-            assert!(archive.header_damage().is_empty());
+            assert!(header_damage(&archive).is_empty());
             assert!(failed.is_empty());
             assert_eq!(outputs, members);
         }
@@ -882,23 +870,20 @@ fn a_rar50_filter_past_the_declared_size_is_delivered_alike_on_every_path() {
 fn failed_in_set(
     volumes: &[Vec<u8>],
     members: &[(Vec<u8>, Vec<u8>)],
-    options: ArchiveReadOptions<'_>,
+    options: ReadOptions<'_>,
 ) -> Vec<(Vec<u8>, String)> {
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-    let options = options.with_member_error_handler(&handler);
-    let archives: Vec<_> = volumes
-        .iter()
-        .map(|bytes| ArchiveReader::read_with_options(bytes, options).unwrap())
-        .collect();
+    let archive = Archive::open_with_options(volumes, options.on_member_error(&handler)).unwrap();
     let outputs = Mutex::new(Vec::new());
-    rars::extract_volumes_to_with_options(&archives, options, |meta| {
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        let output = Box::new(SyncCapture(Arc::clone(&buffer)));
-        outputs.lock().unwrap().push((meta.name.clone(), buffer));
-        Ok(output as Box<dyn Write>)
-    })
-    .unwrap();
+    archive
+        .extract_to(reading::writers(|meta| {
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let output = Box::new(SyncCapture(Arc::clone(&buffer)));
+            outputs.lock().unwrap().push((meta.name.clone(), buffer));
+            Ok(output)
+        }))
+        .unwrap();
     let failed = failures.take();
     for (name, buffer) in outputs.into_inner().unwrap() {
         if failed.iter().all(|(seen, _)| *seen != name) {
@@ -953,10 +938,8 @@ fn a_damaged_rar50_filter_record_leaves_the_next_solid_members_in_step() {
             .iter()
             .enumerate()
             .find_map(|(volume, bytes)| {
-                let ParsedFile::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
-                    unreachable!("a RAR 5 archive")
-                };
-                let mut files = archive.files();
+                let archive = Archive::open(bytes.clone()).unwrap();
+                let mut files = archive.as_rar50().unwrap().files();
                 let file = files.find(|file| file.name == b"code.bin")?;
                 Some((volume, file.block.data_range.clone()))
             })
@@ -968,8 +951,8 @@ fn a_damaged_rar50_filter_record_leaves_the_next_solid_members_in_step() {
         for (at, flip) in damage {
             let mut volumes = whole.clone();
             volumes[volume][packed.clone()][at] ^= flip;
-            let plain = ArchiveReadOptions::new().with_rar50_decode_workers(0);
-            let failed = failed_in_set(&volumes, &members, plain);
+            let plain = ReadOptions::new().rar50_decode_workers(0);
+            let failed = failed_in_set(&volumes, &members, plain.clone());
             let case = format!("{volume_size:?} at {at}: {failed:?}");
             if volume_size.is_some() {
                 // The damaged fragment's checksum is the error there.
@@ -980,16 +963,20 @@ fn a_damaged_rar50_filter_record_leaves_the_next_solid_members_in_step() {
                 in_step.push((at, flip));
             }
             for workers in [0, 1, 2, 8] {
-                for options in [plain, plain.with_max_rar50_buffered_member_bytes(1024)] {
-                    let options = options.with_rar50_decode_workers(workers);
+                for options in [
+                    plain.clone(),
+                    plain.clone().max_rar50_buffered_member_bytes(1024),
+                ] {
+                    let options = options.rar50_decode_workers(workers);
                     assert_eq!(failed_in_set(&volumes, &members, options), failed, "{case}");
                 }
             }
             let dir = scratch::case("reader-salvage-filter");
             let policy = Rar50Scratch::new(&*dir, 64 * 1024 * 1024);
-            let streamed = plain.with_max_rar50_buffered_member_bytes(1024);
-            for options in [plain, streamed, streamed.with_rar50_scratch(&policy)] {
-                let salvaged = failed_in_set(&volumes, &members, options.with_salvage(true));
+            let streamed = plain.clone().max_rar50_buffered_member_bytes(1024);
+            let scratched = streamed.clone().rar50_scratch(policy.clone());
+            for options in [plain.clone(), streamed, scratched] {
+                let salvaged = failed_in_set(&volumes, &members, options.salvage(true));
                 assert!(salvaged.len() <= failed.len(), "{case}: {salvaged:?}");
                 assert_eq!(salvaged[0], failed[0], "{case}");
             }
@@ -1002,7 +989,7 @@ fn a_damaged_rar50_filter_record_leaves_the_next_solid_members_in_step() {
 /// its header.
 fn declare_legacy_size(bytes: &mut [u8], index: usize, size: u32) {
     let (header, _) = member_ranges(bytes, index);
-    if matches!(ArchiveReader::read(bytes).unwrap(), ParsedFile::Rar13(_)) {
+    if Archive::open(bytes.to_vec()).unwrap().as_rar13().is_some() {
         bytes[header.start + 4..header.start + 8].copy_from_slice(&size.to_le_bytes());
         return;
     }
@@ -1061,8 +1048,8 @@ fn a_legacy_member_that_runs_past_its_declared_size_is_reported_as_such() {
             // Without salvage, the error it always had.
             let failures = Failures::default();
             let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-            let strict = ArchiveReadOptions::new().with_member_error_handler(&handler);
-            let archive = ArchiveReader::read_with_options(&bytes, strict).unwrap();
+            let strict = ReadOptions::new().on_member_error(&handler);
+            let archive = Archive::open_with_options(bytes.clone(), strict.clone()).unwrap();
             extract(&archive, strict).unwrap();
             let failed = failures.take();
             assert_eq!(failed.len(), 1, "{case}: {failed:?}");
@@ -1098,10 +1085,11 @@ fn salvage_encrypted(bytes: &[u8], password: &[u8]) -> Option<Error> {
         *error.lock().unwrap() = Some(failed.clone());
         Ok(ExtractionErrorAction::Continue)
     };
-    let options = ArchiveReadOptions::with_password(password)
-        .with_salvage(true)
-        .with_member_error_handler(&handler);
-    let archive = ArchiveReader::read_with_options(bytes, options).unwrap();
+    let options = ReadOptions::new()
+        .password(password)
+        .salvage(true)
+        .on_member_error(&handler);
+    let archive = Archive::open_with_options(bytes.to_vec(), options.clone()).unwrap();
     extract(&archive, options).unwrap();
     error.into_inner().unwrap()
 }
@@ -1212,8 +1200,8 @@ fn a_member_the_file_ends_partway_through_delivers_what_is_there() {
             // Without salvage the member is lost.
             let failures = Failures::default();
             let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-            let strict = ArchiveReadOptions::new().with_member_error_handler(&handler);
-            let archive = ArchiveReader::read_with_options(cut, strict).unwrap();
+            let strict = ReadOptions::new().on_member_error(&handler);
+            let archive = Archive::open_with_options(cut.to_vec(), strict.clone()).unwrap();
             let outputs = extract(&archive, strict).unwrap();
             assert_eq!(outputs, members[..2], "{format} solid={solid}");
 
@@ -1225,7 +1213,7 @@ fn a_member_the_file_ends_partway_through_delivers_what_is_there() {
             for &path in paths {
                 let case = format!("{format} solid={solid} {path:?}");
                 let (archive, outputs, failed) = salvage_on(cut, path, 1024);
-                assert!(archive.truncation().is_some(), "{case}");
+                assert!(archive.truncation().unwrap().is_some(), "{case}");
                 assert_eq!(
                     failed,
                     [(
@@ -1278,17 +1266,18 @@ fn a_rar13_member_the_file_ends_partway_through_delivers_what_is_there() {
                 let failures = Failures::default();
                 let handler =
                     |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-                let options = ArchiveReadOptions::new()
-                    .with_salvage(true)
-                    .with_member_error_handler(&handler);
+                let options = ReadOptions::new().salvage(true).on_member_error(&handler);
                 let archive = if from_reader {
-                    ArchiveReader::read_reader_with_options(io::Cursor::new(cut.clone()), options)
+                    Archive::open_with_options(
+                        Input::reader(io::Cursor::new(cut.clone())),
+                        options.clone(),
+                    )
                 } else {
-                    ArchiveReader::read_with_options(&cut, options)
+                    Archive::open_with_options(cut.clone(), options.clone())
                 }
                 .unwrap();
-                assert!(archive.truncation().is_some(), "{case}");
-                let outputs = extract(&archive, options).unwrap();
+                assert!(archive.truncation().unwrap().is_some(), "{case}");
+                let outputs = extract(&archive, options.clone()).unwrap();
                 let failed = failures.take();
                 assert_eq!(
                     failed,
@@ -1301,9 +1290,7 @@ fn a_rar13_member_the_file_ends_partway_through_delivers_what_is_there() {
                     )],
                     "{case}"
                 );
-                archive
-                    .test_with_options_and_callback(options, |_| Ok(()))
-                    .unwrap();
+                archive.with(|_| options).test().unwrap();
                 assert_eq!(failures.take(), failed, "{case}: test and extract agree");
                 assert_eq!(outputs.len(), 3, "{case}");
                 assert_eq!(outputs[..2], members[..2], "{case}");
@@ -1394,11 +1381,12 @@ fn a_split_rar50_member_that_runs_past_its_declared_size_is_reported_as_a_whole_
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let policy = Rar50Scratch::new(&*dir, 64 * 1024 * 1024);
     let volume_of = |volumes: &[Vec<u8>], goes_on: bool| {
-        let holds = |bytes: &Vec<u8>| match ArchiveReader::read(bytes).unwrap() {
-            ParsedFile::Rar50Plus(archive) => archive.files().any(|file| {
+        let holds = |bytes: &Vec<u8>| {
+            let archive = Archive::open(bytes.clone()).unwrap();
+            let mut files = archive.as_rar50().unwrap().files();
+            files.any(|file| {
                 file.name == b"m2.txt" && file.is_split_before() && file.is_split_after() == goes_on
-            }),
-            _ => unreachable!("a RAR 5 archive"),
+            })
         };
         volumes.iter().position(holds).unwrap()
     };
@@ -1414,13 +1402,13 @@ fn a_split_rar50_member_that_runs_past_its_declared_size_is_reported_as_a_whole_
         let whole = builder.build_volumes(None).unwrap();
         for &path in RAR50_PATHS {
             let case = format!("{path:?} solid={solid}");
-            let mut options = ArchiveReadOptions::new().with_salvage(true);
+            let mut options = ReadOptions::new().salvage(true);
             if path != Rar50Path::Buffered {
-                options = options.with_max_rar50_buffered_member_bytes(100);
+                options = options.max_rar50_buffered_member_bytes(100);
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             if path == Rar50Path::Scratch {
-                options = options.with_rar50_scratch(&policy);
+                options = options.rar50_scratch(policy.clone());
             }
             let mut volumes = whole.clone();
             assert!(declare_size_in_set(&mut volumes, b"m2.txt", 1000) > 2);
@@ -1433,7 +1421,7 @@ fn a_split_rar50_member_that_runs_past_its_declared_size_is_reported_as_a_whole_
             last[at..at + 4].copy_from_slice(&crc.to_le_bytes());
             reseal(last, start, true);
             for volumes in [&volumes, &matching] {
-                let (outputs, failed) = extract_set_with(volumes, options);
+                let (outputs, failed) = extract_set_with(volumes, options.clone());
                 let ran_past = "MemberRanPastDeclaredSize { declared: 1000 }".to_string();
                 assert_eq!(failed, [(b"m2.txt".to_vec(), ran_past)], "{case}");
                 assert_eq!(output(&outputs, b"m2.txt"), &members[2].1[..1000], "{case}");
@@ -1499,10 +1487,7 @@ fn a_wrong_password_for_a_split_rar50_member_is_not_put_down_to_a_damaged_volume
         .add_bytes(name.clone(), data.clone(), None, None)
         .unwrap();
     let mut volumes = builder.build_volumes(None).unwrap();
-    let ParsedFile::Rar50Plus(first) = ArchiveReader::read(&volumes[0]).unwrap() else {
-        unreachable!();
-    };
-    let packed = first.files().next().unwrap().block.data_range.clone();
+    let (_, packed) = member_ranges(&volumes[0], 0);
     volumes[0][packed.start + 20] ^= 1;
     for salvage in [false, true] {
         for (password, reported) in [
@@ -1523,16 +1508,10 @@ fn a_wrong_password_for_a_split_rar50_member_is_not_put_down_to_a_damaged_volume
 fn declare_size_in_set(volumes: &mut [Vec<u8>], name: &[u8], size: u32) -> usize {
     let mut found = 0;
     for bytes in volumes {
-        let archive = ArchiveReader::read(bytes).unwrap();
-        let rar50 = matches!(archive, ParsedFile::Rar50Plus(_));
-        let names: Vec<_> = match archive {
-            ParsedFile::Rar13(archive) => archive.entries.iter().map(|e| e.name.clone()).collect(),
-            ParsedFile::Rar15To40(archive) => archive.files().map(|f| f.name.clone()).collect(),
-            ParsedFile::Rar50Plus(archive) => archive.files().map(|f| f.name.clone()).collect(),
-            _ => unreachable!("a RAR 1.3-5 archive"),
-        };
-        if let Some(index) = names.iter().position(|seen| seen == name) {
-            if rar50 {
+        let archive = Archive::open(bytes.to_vec()).unwrap();
+        let members = archive.members().unwrap();
+        if let Some(index) = members.iter().position(|member| member.meta.name == name) {
+            if archive.as_rar50().is_some() {
                 declare_rar50_size(bytes, index, u64::from(size));
             } else {
                 declare_legacy_size(bytes, index, size);
@@ -1549,35 +1528,18 @@ fn extract_set(
     password: Option<&[u8]>,
     salvage: bool,
 ) -> (Outputs, Vec<(Vec<u8>, String)>) {
-    let options = ArchiveReadOptions::with_optional_password(password).with_salvage(salvage);
+    let options = reading::password(password).salvage(salvage);
     extract_set_with(volumes, options)
 }
 
 fn extract_set_with(
     volumes: &[Vec<u8>],
-    options: ArchiveReadOptions<'_>,
+    options: ReadOptions<'_>,
 ) -> (Outputs, Vec<(Vec<u8>, String)>) {
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-    let options = options.with_member_error_handler(&handler);
-    let archives: Vec<_> = volumes
-        .iter()
-        .map(|bytes| ArchiveReader::read_with_options(bytes, options).unwrap())
-        .collect();
-    let outputs = Mutex::new(Vec::new());
-    rars::extract_volumes_to_with_options(&archives, options, |meta| {
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        outputs
-            .lock()
-            .unwrap()
-            .push((meta.name.clone(), Arc::clone(&buffer)));
-        Ok(Box::new(SyncCapture(buffer)) as Box<dyn Write>)
-    })
-    .unwrap();
-    let outputs = outputs.into_inner().unwrap().into_iter();
-    let outputs = outputs
-        .map(|(name, buffer)| (name, buffer.lock().unwrap().clone()))
-        .collect();
+    let archive = Archive::open_with_options(volumes, options.clone()).unwrap();
+    let outputs = extract(&archive, options.on_member_error(&handler)).unwrap();
     (outputs, failures.take())
 }
 
@@ -1617,29 +1579,31 @@ fn break_header(bytes: &mut [u8], version: ArchiveVersion, start: usize) {
 
 /// [`salvage`], parsing from bytes or from a seekable reader, which take
 /// apart paths through the walk.
-fn salvage_from(bytes: &[u8], from_reader: bool) -> (ParsedFile, Outputs, Vec<(Vec<u8>, String)>) {
+fn salvage_from(
+    bytes: &[u8],
+    from_reader: bool,
+) -> (Archive<'static>, Outputs, Vec<(Vec<u8>, String)>) {
     if !from_reader {
         return salvage(bytes, None);
     }
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-    let options = ArchiveReadOptions::new()
-        .with_salvage(true)
-        .with_member_error_handler(&handler);
-    let archive =
-        ArchiveReader::read_reader_with_options(io::Cursor::new(bytes.to_vec()), options).unwrap();
-    let outputs = extract(&archive, options).unwrap();
+    let options = ReadOptions::new().salvage(true);
+    let archive = Archive::open_with_options(
+        Input::reader(io::Cursor::new(bytes.to_vec())),
+        options.clone(),
+    )
+    .unwrap();
+    let options = options.on_member_error(&handler);
+    let outputs = extract(&archive, options.clone()).unwrap();
     let extracted = failures.take();
-    archive
-        .test_with_options_and_callback(options, |_| Ok(()))
-        .unwrap();
+    archive.with(|_| options).test().unwrap();
     assert_eq!(failures.take(), extracted, "test and extract agree");
     (archive, outputs, extracted)
 }
 
-fn resyncs(archive: &ParsedFile) -> Vec<(u64, u64)> {
-    archive
-        .header_damage()
+fn resyncs(archive: &Archive<'_>) -> Vec<(u64, u64)> {
+    header_damage(archive)
         .iter()
         .filter_map(|damage| match damage.kind {
             HeaderDamageKind::Resynced { next, .. } => Some((damage.offset, next)),
@@ -1659,7 +1623,7 @@ fn the_walk_resyncs_past_a_header_that_does_not_parse() {
             let mut bytes = build(version, false, &members);
             let starts = header_starts(&bytes);
             break_header(&mut bytes, version, starts[2]);
-            assert!(ArchiveReader::read(&bytes).is_err(), "{case}");
+            assert!(Archive::open(bytes.clone()).is_err(), "{case}");
 
             let (archive, outputs, failed) = salvage_from(&bytes, from_reader);
             assert!(failed.is_empty(), "{case}: {failed:?}");
@@ -1668,7 +1632,7 @@ fn the_walk_resyncs_past_a_header_that_does_not_parse() {
                 [(starts[2] as u64, starts[3] as u64)],
                 "{case}"
             );
-            assert_eq!(archive.header_damage().len(), 1, "{case}");
+            assert_eq!(header_damage(&archive).len(), 1, "{case}");
             let expected: Vec<_> = members
                 .iter()
                 .enumerate()
@@ -1764,11 +1728,10 @@ fn a_damaged_packed_size_is_resynced_from_the_header_it_damaged() {
                     resyncs(&archive),
                     [(starts[2] as u64, starts[3] as u64)],
                     "{case}: {:?}",
-                    archive.header_damage()
+                    header_damage(&archive)
                 );
                 assert!(
-                    archive
-                        .header_damage()
+                    header_damage(&archive)
                         .iter()
                         .any(|damage| damage.offset == starts[2] as u64
                             && matches!(damage.kind, HeaderDamageKind::Checksum { .. })),
@@ -1815,10 +1778,9 @@ fn random_damage_never_passes_as_verified() {
                 let failures = Failures::default();
                 let handler =
                     |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-                let options = ArchiveReadOptions::new()
-                    .with_salvage(true)
-                    .with_member_error_handler(&handler);
-                let Ok(archive) = ArchiveReader::read_with_options(&damaged, options) else {
+                let options = ReadOptions::new().salvage(true).on_member_error(&handler);
+                let Ok(archive) = Archive::open_with_options(damaged.clone(), options.clone())
+                else {
                     continue;
                 };
                 let Ok(outputs) = extract(&archive, options) else {
@@ -1838,7 +1800,7 @@ fn random_damage_never_passes_as_verified() {
                         members.iter().any(|member| member.1 == *data),
                         "{case}: {name:?} passed but isn't a stored member: {} bytes, {:?}",
                         data.len(),
-                        archive.header_damage()
+                        header_damage(&archive)
                     );
                 }
             }
@@ -1859,9 +1821,8 @@ fn build_quick_open(solid: bool, members: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     builder.to_bytes().unwrap()
 }
 
-fn quick_open_copies(archive: &ParsedFile) -> Vec<(u64, Vec<u8>)> {
-    archive
-        .header_damage()
+fn quick_open_copies(archive: &Archive<'_>) -> Vec<(u64, Vec<u8>)> {
+    header_damage(archive)
         .iter()
         .filter_map(|damage| match &damage.kind {
             HeaderDamageKind::QuickOpenCopy { name } => Some((damage.offset, name.clone())),
@@ -1882,7 +1843,7 @@ fn the_quick_open_copy_stands_in_for_a_lost_rar50_header() {
             let mut bytes = build_quick_open(solid, &members);
             let starts = header_starts(&bytes);
             break_header(&mut bytes, ArchiveVersion::Rar50, starts[2]);
-            assert!(ArchiveReader::read(&bytes).is_err(), "{case}");
+            assert!(Archive::open(bytes.clone()).is_err(), "{case}");
 
             let (archive, outputs, failed) = salvage_from(&bytes, from_reader);
             assert_eq!(
@@ -1920,7 +1881,7 @@ fn a_lost_rar50_main_header_is_resynced_past() {
             if quick_open {
                 break_header(&mut bytes, ArchiveVersion::Rar50, starts[2]);
             }
-            assert!(ArchiveReader::read(&bytes).is_err(), "{case}");
+            assert!(Archive::open(bytes.clone()).is_err(), "{case}");
 
             let (archive, outputs, failed) = salvage(&bytes, None);
             let mut expected_resyncs = vec![(8, starts[0] as u64)];
@@ -1944,8 +1905,8 @@ fn quick_open_copies_are_unused_without_salvage() {
     break_header(&mut bytes, ArchiveVersion::Rar50, starts[2]);
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-    let options = ArchiveReadOptions::new().with_member_error_handler(&handler);
-    assert!(ArchiveReader::read_with_options(&bytes, options).is_err());
+    let options = ReadOptions::new().on_member_error(&handler);
+    assert!(Archive::open_with_options(bytes.clone(), options).is_err());
 }
 
 /// A RAR 5 main header that fails its checksum and then doesn't parse, here
@@ -1958,17 +1919,16 @@ fn a_rar50_main_header_whose_flags_claim_a_missing_area_is_read_past() {
     // The main header's flags: after its CRC, size and type.
     assert_eq!(bytes[13], 1, "main header type");
     bytes[14] ^= 1;
-    assert!(ArchiveReader::read(&bytes).is_err());
+    assert!(Archive::open(bytes.clone()).is_err());
 
     let (archive, outputs, failed) = salvage(&bytes, None);
     assert!(
-        archive
-            .header_damage()
+        header_damage(&archive)
             .iter()
             .any(|damage| damage.offset == 8
                 && matches!(damage.kind, HeaderDamageKind::Checksum { .. })),
         "{:?}",
-        archive.header_damage()
+        header_damage(&archive)
     );
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(outputs, members);
@@ -1985,17 +1945,17 @@ fn a_rar13_main_header_shorter_than_its_fields_is_read_past() {
     let bytes = builder.to_bytes().unwrap();
     let size = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
     let short = [&b"RE~^\x03\x00\x00"[..], &bytes[size..]].concat();
-    assert!(ArchiveReader::read(&short).is_err());
+    assert!(Archive::open(short.clone()).is_err());
 
     let (archive, outputs, failed) = salvage(&short, None);
     assert!(
         matches!(
-            archive.header_damage(),
+            &header_damage(&archive)[..],
             [damage] if damage.offset == 0
                 && matches!(damage.kind, HeaderDamageKind::Unreadable { .. })
         ),
         "{:?}",
-        archive.header_damage()
+        header_damage(&archive)
     );
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(outputs, vec![(b"a.txt".to_vec(), b"hello\n".to_vec())]);

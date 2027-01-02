@@ -1,6 +1,8 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile};
+use crate::extraction_links::corrupt_checksum;
+use crate::reading;
+use rars::{Archive, ArchiveVersion, Builder, Error, ReadOptions};
 use std::{cell::RefCell, io, io::Write, rc::Rc};
 
 const VERSIONS: [ArchiveVersion; 7] = [
@@ -34,7 +36,7 @@ impl Write for Capture {
     }
 }
 
-fn archive(version: ArchiveVersion, stored: bool) -> ParsedFile {
+fn archive(version: ArchiveVersion, stored: bool) -> Vec<u8> {
     let mut builder = Builder::new(version).store(stored);
     for (name, data) in [
         (b"first".as_slice(), b"earlier output".to_vec()),
@@ -43,33 +45,7 @@ fn archive(version: ArchiveVersion, stored: bool) -> ParsedFile {
     ] {
         builder.add_bytes(name.to_vec(), data, None, None).unwrap();
     }
-    ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
-}
-
-fn corrupt_second_checksum(archive: &mut ParsedFile) {
-    match archive {
-        ParsedFile::Rar13(a) => a.entries[1].header.file_crc ^= 1,
-        ParsedFile::Rar15To40(a) => {
-            for block in &mut a.blocks {
-                if let rars::rar15_40::Block::File(file) = block {
-                    if file.name == b"failing" {
-                        file.file_crc ^= 1;
-                    }
-                }
-            }
-        }
-        ParsedFile::Rar50Plus(a) => {
-            for block in &mut a.blocks {
-                if let rars::rar50::Block::File(file) = block {
-                    if file.name == b"failing" {
-                        file.hash = None;
-                        file.data_crc32 = Some(file.data_crc32.unwrap() ^ 1);
-                    }
-                }
-            }
-        }
-        _ => unreachable!(),
-    }
+    builder.to_bytes().unwrap()
 }
 
 #[test]
@@ -77,20 +53,19 @@ fn integrity_failure_can_leave_the_entire_unverified_member_written() {
     for version in VERSIONS {
         for stored in [true, false] {
             let mut archive = archive(version, stored);
-            corrupt_second_checksum(&mut archive);
+            corrupt_checksum(&mut archive, b"failing");
+            let archive = Archive::open(archive).unwrap();
             let bytes = Rc::new(RefCell::new(Vec::new()));
             let mut opened = Vec::new();
             let error = archive
-                .extract_to_with_options(
-                    ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
-                    |meta| {
-                        opened.push(meta.name.clone());
-                        Ok(Box::new(Capture {
-                            bytes: bytes.clone(),
-                            remaining: usize::MAX,
-                        }))
-                    },
-                )
+                .with(|_| ReadOptions::new().max_rar50_buffered_member_bytes(0))
+                .extract_to(reading::writers(|meta| {
+                    opened.push(meta.name.clone());
+                    Ok(Box::new(Capture {
+                        bytes: bytes.clone(),
+                        remaining: usize::MAX,
+                    }))
+                }))
                 .unwrap_err();
             assert_eq!(error.entry_context().unwrap().0, b"failing");
             assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
@@ -106,24 +81,22 @@ fn integrity_failure_can_leave_the_entire_unverified_member_written() {
 fn sink_failure_keeps_the_accepted_prefix_and_stops_later_members() {
     for version in VERSIONS {
         for stored in [true, false] {
-            let archive = archive(version, stored);
+            let archive = Archive::open(archive(version, stored)).unwrap();
             let bytes = Rc::new(RefCell::new(Vec::new()));
             let mut opened = Vec::new();
             let error = archive
-                .extract_to_with_options(
-                    ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
-                    |meta| {
-                        opened.push(meta.name.clone());
-                        Ok(Box::new(Capture {
-                            bytes: bytes.clone(),
-                            remaining: if meta.name == b"failing" {
-                                17
-                            } else {
-                                usize::MAX
-                            },
-                        }))
-                    },
-                )
+                .with(|_| ReadOptions::new().max_rar50_buffered_member_bytes(0))
+                .extract_to(reading::writers(|meta| {
+                    opened.push(meta.name.clone());
+                    Ok(Box::new(Capture {
+                        bytes: bytes.clone(),
+                        remaining: if meta.name == b"failing" {
+                            17
+                        } else {
+                            usize::MAX
+                        },
+                    }))
+                }))
                 .unwrap_err();
             assert!(
                 matches!(error.root_cause(), Error::Io(e)
@@ -148,16 +121,17 @@ fn default_rar5_limit_streams_unverified_bytes_only_above_16_mib() {
         builder
             .add_bytes(b"failing".to_vec(), data, None, None)
             .unwrap();
-        let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        corrupt_second_checksum(&mut archive);
+        let mut archive = builder.to_bytes().unwrap();
+        corrupt_checksum(&mut archive, b"failing");
+        let archive = Archive::open(archive).unwrap();
         let bytes = Rc::new(RefCell::new(Vec::new()));
         let error = archive
-            .extract_to_with_options(ArchiveReadOptions::new(), |_| {
+            .extract_to(reading::writers(|_| {
                 Ok(Box::new(Capture {
                     bytes: bytes.clone(),
                     remaining: usize::MAX,
                 }))
-            })
+            }))
             .unwrap_err();
         assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
         assert_eq!(
@@ -198,15 +172,15 @@ fn a_verified_member_whose_flush_fails_stops_the_solid_chain_in_every_family() {
         ] {
             builder.add_bytes(name.to_vec(), data, None, None).unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         let flushes = Rc::new(RefCell::new(Vec::new()));
         let error = archive
-            .extract_to_with_options(ArchiveReadOptions::new(), |meta| {
+            .extract_to(reading::writers(|meta| {
                 Ok(Box::new(FailingFlush {
                     flushes: flushes.clone(),
                     name: meta.name.clone(),
                 }))
-            })
+            }))
             .unwrap_err();
         assert!(
             matches!(error.root_cause(), Error::Io(e) if e.kind == io::ErrorKind::PermissionDenied),

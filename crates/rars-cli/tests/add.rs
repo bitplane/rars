@@ -14,9 +14,11 @@ fn rars() -> Command {
 }
 
 fn names(archive: &Path) -> Vec<String> {
-    let mut names: Vec<_> = rars::ArchiveReader::read_path(archive)
+    let mut names: Vec<_> = rars::Archive::open(archive)
         .unwrap()
         .members()
+        .unwrap()
+        .iter()
         .map(|member| String::from_utf8(member.meta.name.clone()).unwrap())
         .collect();
     names.sort();
@@ -195,10 +197,11 @@ fn adding_to_an_archive_keeps_its_members_and_replaces_same_named_ones() {
             "{format}"
         );
         assert_eq!(
-            rars::ArchiveReader::read_path(&archive)
+            rars::Archive::open(&archive)
                 .unwrap()
                 .members()
-                .count(),
+                .unwrap()
+                .len(),
             4,
             "{format}: a replaced member is not kept beside its replacement"
         );
@@ -310,11 +313,11 @@ fn an_archive_with_encrypted_headers_keeps_its_comment_hidden() {
         let check = |comment: &[u8]| {
             let bytes = fs::read(&archive).unwrap();
             assert!(!bytes.windows(comment.len()).any(|part| part == comment));
-            assert!(rars::ArchiveReader::read(&bytes).is_err(), "{format}");
-            let options = rars::ArchiveReadOptions::with_password(b"secret");
-            let read = rars::ArchiveReader::read_owned_with_options(bytes, options).unwrap();
+            assert!(rars::Archive::open(bytes.clone()).is_err(), "{format}");
+            let options = rars::ReadOptions::new().password(b"secret");
+            let read = rars::Archive::open_with_options(bytes, options).unwrap();
             assert_eq!(
-                read.comment(Some(b"secret")).unwrap().as_deref(),
+                read.comment().unwrap().as_deref(),
                 Some(comment),
                 "{format}"
             );
@@ -361,13 +364,14 @@ fn an_archive_with_encrypted_headers_keeps_its_file_comments_hidden() {
         }
         let bytes = fs::read(&archive).unwrap();
         assert!(!bytes.windows(9).any(|part| part == b"file note"));
-        let options = rars::ArchiveReadOptions::with_password(b"secret");
-        let read = rars::ArchiveReader::read_owned_with_options(bytes, options).unwrap();
-        assert_eq!(
-            read.member_comments(Some(b"secret")).unwrap(),
-            [Some(b"file note".to_vec()), Some(b"file note".to_vec())],
-            "{format}"
-        );
+        let options = rars::ReadOptions::new().password(b"secret");
+        let read = rars::Archive::open_with_options(bytes, options).unwrap();
+        let members = read.members().unwrap();
+        assert_eq!(members.len(), 2, "{format}");
+        for member in members {
+            let comment = read.member_comment(member).unwrap();
+            assert_eq!(comment.as_deref(), Some(&b"file note"[..]), "{format}");
+        }
     }
 }
 
@@ -530,15 +534,10 @@ fn adding_can_change_the_archives_own_settings() {
             .output()
             .unwrap(),
     );
-    let read = rars::ArchiveReader::read_path(&archive).unwrap();
-    assert_eq!(
-        read.comment(None).unwrap().as_deref(),
-        Some(&b"a comment"[..])
-    );
-    assert!(read.has_recovery_record());
-    let rars::ParsedFile::Rar50Plus(rar50) = &read else {
-        unreachable!()
-    };
+    let read = rars::Archive::open(&archive).unwrap();
+    assert_eq!(read.comment().unwrap().as_deref(), Some(&b"a comment"[..]));
+    let rar50 = read.as_rar50().unwrap();
+    assert!(rar50.main.has_recovery_record());
     assert!(rar50.services().any(|service| service.name == b"QO"));
     assert!(!rar50.main.is_solid());
     // Turning it solid codes the kept members again, into one stream.
@@ -551,16 +550,11 @@ fn adding_can_change_the_archives_own_settings() {
             .output()
             .unwrap(),
     );
-    let read = rars::ArchiveReader::read_path(&archive).unwrap();
-    let rars::ParsedFile::Rar50Plus(rar50) = &read else {
-        unreachable!()
-    };
+    let read = rars::Archive::open(&archive).unwrap();
+    let rar50 = read.as_rar50().unwrap();
     assert!(rar50.main.is_solid());
-    assert!(read.has_recovery_record());
-    assert_eq!(
-        read.comment(None).unwrap().as_deref(),
-        Some(&b"a comment"[..])
-    );
+    assert!(rar50.main.has_recovery_record());
+    assert_eq!(read.comment().unwrap().as_deref(), Some(&b"a comment"[..]));
     assert_eq!(
         extracted(&archive, None),
         [
@@ -627,13 +621,12 @@ fn oem_named_archive(path: &Path, names: &[&[u8]]) {
 
 /// Each member's stored name and data, sorted by name.
 fn stored_members(archive: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let read = rars::ArchiveReader::read_path(archive).unwrap();
+    let read = rars::Archive::open(archive).unwrap();
     let mut members: Vec<_> = read
         .members()
-        .map(|member| {
-            let data = read.read_member(&member.meta.name, None).unwrap().unwrap();
-            (member.meta.name, data)
-        })
+        .unwrap()
+        .iter()
+        .map(|member| (member.meta.name.clone(), read.read(member).unwrap()))
         .collect();
     members.sort();
     members
@@ -736,9 +729,11 @@ fn adding_replaces_a_legacy_member_by_its_unicode_name() {
     );
 }
 fn archive_order(archive: &Path) -> Vec<String> {
-    rars::ArchiveReader::read_path(archive)
+    rars::Archive::open(archive)
         .unwrap()
         .members()
+        .unwrap()
+        .iter()
         .map(|member| String::from_utf8(member.meta.name.clone()).unwrap())
         .collect()
 }
@@ -869,11 +864,10 @@ fn adding_to_a_legacy_archive_with_a_recovery_record_rebuilds_the_record() {
     }
     assert!(archives.windows(2).all(|pair| pair[0] == pair[1]));
     let added = &archives[0];
-    let rars::ParsedFile::Rar15To40(archive) =
-        rars::ArchiveReader::read_owned(added.clone()).unwrap()
-    else {
-        panic!("adding keeps the RAR 3 format");
-    };
+    let archive = rars::Archive::open(added.clone()).unwrap();
+    let archive = archive
+        .as_rar15_40()
+        .expect("adding keeps the RAR 3 format");
     assert!(archive.main.has_recovery_record());
     assert!(archive
         .new_subs()

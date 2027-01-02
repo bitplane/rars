@@ -1,8 +1,8 @@
 #![cfg(feature = "write")]
 
-use crate::rewriting::Rewriting;
+use crate::rewriting::kept_settings;
 use crate::volume_size;
-use rars::{ArchiveReader, ArchiveVersion, Builder};
+use rars::{Archive, ArchiveVersion, Builder};
 
 const DATA: &[u8] = concat!("rars/", env!("CARGO_PKG_VERSION"), "\nmarker-schema=1\n").as_bytes();
 
@@ -48,30 +48,24 @@ fn old_producer_preserves_files_comments_and_rewrites() {
         for comment in [false, true] {
             let bytes = builder(store, comment).to_bytes().unwrap();
             check(&bytes);
-            let archive = ArchiveReader::read_owned(bytes.clone()).unwrap();
-            assert_eq!(archive.members().count(), 1);
+            let archive = Archive::open(bytes.clone()).unwrap();
+            assert_eq!(archive.members().unwrap().len(), 1);
             assert_eq!(
-                archive.comment(None).unwrap(),
+                archive.comment().unwrap(),
                 comment.then(|| b"user comment".to_vec())
             );
-            archive.test(None).unwrap();
+            archive.test().unwrap();
             for previous in [vec![], record(b"rars/0.1.0\nmarker-schema=1\n")] {
-                let old = ArchiveReader::read_owned(replace(&bytes, &previous)).unwrap();
-                let mut rewrite = old
-                    .kept_settings(None)
-                    .unwrap()
-                    .comment(old.comment(None).unwrap());
+                let old = Archive::open(replace(&bytes, &previous)).unwrap();
+                let mut rewrite = kept_settings(&old).unwrap().comment(old.comment().unwrap());
                 rewrite
                     .add_bytes(b"file".to_vec(), (0..128).collect(), None, None)
                     .unwrap();
                 let rewritten = rewrite.to_bytes().unwrap();
                 check(&rewritten);
-                let parsed = ArchiveReader::read_owned(rewritten).unwrap();
-                parsed.test(None).unwrap();
-                assert_eq!(
-                    parsed.comment(None).unwrap(),
-                    archive.comment(None).unwrap()
-                );
+                let parsed = Archive::open(rewritten).unwrap();
+                parsed.test().unwrap();
+                assert_eq!(parsed.comment().unwrap(), archive.comment().unwrap());
             }
         }
     }
@@ -99,8 +93,8 @@ fn old_rewrite_refuses_unknown_damaged_and_duplicate_records() {
             record(&[b'a'; 129]),
             b"unknown".to_vec(),
         ] {
-            let archive = ArchiveReader::read_owned(replace(&bytes, &extra)).unwrap();
-            assert!(archive.kept_settings(None).is_err());
+            let archive = Archive::open(replace(&bytes, &extra)).unwrap();
+            assert!(kept_settings(&archive).is_err());
         }
     }
 }
@@ -130,9 +124,10 @@ fn old_password_archives_keep_marker_public() {
             .to_bytes()
             .unwrap();
         check(&bytes);
-        ArchiveReader::read_owned(bytes)
+        Archive::open(bytes)
             .unwrap()
-            .test(Some(b"secret"))
+            .with(|options| options.password(b"secret"))
+            .test()
             .unwrap();
     }
 }
@@ -148,7 +143,7 @@ fn marker_must_follow_a_complete_comment_and_cannot_mask_authenticity() {
     let mut authenticity = bytes;
     authenticity[6] |= 0x20;
     for bytes in [misplaced, truncated_comment, authenticity] {
-        let archive = ArchiveReader::read_owned(bytes).unwrap();
-        assert!(archive.kept_settings(None).is_err());
+        let archive = Archive::open(bytes).unwrap();
+        assert!(kept_settings(&archive).is_err());
     }
 }

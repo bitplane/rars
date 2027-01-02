@@ -277,9 +277,18 @@ impl<'a> ReadOptions<'a> {
         }
     }
 
-    /// For what takes [`ArchiveReadOptions`].
-    #[doc(hidden)]
-    pub fn as_read(&self) -> ArchiveReadOptions<'_> {
+    pub(crate) fn with_optional_password(password: Option<&'a [u8]>) -> Self {
+        Self {
+            password: password.map(Cow::Borrowed),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn key_cache(&self) -> Arc<KeyCache> {
+        Arc::clone(&self.keys)
+    }
+
+    pub(crate) fn as_read(&self) -> ArchiveReadOptions<'_> {
         ArchiveReadOptions {
             password: self.password.as_deref(),
             cancellation: self.cancellation.as_ref(),
@@ -293,6 +302,7 @@ impl std::fmt::Debug for ReadOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadOptions")
             .field("has_password", &self.password.is_some())
+            .field("has_scratch", &self.rar50_scratch.is_some())
             .field("start", &self.start)
             .field("read", &self.read)
             .finish_non_exhaustive()

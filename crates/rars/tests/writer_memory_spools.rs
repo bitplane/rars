@@ -6,9 +6,8 @@ use crate::data;
 use crate::scratch;
 use data::xorshift;
 
-use rars::{
-    ArchiveReader, ArchiveVersion, Builder, WriteProgress, WriteProgressEvent, WriterResources,
-};
+use crate::reading;
+use rars::{Archive, ArchiveVersion, Builder, WriteProgress, WriteProgressEvent, WriterResources};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,9 +114,10 @@ fn a_write_whose_spools_stay_small_creates_no_temp_files() {
             let (archive, saw_file) = write_watched(&builder, &resources, &root);
             let row = format!("{target:?} stored={stored} solid={solid} recovery={recovery:?}");
             assert!(!saw_file, "{row}: a spool went to disk");
-            ArchiveReader::read_owned(archive)
+            Archive::open(archive)
                 .unwrap()
-                .test(password.as_deref())
+                .with(|_| reading::password(password.as_deref()))
+                .test()
                 .unwrap_or_else(|error| panic!("{row}: {error}"));
         }
     }
@@ -134,10 +134,7 @@ fn a_spool_past_the_threshold_goes_to_disk() {
         .unwrap();
     let (archive, saw_file) = write_watched(&builder, &resources, &root);
     assert!(saw_file, "a 6 MiB member stayed in memory");
-    ArchiveReader::read_owned(archive)
-        .unwrap()
-        .test(None)
-        .unwrap();
+    Archive::open(archive).unwrap().test().unwrap();
 }
 
 #[test]

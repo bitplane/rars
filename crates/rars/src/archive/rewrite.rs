@@ -1,11 +1,11 @@
 use super::set::VolumeSet;
 use super::Archive;
 use crate::builder::RewriteSource;
-use crate::partial_volumes::drop_incomplete;
+use crate::partial_volumes::{drop_incomplete, drop_leading_fragment};
 use crate::volume_extract::CutStart;
 use crate::{
-    drop_leading_fragment, ArchiveFamily, ArchiveReadOptions, ArchiveVersion, Builder, Error,
-    ParsedFile, Result, TruncatedBlock,
+    ArchiveFamily, ArchiveReadOptions, ArchiveVersion, Builder, Error, ParsedFile, Result,
+    TruncatedBlock,
 };
 use std::sync::Arc;
 

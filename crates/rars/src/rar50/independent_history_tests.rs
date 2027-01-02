@@ -1,4 +1,5 @@
 use super::super::{ArchiveEntry, Block, FilterKind, FilterPolicy, Rar50Writer, WriterOptions};
+use super::tests::{extract_parallel, extract_serially};
 use super::*;
 use crate::sinks::Capture;
 use crate::{ArchiveVersion, FeatureSet};
@@ -66,9 +67,9 @@ fn extract(
         Ok(Box::new(Capture(data)) as Box<dyn Write>)
     };
     let result = if parallel {
-        archive.extract_to_parallel_buffered(options, &mut open)
+        extract_parallel(archive, options, &mut open)
     } else {
-        archive.extract_to(options, &mut open)
+        extract_serially(archive, options, &mut open)
     };
     (
         result.map_err(|error| format!("{error:?}")),
@@ -90,8 +91,10 @@ fn independent_history_public_extraction_keeps_all_filter_bytes_and_bounded_rout
         ] {
             let (archive, data) = archive(version, filter);
             for limit in [None, Some(64 * 1024 * 1024)] {
-                let mut options =
-                    crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
+                let mut options = crate::ArchiveReadOptions {
+                    rar50_buffered_decode_limit: Some(u64::MAX),
+                    ..Default::default()
+                };
                 options.max_reader_workspace_bytes = limit;
                 let expected = extract(&archive, false, options);
                 let actual = extract(&archive, true, options);
@@ -125,8 +128,10 @@ fn independent_history_verification_keeps_only_the_ordered_verified_prefix() {
                     }
                 }
             }
-            let options =
-                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
+            let options = crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(u64::MAX),
+                ..Default::default()
+            };
             let expected = extract(&archive, false, options);
             let actual = extract(&archive, true, options);
             assert_eq!(actual.0, expected.0);
@@ -168,8 +173,10 @@ fn independent_history_encrypted_digest_and_password_errors_match_stateful_decod
             Some(b"wrong".as_slice()),
             Some(b"password".as_slice()),
         ] {
-            let mut options =
-                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
+            let mut options = crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(u64::MAX),
+                ..Default::default()
+            };
             options.password = password;
             let expected = extract(&archive, false, options);
             let actual = extract(&archive, true, options);
@@ -203,8 +210,10 @@ fn independent_history_worker_limited_keeps_original_attempts_callbacks_and_erro
     for filter in [None, Some(FilterKind::Delta { channels: 2 })] {
         let (archive, _) = archive(ArchiveVersion::Rar50, filter);
         let file = archive.files().next().unwrap();
-        let options =
-            crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
+        let options = crate::ArchiveReadOptions {
+            rar50_buffered_decode_limit: Some(u64::MAX),
+            ..Default::default()
+        };
         let baseline = Allowance::refusing(usize::MAX);
         drop(
             reference_decode_parallel_entry(&archive, file, None, u64::MAX, options, &baseline)
@@ -262,8 +271,10 @@ fn independent_history_public_stream_and_scratch_fallbacks_keep_existing_results
     for filter in [None, Some(FilterKind::Delta { channels: 2 })] {
         let (archive, data) = archive(ArchiveVersion::Rar50, filter);
         for use_scratch in [false, true] {
-            let mut options =
-                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(1);
+            let mut options = crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(1),
+                ..Default::default()
+            };
             if use_scratch {
                 options.rar50_scratch = Some(&scratch);
             }
@@ -291,8 +302,10 @@ fn independent_history_late_publication_cancellation_keeps_the_verified_prefix()
     );
     for parallel in [false, true] {
         let token = crate::ReadCancellation::new();
-        let mut options =
-            crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
+        let mut options = crate::ArchiveReadOptions {
+            rar50_buffered_decode_limit: Some(u64::MAX),
+            ..Default::default()
+        };
         options.cancellation = Some(&token);
         let mut writers = Vec::new();
         let mut open = |meta: &ExtractedEntryMeta| {
@@ -304,9 +317,9 @@ fn independent_history_late_publication_cancellation_keeps_the_verified_prefix()
             Ok(Box::new(Capture(bytes)) as Box<dyn Write>)
         };
         let error = if parallel {
-            archive.extract_to_parallel_buffered(options, &mut open)
+            extract_parallel(&archive, options, &mut open)
         } else {
-            archive.extract_to(options, &mut open)
+            extract_serially(&archive, options, &mut open)
         }
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Cancelled);
@@ -404,8 +417,10 @@ fn independent_members_extract_alike_at_any_thread_count() {
     assert!(archive.files().all(|file| !file.is_stored()));
     for buffered_decode_limit in [u64::MAX, 64 * 1024] {
         for workspace in [None, Some(64 * 1024 * 1024)] {
-            let mut options = crate::ArchiveReadOptions::new()
-                .with_max_rar50_buffered_member_bytes(buffered_decode_limit);
+            let mut options = crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(buffered_decode_limit),
+                ..Default::default()
+            };
             options.max_reader_workspace_bytes = workspace;
             for threads in [1, 2, 8] {
                 let pool = rayon::ThreadPoolBuilder::new()

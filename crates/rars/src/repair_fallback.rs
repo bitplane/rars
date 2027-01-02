@@ -9,7 +9,7 @@ use crate::{
     RecoveryRepairReport, RecoveryRepairResult, Result,
 };
 use std::borrow::Cow;
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -102,72 +102,6 @@ fn repair_input_to_path(
     )
 }
 
-impl ArchiveReader {
-    /// Repairs `input` from its recovery data. An archive that parses is
-    /// repaired as [`ParsedFile::repair_recovery_with_options`] repairs it. One
-    /// that doesn't, but starts with the RAR 5 signature, is repaired from
-    /// the inline recovery record in its raw bytes, which can restore damaged
-    /// headers. A cancelled parse stops there. When the raw repair fails too,
-    /// the error is [`Error::RepairFallbackFailed`], carrying both causes.
-    pub fn repair_with_options(
-        input: &[u8],
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<RecoveryRepairResult> {
-        repair_input(Input::Bytes(input.to_vec()), options)
-    }
-
-    /// [`ArchiveReader::repair_with_options`], published to `path` as
-    /// [`ParsedFile::repair_recovery_to_path_with_options`] publishes. The
-    /// destination is untouched on failure.
-    pub fn repair_to_path_with_options(
-        input: &[u8],
-        path: &Path,
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<RecoveryRepairReport> {
-        repair_input_to_path(Input::Bytes(input.to_vec()), path, options)
-    }
-
-    /// [`ArchiveReader::repair_with_options`] for the archive at `source`,
-    /// read as needed. Only the raw fallback reads it whole, as it returns
-    /// the repaired archive whole.
-    pub fn repair_path_with_options(
-        source: impl AsRef<Path>,
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<RecoveryRepairResult> {
-        repair_input(source.as_ref().into(), options)
-    }
-
-    /// [`ArchiveReader::repair_path_with_options`], published to `path` as
-    /// [`ParsedFile::repair_recovery_to_path_with_options`] publishes. Neither
-    /// archive is held whole, apart from the cases those repairs read whole.
-    pub fn repair_path_to_path_with_options(
-        source: impl AsRef<Path>,
-        path: &Path,
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<RecoveryRepairReport> {
-        repair_input_to_path(source.as_ref().into(), path, options)
-    }
-
-    /// [`ArchiveReader::repair_path_with_options`] for an archive read from
-    /// `reader`.
-    pub fn repair_reader_with_options<R: Read + Seek + Send + 'static>(
-        reader: R,
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<RecoveryRepairResult> {
-        repair_input(Input::reader(reader), options)
-    }
-
-    /// [`ArchiveReader::repair_path_to_path_with_options`] for an archive read
-    /// from `reader`.
-    pub fn repair_reader_to_path_with_options<R: Read + Seek + Send + 'static>(
-        reader: R,
-        path: &Path,
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<RecoveryRepairReport> {
-        repair_input_to_path(Input::reader(reader), path, options)
-    }
-}
-
 /// An input kept past a parse that failed.
 enum Raw {
     Path(PathBuf),
@@ -217,7 +151,7 @@ fn fall_back<T>(
                 Raw::Reader(source),
             )
         }
-        Input::Opened(file) => return repair(file.0),
+        Input::Opened(file) => return repair(file.into_parsed()),
     };
     let parse = match parsed {
         Ok(archive) => return repair(archive),
@@ -290,24 +224,23 @@ mod tests {
                     .iter_mut()
                     .for_each(|b| *b ^= 0xff);
             }
-            let options = ArchiveReadOptions::new();
-            let expected = ArchiveReader::repair_with_options(&damaged, options).unwrap();
+            let expected = repair(damaged.clone()).unwrap();
             assert_eq!(expected.data, original, "{damage_header}");
             let dir = crate::scratch::case("repair-fallback-sources");
             let source = dir.join("damaged.rar");
             std::fs::write(&source, &damaged).unwrap();
             let reader = || std::io::Cursor::new(damaged.clone());
             for repaired in [
-                ArchiveReader::repair_path_with_options(&source, options).unwrap(),
-                ArchiveReader::repair_reader_with_options(reader(), options).unwrap(),
+                repair(&source).unwrap(),
+                repair(Input::reader(reader())).unwrap(),
             ] {
                 assert_eq!(repaired, expected);
             }
             let out = dir.join("repaired.rar");
             let writes: [&dyn Fn() -> Result<RecoveryRepairReport>; 3] = [
-                &|| ArchiveReader::repair_to_path_with_options(&damaged, &out, options),
-                &|| ArchiveReader::repair_path_to_path_with_options(&source, &out, options),
-                &|| ArchiveReader::repair_reader_to_path_with_options(reader(), &out, options),
+                &|| repair_to_path(damaged.clone(), &out),
+                &|| repair_to_path(&source, &out),
+                &|| repair_to_path(Input::reader(reader()), &out),
             ];
             for write in writes {
                 assert_eq!(write().unwrap(), expected.report);
@@ -322,8 +255,8 @@ mod tests {
         let chunks: Vec<usize> = (0..archive.len() - 4)
             .filter(|&at| &archive[at..at + 4] == b"{RB}")
             .collect();
-        let options = ArchiveReadOptions::new();
-        let parsed = crate::rar50::Archive::parse_with_options(archive, options).unwrap();
+        let parsed =
+            crate::rar50::Archive::parse_with_options(archive, ReadOptions::new()).unwrap();
         let record = parsed.services().find(|service| service.name == b"RR");
         let end = record.unwrap().block.data_range.end;
         let size = chunks
@@ -334,12 +267,12 @@ mod tests {
 
     /// Repairs from memory and, to a file, as a stream.
     fn repair_both_ways(input: &[u8], password: Option<&[u8]>) -> Result<RecoveryRepairResult> {
-        let options = ArchiveReadOptions::with_optional_password(password);
-        let memory = ArchiveReader::repair_with_options(input, options);
+        let options = ReadOptions::with_optional_password(password);
+        let memory = repair_with_options(input.to_vec(), options.clone());
         let dir = crate::scratch::case("repair-both-ways");
         let out = dir.join("repaired.rar");
-        let reader = std::io::Cursor::new(input.to_vec());
-        let streamed = ArchiveReader::repair_reader_to_path_with_options(reader, &out, options);
+        let reader = Input::reader(std::io::Cursor::new(input.to_vec()));
+        let streamed = repair_to_path_with_options(reader, &out, options);
         match (&memory, streamed) {
             (Ok(memory), Ok(report)) => {
                 assert_eq!(report, memory.report);
@@ -435,11 +368,16 @@ mod tests {
             }
             let input = std::fs::read(&path).unwrap();
             let password = (name == "rar723_unix_hp_qo_rr.rar").then_some(&b"rars"[..]);
-            let options = ArchiveReadOptions::with_optional_password(password);
-            let Ok(archive) = ArchiveReader::read_with_options(&input, options) else {
+            let options = ReadOptions::with_optional_password(password);
+            let Ok(archive) = crate::Archive::open_with_options(input.clone(), options) else {
                 continue;
             };
-            if !archive.has_recovery_record() {
+            let recoverable = match (archive.as_rar15_40(), archive.as_rar50()) {
+                (Some(archive), _) => archive.main.has_recovery_record(),
+                (_, Some(archive)) => archive.main.has_recovery_record(),
+                _ => false,
+            };
+            if !recoverable {
                 continue;
             }
             let repaired = repair_both_ways(&input, password).expect(&name);
@@ -490,8 +428,8 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn an_open_archive_with_encrypted_headers_is_repaired_without_the_password() {
         let original = include_bytes!("../tests/fixtures/rar50/rar723_unix_hp_qo_rr.rar");
-        let options = ArchiveReadOptions::with_password(b"rars");
-        let parsed = crate::rar50::Archive::parse_with_options(original, options).unwrap();
+        let options = ArchiveReadOptions::with_optional_password(Some(b"rars"));
+        let parsed = crate::rar50::Archive::parse_shared(original[..].into(), options).unwrap();
         let data = parsed.files().next().unwrap().block.data_range.clone();
         let mut damaged = original.to_vec();
         damaged[data.start] ^= 1;
@@ -585,7 +523,7 @@ mod tests {
                     original.len() - 32
                 };
                 assert!(repaired.data[..same] == original[..same], "cut {cut}");
-                let options = ArchiveReadOptions::with_password(password);
+                let options = ArchiveReadOptions::with_optional_password(Some(password));
                 let archive = ArchiveReader::read_with_options(&repaired.data, options).unwrap();
                 assert_eq!(archive.truncation(), None, "cut {cut}");
             }
@@ -644,7 +582,15 @@ mod tests {
         let options = ArchiveReadOptions::with_optional_password(password);
         if let Ok(archive) = ArchiveReader::read_with_options(input, options) {
             let mut written = Vec::new();
-            let report = archive.repair_recovery_to_with_report(&mut written, password);
+            let report = match &archive {
+                ParsedFile::Rar15To40(archive) => {
+                    archive.repair_protect_head_to_with_options(&mut written, options)
+                }
+                ParsedFile::Rar50Plus(archive) => {
+                    archive.repair_recovery_to_with_options(&mut written, options)
+                }
+                ParsedFile::Rar13(_) => unreachable!(),
+            };
             match &repaired {
                 Ok(repaired) => {
                     assert_eq!(report.unwrap(), repaired.report);
@@ -667,7 +613,7 @@ mod tests {
             // What is pushed out of the record is its last bytes, which the seed decides.
             for seed in 1..4 {
                 let original = recoverable_noise(ArchiveVersion::Rar50, seed, password);
-                let options = ArchiveReadOptions::with_optional_password(password);
+                let options = ReadOptions::with_optional_password(password);
                 let parsed = crate::rar50::Archive::parse_with_options(&original, options).unwrap();
                 let record = parsed.services().find(|service| service.name == b"RR");
                 let record = record.unwrap().block.data_range.clone();
@@ -941,8 +887,8 @@ mod tests {
             assert!(repaired.data == padded, "{len}");
             assert!(!repaired.report.changed, "{len}");
 
-            let salvage = ArchiveReadOptions::new().with_salvage(true);
-            let repaired = ArchiveReader::repair_with_options(&padded, salvage).unwrap();
+            let salvage = ReadOptions::new().salvage(true);
+            let repaired = repair_with_options(padded.clone(), salvage).unwrap();
             assert!(repaired.data == padded && !repaired.report.changed, "{len}");
 
             let mut damaged = padded.clone();
@@ -981,10 +927,9 @@ mod tests {
 
     #[test]
     fn only_a_rar5_start_falls_back_and_a_failed_fallback_keeps_both_causes() {
-        let not_rar = ArchiveReader::repair_with_options(b"not rar", ArchiveReadOptions::new());
+        let not_rar = repair(b"not rar".to_vec());
         assert_eq!(not_rar.unwrap_err(), Error::UnsupportedSignature);
-        let error = ArchiveReader::repair_with_options(RAR50_SIGNATURE, ArchiveReadOptions::new())
-            .unwrap_err();
+        let error = repair(RAR50_SIGNATURE.to_vec()).unwrap_err();
         let Error::RepairFallbackFailed { parse, repair } = &error else {
             panic!("{error:?}");
         };
@@ -998,8 +943,8 @@ mod tests {
     fn a_cancelled_parse_does_not_fall_back() {
         let token = crate::ReadCancellation::new();
         token.cancel();
-        let options = ArchiveReadOptions::new().with_cancellation(&token);
-        let error = ArchiveReader::repair_with_options(RAR50_SIGNATURE, options).unwrap_err();
+        let options = ReadOptions::new().cancellation(&token);
+        let error = repair_with_options(RAR50_SIGNATURE.to_vec(), options).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
     }
 }

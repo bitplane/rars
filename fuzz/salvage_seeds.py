@@ -10,7 +10,7 @@ archive seeds the parse-up-to-the-cut path.
 salvage_volumes seeds are volume sets written with --volume-size, packed in
 that target's layout: a count byte, a little-endian u16 length before each
 volume but the last, then the volumes. Some leave out the first or last
-volume, so drop_incomplete_members has split members to drop.
+volume, so that there are split members to leave out.
 
 Usage: salvage_seeds.py <rars-binary> <corpus-dir>
 

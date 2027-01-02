@@ -77,25 +77,8 @@ impl<'a> ExtractedLink<'a> {
 }
 
 impl ParsedFile {
-    /// Extract files and directories to writers, and report links separately.
-    ///
-    /// Legacy link payloads are decoded and integrity-checked before `link` is
-    /// called, with the operation's output and workspace limits. Targets larger
-    /// than 64 KiB are refused before decoding. Only Unix-host legacy records
-    /// become links; BeOS mode bits retain their ordinary-data interpretation.
-    /// A RAR 5 redirection that also stores data becomes a link without its
-    /// data being read, and fails as damaged unless its checksum is that of
-    /// no data.
-    /// Link targets are not path-checked:
-    /// the caller chooses its filesystem confinement and overwrite policies.
-    ///
-    /// Independent members may be decoded in parallel; callbacks arrive in
-    /// archive order. Solid archives and total-output-limited operations use
-    /// sequential decoding, as does RAR5 with a scratch policy. Earlier
-    /// callback side effects are retained on failure; ordinary file writers have
-    /// the staging requirements of [`ParsedFile::extract_to`]. Metadata retains raw
-    /// archive names, including in errors. The writer-only APIs such as
-    /// [`ParsedFile::extract_to`] leave links out in every format.
+    /// Reports links apart from what `open` is asked for, in archive order. Their targets aren't
+    /// checked for leading outside a directory.
     pub fn extract_with_links<F, L>(
         &self,
         options: ArchiveReadOptions<'_>,
@@ -111,22 +94,6 @@ impl ParsedFile {
         self.drivers()
             .parallel(options, &mut open, Links::Emit(&mut link), false)
     }
-}
-
-/// Extract a volume set with the link and staging semantics of
-/// [`ParsedFile::extract_with_links`]. Split legacy targets are verified after
-/// reassembly, and reported once at the final fragment.
-pub fn extract_volumes_with_links<F, L>(
-    archives: &[ParsedFile],
-    options: ArchiveReadOptions<'_>,
-    mut open: F,
-    mut link: L,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    L: FnMut(&ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
-{
-    crate::extract_volumes_impl(archives, options, &mut open, Links::Emit(&mut link))
 }
 
 /// What extraction does with a RAR 1.5-4.x Unix symbolic link or a RAR 5 redirection.

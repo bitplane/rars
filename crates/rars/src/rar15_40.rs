@@ -42,6 +42,8 @@ pub(crate) use write::{FileEntry, WriterOptions};
 mod extract;
 #[cfg(feature = "write")]
 mod producer;
+#[cfg(all(test, feature = "recovery"))]
+mod recovery_tests;
 #[cfg(all(test, feature = "write"))]
 mod vm_work_tests;
 #[cfg(feature = "write")]
@@ -57,7 +59,6 @@ use crate::volume_extract::LazyChain;
 pub use crate::volume_sink::{CollectedVolumes, VolumeOutput, VolumeSink};
 #[cfg(feature = "write")]
 pub use crate::write_plan::MemberCoding;
-pub use extract::extract_volumes_to;
 use extract::{DecoderSession, DecryptingReader, PackedReader};
 #[cfg(feature = "write")]
 pub(crate) use write::{validate_dictionary_size, write_retained_volumes_to};
@@ -843,7 +844,7 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse(input: &[u8]) -> Result<Self> {
-        Self::parse_with_options(input, crate::ArchiveReadOptions::default())
+        Self::parse_with_options(input, crate::ReadOptions::default())
     }
 
     #[deprecated(
@@ -851,13 +852,12 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_owned(input: Vec<u8>) -> Result<Self> {
-        Self::parse_owned_with_options(input, crate::ArchiveReadOptions::default())
+        Self::parse_owned_with_options(input, crate::ReadOptions::default())
     }
 
-    pub fn parse_with_options(
-        input: &[u8],
-        options: crate::ArchiveReadOptions<'_>,
-    ) -> Result<Self> {
+    /// Of `options`, only the password, cancellation, header limits, salvage and error handler count.
+    pub fn parse_with_options(input: &[u8], options: crate::ReadOptions<'_>) -> Result<Self> {
+        let options = options.as_read();
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
         Self::parse_shared(data, options)
@@ -865,8 +865,9 @@ impl Archive {
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
+        let options = options.as_read();
         options.check_cancelled()?;
         Self::parse_shared(Arc::from(input.into_boxed_slice()), options)
     }
@@ -876,10 +877,7 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_with_password(input: &[u8], password: Option<&[u8]>) -> Result<Self> {
-        Self::parse_with_options(
-            input,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
+        Self::parse_with_options(input, crate::ReadOptions::with_optional_password(password))
     }
 
     #[deprecated(
@@ -887,10 +885,7 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_owned_with_password(input: Vec<u8>, password: Option<&[u8]>) -> Result<Self> {
-        Self::parse_owned_with_options(
-            input,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
+        Self::parse_owned_with_options(input, crate::ReadOptions::with_optional_password(password))
     }
 
     #[deprecated(
@@ -898,7 +893,7 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_path(path: impl AsRef<Path>) -> Result<Self> {
-        Self::parse_path_with_options(path, crate::ArchiveReadOptions::default())
+        Self::parse_path_with_options(path, crate::ReadOptions::default())
     }
 
     #[deprecated(
@@ -909,16 +904,14 @@ impl Archive {
         path: impl AsRef<Path>,
         password: Option<&[u8]>,
     ) -> Result<Self> {
-        Self::parse_path_with_options(
-            path,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
+        Self::parse_path_with_options(path, crate::ReadOptions::with_optional_password(password))
     }
 
     pub fn parse_path_with_options(
         path: impl AsRef<Path>,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
+        let options = options.as_read();
         let path = path.as_ref();
         let (file, len, sig) = crate::open_archive_path(path, &options)?;
         if sig.family != ArchiveFamily::Rar15To40 {
@@ -951,9 +944,9 @@ impl Archive {
     pub fn parse_path_with_signature(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_path_with_signature_cached(path, signature, options, Arc::default())
+        Self::parse_path_with_signature_cached(path, signature, options.as_read(), Arc::default())
     }
 
     /// Reads only the main header of the archive at `signature` in `path`.
@@ -1766,17 +1759,8 @@ impl Archive {
         })
     }
 
-    pub fn repair_protect_head(&self) -> Result<Vec<u8>> {
-        Ok(self.repair_protect_head_with_report()?.data)
-    }
-
-    /// Repaired archive bytes plus whether any protected sector was rebuilt.
-    pub fn repair_protect_head_with_report(&self) -> Result<crate::RecoveryRepairResult> {
-        self.repair_protect_head_with_options(crate::ArchiveReadOptions::new())
-    }
-
     /// Repairs protected sectors with cooperative cancellation; other read limits do not apply.
-    pub fn repair_protect_head_with_options(
+    pub(crate) fn repair_protect_head_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<crate::RecoveryRepairResult> {
@@ -1790,7 +1774,7 @@ impl Archive {
     /// place. Only the recovery record and one sector per parity group are
     /// held. Every check is made before anything is written; a cancellation
     /// while copying can leave partial output.
-    pub fn repair_protect_head_to_with_options(
+    pub(crate) fn repair_protect_head_to_with_options(
         &self,
         writer: &mut dyn Write,
         options: crate::ArchiveReadOptions<'_>,
@@ -1964,43 +1948,6 @@ impl Archive {
         Ok(())
     }
 
-    /// Streams extracted entries to caller-provided writers.
-    ///
-    /// Unix symbolic links are left out: `open` is never called for them.
-    /// [`crate::ParsedFile::extract_with_links`] reports them.
-    pub fn extract_to<F>(&self, options: crate::ArchiveReadOptions<'_>, mut open: F) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        member_batches::Sequential::sequential(
-            self,
-            options,
-            &mut open,
-            Links::Skip,
-            None,
-            None,
-            None,
-        )
-        .map(|_| ())
-    }
-
-    /// Decodes independent members on workers, emitting them in archive order.
-    /// Each batch buffers at most 16 MiB of decoded output; larger and split
-    /// members stream on the calling thread between batches. Completed members
-    /// can have been emitted when a later one fails. Solid archives and a
-    /// configured total output ceiling select sequential extraction. Unix
-    /// symbolic links are left out, as with [`Self::extract_to`].
-    pub fn extract_to_parallel_buffered<F>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        mut open: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        member_batches::parallel(self, options, &mut open, Links::Skip, false, None)
-    }
-
     pub fn archive_comment(&self) -> Result<Option<Vec<u8>>> {
         self.archive_comment_with_password(None)
     }
@@ -2014,8 +1961,7 @@ impl Archive {
         ))
     }
 
-    /// Decodes the archive comment under the same policy as [`crate::ParsedFile::comment_with_options`].
-    pub fn archive_comment_with_options(
+    pub(crate) fn archive_comment_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Option<Vec<u8>>> {
@@ -2733,39 +2679,6 @@ fn newsub_recovery_data(
     control.finish(session.decode_file_data(archive, &recovery.file))
 }
 
-/// Rebuilds missing and damaged volumes of a RAR 3.x or 4.x set from its
-/// recovery volumes, and hands every volume of the set to `write` in order.
-///
-/// A volume given is damaged when it cannot be read as one, or does not match
-/// the CRC its end block may carry. A recovery volume no missing or damaged
-/// volume needs checks the rest: one alone shows that something is wrong, two
-/// also find the damaged volume. A volume that is not damaged is handed on as
-/// it was given.
-///
-/// Fails before the first write when more volumes are missing or damaged than
-/// can be rebuilt, or when the volumes do not match the recovery volumes and
-/// it is not clear which is wrong. A rebuilt volume with encrypted headers
-/// keeps the zeros that pad it to the length of a recovery volume.
-///
-/// [`crate::VolumeRepair`] reads the recovery volumes too, and says what was
-/// done about each volume.
-pub fn repair_rev3_volumes_to<F>(
-    data_volumes: &[Option<&[u8]>],
-    recovery_count: usize,
-    recovery_volumes: &[(usize, &[u8])],
-    mut write: F,
-) -> Result<()>
-where
-    F: FnMut(usize, &[u8]) -> Result<()>,
-{
-    repair_rev3_volumes_with_states_to(
-        data_volumes,
-        recovery_count,
-        recovery_volumes,
-        |index, _, bytes| write(index, bytes),
-    )
-}
-
 pub(crate) fn repair_rev3_volumes_with_states_to<F>(
     data_volumes: &[Option<&[u8]>],
     recovery_count: usize,
@@ -2933,7 +2846,7 @@ enum VolumeCheck {
 #[cfg(feature = "recovery")]
 fn check_rev3_volume(bytes: &[u8]) -> (VolumeCheck, usize) {
     let options = crate::ArchiveReadOptions::default();
-    let archive = match Archive::parse_with_options(bytes, options) {
+    let archive = match Archive::parse_shared(bytes.into(), options) {
         Ok(archive) => archive,
         Err(error) => {
             let check = match error.kind() {
@@ -2954,7 +2867,7 @@ fn check_rev3_volume(bytes: &[u8]) -> (VolumeCheck, usize) {
         _ => None,
     }) else {
         // Only salvage reports zeros where an end block may have been.
-        let salvaged = Archive::parse_with_options(bytes, options.with_salvage(true));
+        let salvaged = Archive::parse_shared(bytes.into(), options.with_salvage(true));
         let check = match salvaged {
             Ok(archive) if archive.damage.is_empty() => VolumeCheck::Unchecked,
             _ => VolumeCheck::Damaged,
@@ -4168,7 +4081,10 @@ mod tests {
     #[test]
     fn header_budget_refuses_full_reads_after_plain_and_encrypted_prefixes() {
         use crate::parse_budget::{ParseBudget, PrefixReader};
-        let options = crate::ArchiveReadOptions::new().with_max_header_bytes(63);
+        let options = crate::ArchiveReadOptions {
+            max_header_bytes: Some(63),
+            ..Default::default()
+        };
         let mut plain = [0u8; 16];
         plain[5] = 64;
         let mut prefix = vec![0; 7]; // skipped marker bytes
@@ -4313,7 +4229,7 @@ mod tests {
                     }
                 }
                 bytes.extend_from_slice(&header);
-                let options = crate::ArchiveReadOptions::with_password(b"pw");
+                let options = crate::ReadOptions::new().password(&b"pw"[..]);
                 let result = Archive::parse_with_options(&bytes, options);
                 // On 64-bit, plain relative FILE size fits exactly, but the
                 // containing archive offset (or encrypted physical prefix) does not.
@@ -4375,13 +4291,13 @@ mod tests {
             .unwrap();
             fail.store(true, Ordering::Relaxed);
             assert!(
-                matches!(archive.repair_protect_head(), Err(Error::Io(error))
+                matches!(archive.repair_protect_head_with_options(crate::ArchiveReadOptions::new()), Err(Error::Io(error))
                 if error.kind == std::io::ErrorKind::PermissionDenied && error.message == "recovery source denied")
             );
         }
         let archive = preservation_seed(ArchiveVersion::Rar29);
         assert!(matches!(
-            archive.repair_protect_head(),
+            archive.repair_protect_head_with_options(crate::ArchiveReadOptions::new()),
             Err(Error::InvalidHeader(
                 "RAR 2.x archive does not contain a PROTECT_HEAD recovery record"
             ))
@@ -4413,7 +4329,7 @@ mod tests {
                     }
                 }
                 bytes.extend_from_slice(&header);
-                let options = crate::ArchiveReadOptions::with_password(b"pw");
+                let options = crate::ReadOptions::new().password(&b"pw"[..]);
                 let result = Archive::parse_with_options(&bytes, options);
                 if corrupt && encrypted {
                     assert!(
@@ -4676,7 +4592,7 @@ mod tests {
     #[cfg(feature = "recovery")]
     fn rev3_repair_preserves_reconstruction_and_publication_failures() {
         let mut calls = 0;
-        let error = repair_rev3_volumes_to(&[], 1, &[(0, b"data")], |_, _| {
+        let error = repair_rev3_volumes_with_states_to(&[], 1, &[(0, b"data")], |_, _, _| {
             calls += 1;
             Ok(())
         })
@@ -4690,22 +4606,23 @@ mod tests {
         let set = rev_set("newstyle");
         let volumes: Vec<_> = set.iter().map(|volume| Some(volume.as_slice())).collect();
         let parity = rev_fixture("rev_newstyle.part1.rev");
-        let error = repair_rev3_volumes_to(&volumes, 2, &[(0, &parity)], |index, bytes| {
-            calls += 1;
-            assert_eq!(index, 0);
-            assert_eq!(bytes, set[0]);
-            Err(
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "publication denied")
-                    .into(),
-            )
-        })
-        .unwrap_err();
+        let error =
+            repair_rev3_volumes_with_states_to(&volumes, 2, &[(0, &parity)], |index, _, bytes| {
+                calls += 1;
+                assert_eq!(index, 0);
+                assert_eq!(bytes, set[0]);
+                Err(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "publication denied")
+                        .into(),
+                )
+            })
+            .unwrap_err();
         assert!(
             matches!(error, Error::Io(ref source) if source.kind == std::io::ErrorKind::PermissionDenied && source.message == "publication denied")
         );
         assert_eq!(calls, 1, "publication stops at the failing volume");
         let mut published = Vec::new();
-        repair_rev3_volumes_to(&volumes, 2, &[(0, &parity)], |index, bytes| {
+        repair_rev3_volumes_with_states_to(&volumes, 2, &[(0, &parity)], |index, _, bytes| {
             assert_eq!(index, published.len());
             published.push(bytes.to_vec());
             Ok(())
@@ -4962,9 +4879,8 @@ mod tests {
                 .unwrap();
             let mut bytes = vec![0; 19];
             bytes.extend_from_slice(&builder.to_bytes().unwrap());
-            let options = crate::ArchiveReadOptions::with_optional_password(
-                encrypted.then_some(&b"secret"[..]),
-            );
+            let password = encrypted.then_some(&b"secret"[..]);
+            let options = crate::ReadOptions::with_optional_password(password);
             let memory = Archive::parse_with_options(&bytes, options).unwrap();
             assert_eq!(memory.sfx_offset, 19);
             let mut output = Vec::new();
@@ -4972,7 +4888,7 @@ mod tests {
                 .files()
                 .next()
                 .unwrap()
-                .write_stored_to(&memory, options.password, &mut output)
+                .write_stored_to(&memory, password, &mut output)
                 .unwrap();
             assert_eq!(output, b"sfx payload bytes");
         }
@@ -4996,13 +4912,13 @@ mod tests {
             .unwrap();
         protect.data_range = usize::MAX..usize::MAX;
         assert!(matches!(
-            out_of_source.repair_protect_head(),
+            out_of_source.repair_protect_head_with_options(crate::ArchiveReadOptions::new()),
             Err(Error::TooShort)
         ));
         let mut overflow = old;
         overflow.sfx_offset = usize::MAX;
         assert!(matches!(
-            overflow.repair_protect_head(),
+            overflow.repair_protect_head_with_options(crate::ArchiveReadOptions::new()),
             Err(Error::InvalidHeader(
                 "RAR 2.x protected sector range overflows"
             ))
@@ -5023,7 +4939,7 @@ mod tests {
             .unwrap();
         recovery.file.block.offset = usize::MAX;
         assert!(matches!(
-            modern.repair_protect_head(),
+            modern.repair_protect_head_with_options(crate::ArchiveReadOptions::new()),
             Err(Error::InvalidHeader(
                 "RAR 3.x recovery protected range overflows"
             ))
@@ -5070,9 +4986,10 @@ mod tests {
                     .unwrap(),
                 text
             );
-            let mut limited = crate::output_limit::OutputBudget::new(
-                crate::ArchiveReadOptions::new().with_max_member_output_bytes(0),
-            );
+            let mut limited = crate::output_limit::OutputBudget::new(crate::ArchiveReadOptions {
+                max_member_output_bytes: Some(0),
+                ..Default::default()
+            });
             assert!(matches!(
                 comment
                     .decode_with_allowance(&packed, &mut limited, &Allowance::default())
@@ -5086,9 +5003,11 @@ mod tests {
             let mut completed = false;
             for checks in 0..128 {
                 let token = crate::ReadCancellation::new();
-                let mut budget = crate::output_limit::OutputBudget::new(
-                    crate::ArchiveReadOptions::new().with_cancellation(&token),
-                );
+                let mut budget =
+                    crate::output_limit::OutputBudget::new(crate::ArchiveReadOptions {
+                        cancellation: Some(&token),
+                        ..Default::default()
+                    });
                 budget.control.cancel_after_checks(checks);
                 match comment.decode_with_allowance(&packed, &mut budget, &Allowance::default()) {
                     Ok(output) => {
@@ -5133,7 +5052,7 @@ mod tests {
             for cancel in [false, true] {
                 let token = crate::ReadCancellation::new();
                 let mut calls = 0;
-                let open = |meta: &ExtractedEntryMeta| -> Result<Box<dyn Write>> {
+                let mut open = |meta: &ExtractedEntryMeta| -> Result<Box<dyn Write>> {
                     calls += 1;
                     assert!(meta.is_directory);
                     assert_eq!(meta.name, b"directory");
@@ -5148,11 +5067,22 @@ mod tests {
                         .into())
                     }
                 };
-                let options = crate::ArchiveReadOptions::new().with_cancellation(&token);
+                let options = crate::ArchiveReadOptions {
+                    cancellation: Some(&token),
+                    ..Default::default()
+                };
                 let error = if parallel {
-                    archive.extract_to_parallel_buffered(options, open)
+                    member_batches::parallel(&archive, options, &mut open, Links::Skip, false, None)
                 } else {
-                    archive.extract_to(options, open)
+                    member_batches::Sequential::sequential(
+                        &archive,
+                        options,
+                        &mut open,
+                        Links::Skip,
+                        None,
+                        None,
+                    )
+                    .map(|_| ())
                 }
                 .unwrap_err();
                 if cancel {
@@ -5287,12 +5217,8 @@ mod tests {
             cases.push((bytes.to_vec(), false));
         }
         for (bytes, encrypted) in cases {
-            let options = if encrypted {
-                crate::ArchiveReadOptions::with_password(b"secret")
-            } else {
-                crate::ArchiveReadOptions::new()
-            };
-            let expected = Archive::parse_with_options(&bytes, options).unwrap();
+            let password = encrypted.then_some(&b"secret"[..]);
+            let expected = Archive::parse_with_password(&bytes, password).unwrap();
             let operations = Arc::new(AtomicUsize::new(0));
             let parse = |fail_at, cancellation: Option<&crate::ReadCancellation>| {
                 operations.store(0, Ordering::Relaxed);
@@ -5306,18 +5232,18 @@ mod tests {
                     bytes.len() as u64,
                     0,
                     ArchiveSource::Memory(Arc::from(bytes.clone())),
-                    cancellation.map_or(options, |token| options.with_cancellation(token)),
+                    crate::ArchiveReadOptions {
+                        password,
+                        cancellation,
+                        ..Default::default()
+                    },
                 )
             };
             let archive = parse(usize::MAX, None).unwrap();
             assert_eq!(archive.blocks, expected.blocks);
             assert_eq!(
-                archive
-                    .archive_comment_with_password(options.password)
-                    .unwrap(),
-                expected
-                    .archive_comment_with_password(options.password)
-                    .unwrap()
+                archive.archive_comment_with_password(password).unwrap(),
+                expected.archive_comment_with_password(password).unwrap()
             );
             let count = operations.load(Ordering::Relaxed);
             let cancelled = crate::ReadCancellation::new();
@@ -5380,7 +5306,7 @@ mod tests {
         assert!(matches!(
             Archive::parse_with_options(
                 RAR15_SIGNATURE,
-                crate::ArchiveReadOptions::new().with_max_header_bytes(100),
+                crate::ReadOptions::new().max_header_bytes(100),
             ),
             Err(Error::TooShort)
         ));
@@ -6507,8 +6433,8 @@ mod tests {
                 .unwrap();
         }
         let whole = builder.to_bytes().unwrap();
-        let options = crate::ArchiveReadOptions::with_password(b"pw");
-        let archive = Archive::parse_with_options(&whole, options).unwrap();
+        let options = crate::ReadOptions::new().password(&b"pw"[..]);
+        let archive = Archive::parse_with_options(&whole, options.clone()).unwrap();
         let header = archive.files().nth(1).unwrap().block.offset;
         // The second member's data, or more than the file has.
         for (add_size, leads_on) in [(None, true), (Some(u32::MAX), false)] {
@@ -6522,11 +6448,11 @@ mod tests {
                     }
                 });
 
-                let strict = Archive::parse_with_options(&bytes, options).map(|_| ());
+                let strict = Archive::parse_with_options(&bytes, options.clone()).map(|_| ());
                 let strict = strict.expect_err(&case);
                 assert_eq!(strict.kind(), crate::ErrorKind::ChecksumMismatch, "{case}");
 
-                let salvage = options.with_salvage(true);
+                let salvage = options.clone().salvage(true);
                 let salvaged = Archive::parse_with_options(&bytes, salvage)
                     .unwrap_or_else(|error| panic!("{case}: {error}"));
                 let names: Vec<_> = salvaged.files().map(|file| file.name.clone()).collect();
@@ -6632,7 +6558,7 @@ mod tests {
         bytes[main_start + 3..main_start + 5].copy_from_slice(&flags.to_le_bytes());
         let crc = (crc32(&bytes[main_start + 2..main_end]) & 0xffff) as u16;
         bytes[main_start..main_start + 2].copy_from_slice(&crc.to_le_bytes());
-        let options = crate::ArchiveReadOptions::new();
+        let options = crate::ReadOptions::new();
         assert!(matches!(
             Archive::parse_with_options(&bytes, options),
             Err(Error::TooShort)
@@ -6655,8 +6581,8 @@ mod tests {
             bytes[file_offset + 5..file_offset + 7].copy_from_slice(&head_size.to_le_bytes());
 
             for options in [
-                crate::ArchiveReadOptions::default(),
-                crate::ArchiveReadOptions::default().with_max_header_bytes(u64::MAX),
+                crate::ReadOptions::new(),
+                crate::ReadOptions::new().max_header_bytes(u64::MAX),
             ] {
                 let error = Archive::parse_with_options(&bytes, options).unwrap_err();
                 if truncated {
@@ -6691,9 +6617,9 @@ mod tests {
         let file = archive.files().next().unwrap();
         assert_eq!(file.name, b"owned.txt");
 
-        // Default ArchiveReadOptions delegate also drives the same code path.
+        // Default ReadOptions delegate also drives the same code path.
         let with_options =
-            Archive::parse_owned_with_options(bytes.clone(), crate::ArchiveReadOptions::default())
+            Archive::parse_owned_with_options(bytes.clone(), crate::ReadOptions::default())
                 .unwrap();
         assert_eq!(with_options.files().count(), 1);
 

@@ -4,7 +4,10 @@
 
 use super::{write_streaming_volumes_to, ArchiveEntry, ArchiveExtras, WriterOptions};
 use crate::rar50::{CollectedVolumes, VolumeOutput, VolumeSink};
-use crate::{ArchiveReadOptions, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+use crate::{
+    Archive, ArchiveMember, ArchiveVersion, EntrySource, ExtractionDecision, FeatureSet,
+    ReadOptions, WriterResources,
+};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -209,23 +212,17 @@ fn cases() -> Vec<Case> {
 
 fn read_back(case: Case, volumes: &[Vec<u8>]) {
     let password = case.password.then_some(b"secret".as_slice());
-    let archives: Vec<_> = volumes
-        .iter()
-        .map(|volume| {
-            crate::rar50::Archive::parse_owned_with_password(volume.clone(), password).unwrap()
-        })
-        .collect();
-    let options = match password {
-        Some(password) => ArchiveReadOptions::with_password(password),
-        None => ArchiveReadOptions::new(),
-    };
+    let options = ReadOptions::with_optional_password(password);
+    let archive = Archive::open_with_options(volumes, options).unwrap();
+
     let extracted = Arc::new(Mutex::new(Vec::new()));
-    crate::rar50::extract_volumes_to(&archives, options, |meta| {
-        let file = Arc::new(Mutex::new((meta.name.clone(), Vec::new())));
-        extracted.lock().unwrap().push(file.clone());
-        Ok(Box::new(Shared(file)))
-    })
-    .unwrap();
+    archive
+        .extract_to(|member: &ArchiveMember| {
+            let file = Arc::new(Mutex::new((member.meta.name.clone(), Vec::new())));
+            extracted.lock().unwrap().push(file.clone());
+            Ok(ExtractionDecision::Extract(Box::new(Shared(file))))
+        })
+        .unwrap();
     let extracted: Vec<_> = extracted
         .lock()
         .unwrap()
@@ -468,22 +465,16 @@ fn the_first_volume_is_written_before_the_last_member_is_packed() {
         let volumes = sink.collected.take();
         assert!(volumes.len() > 2);
         let password = encrypted.then_some(b"secret".as_slice());
-        let archives: Vec<_> = volumes
-            .into_iter()
-            .map(|volume| {
-                crate::rar50::Archive::parse_owned_with_password(volume, password).unwrap()
-            })
-            .collect();
-        let options = match password {
-            Some(password) => ArchiveReadOptions::with_password(password),
-            None => ArchiveReadOptions::new(),
-        };
+        let options = ReadOptions::with_optional_password(password);
+        let archive = Archive::open_with_options(volumes, options).unwrap();
+
         let extracted = Arc::new(AtomicUsize::new(0));
-        crate::rar50::extract_volumes_to(&archives, options, |_| {
-            extracted.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(std::io::sink()))
-        })
-        .unwrap();
+        archive
+            .extract_to(|_: &ArchiveMember| {
+                extracted.fetch_add(1, Ordering::SeqCst);
+                Ok(ExtractionDecision::Extract(Box::new(std::io::sink())))
+            })
+            .unwrap();
         assert_eq!(extracted.load(Ordering::SeqCst), entries.len());
     }
 }
@@ -616,23 +607,17 @@ fn write_large(
 
 fn extract_large(case: Case, volumes: &[Vec<u8>]) {
     let password = case.password.then_some(b"secret".as_slice());
-    let archives: Vec<_> = volumes
-        .iter()
-        .map(|volume| {
-            crate::rar50::Archive::parse_owned_with_password(volume.clone(), password).unwrap()
-        })
-        .collect();
-    let options = match password {
-        Some(password) => ArchiveReadOptions::with_password(password),
-        None => ArchiveReadOptions::new(),
-    };
+    let options = ReadOptions::with_optional_password(password);
+    let archive = Archive::open_with_options(volumes, options).unwrap();
+
     let extracted = Arc::new(Mutex::new(Vec::new()));
-    crate::rar50::extract_volumes_to(&archives, options, |meta| {
-        let file = Arc::new(Mutex::new((meta.name.clone(), Vec::new())));
-        extracted.lock().unwrap().push(file.clone());
-        Ok(Box::new(Shared(file)))
-    })
-    .unwrap();
+    archive
+        .extract_to(|member: &ArchiveMember| {
+            let file = Arc::new(Mutex::new((member.meta.name.clone(), Vec::new())));
+            extracted.lock().unwrap().push(file.clone());
+            Ok(ExtractionDecision::Extract(Box::new(Shared(file))))
+        })
+        .unwrap();
     let extracted: Vec<_> = extracted
         .lock()
         .unwrap()
@@ -840,23 +825,17 @@ fn large_members_ending_at_a_volume_edge_match_spooled_ones() {
 
 #[cfg(any(feature = "recovery", feature = "encryption"))]
 fn extracted(volumes: &[Vec<u8>], password: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let archives: Vec<_> = volumes
-        .iter()
-        .map(|volume| {
-            crate::rar50::Archive::parse_owned_with_password(volume.clone(), password).unwrap()
-        })
-        .collect();
-    let options = match password {
-        Some(password) => ArchiveReadOptions::with_password(password),
-        None => ArchiveReadOptions::new(),
-    };
+    let options = ReadOptions::with_optional_password(password);
+    let archive = Archive::open_with_options(volumes, options).unwrap();
+
     let extracted = Arc::new(Mutex::new(Vec::new()));
-    crate::rar50::extract_volumes_to(&archives, options, |meta| {
-        let file = Arc::new(Mutex::new((meta.name.clone(), Vec::new())));
-        extracted.lock().unwrap().push(file.clone());
-        Ok(Box::new(Shared(file)))
-    })
-    .unwrap();
+    archive
+        .extract_to(|member: &ArchiveMember| {
+            let file = Arc::new(Mutex::new((member.meta.name.clone(), Vec::new())));
+            extracted.lock().unwrap().push(file.clone());
+            Ok(ExtractionDecision::Extract(Box::new(Shared(file))))
+        })
+        .unwrap();
     let extracted = extracted.lock().unwrap();
     extracted
         .iter()

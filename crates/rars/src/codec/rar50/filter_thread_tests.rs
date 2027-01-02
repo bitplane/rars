@@ -21,8 +21,10 @@ struct Run {
 fn decoder(workers: Option<usize>) -> ReaderState {
     let mut state = ReaderState::new(&Allowance::default());
     if let Some(workers) = workers {
-        state.read_control =
-            ReadControl::for_options(&ArchiveReadOptions::new().with_rar50_decode_workers(workers));
+        state.read_control = ReadControl::for_options(&ArchiveReadOptions {
+            rar50_decode_workers: Some(workers),
+            ..Default::default()
+        });
     }
     state
 }

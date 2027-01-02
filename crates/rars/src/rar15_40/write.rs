@@ -5921,15 +5921,16 @@ mod tests {
             }
 
             let mut extracted = 0;
-            crate::rar15_40::extract_volumes_to(
-                &volumes,
-                crate::ArchiveReadOptions::with_password(b"password"),
-                |_| {
+            let options = crate::ReadOptions::new().password(&b"password"[..]);
+            crate::Archive::open_with_options(parts, options)
+                .unwrap()
+                .extract_to(|_: &crate::ArchiveMember| {
                     extracted += 1;
-                    Ok(Box::new(std::io::sink()))
-                },
-            )
-            .unwrap();
+                    Ok(crate::ExtractionDecision::Extract(
+                        Box::new(std::io::sink()),
+                    ))
+                })
+                .unwrap();
             assert_eq!(extracted, 6, "{case}");
         }
     }
@@ -7384,10 +7385,10 @@ mod tests {
     }
 
     fn assert_holds(archive: &[u8], members: &[(&str, &[u8])]) {
-        let reader = crate::ArchiveReader::read(archive).unwrap();
+        let archive = crate::Archive::open(archive.to_vec()).unwrap();
         for (name, data) in members {
-            let read = reader.read_member(name.as_bytes(), None).unwrap();
-            assert_eq!(read.as_deref(), Some(*data), "{name}");
+            let member = archive.get(name.as_bytes()).unwrap().unwrap();
+            assert_eq!(archive.read(member).unwrap(), *data, "{name}");
         }
     }
 
@@ -7872,18 +7873,18 @@ mod tests {
     }
 
     fn extracted_set(volumes: &[Vec<u8>], password: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let parsed: Vec<_> = volumes
-            .iter()
-            .map(|volume| crate::rar15_40::Archive::parse_with_password(volume, password).unwrap())
-            .collect();
-        let options = match password {
-            Some(password) => crate::ArchiveReadOptions::with_password(password),
-            None => crate::ArchiveReadOptions::default(),
-        };
-        crate::sinks::collect(|open| crate::rar15_40::extract_volumes_to(&parsed, options, open))
-            .unwrap()
-            .into_iter()
-            .map(|(meta, data)| (meta.name, data))
+        let options = crate::ReadOptions::with_optional_password(password);
+        let archive = crate::Archive::open_with_options(volumes, options).unwrap();
+        let collected = crate::sinks::collect(|open| {
+            archive
+                .extract_to(|member: &crate::ArchiveMember| {
+                    open(member).map(crate::ExtractionDecision::Extract)
+                })
+                .map(|_| ())
+        });
+        let collected = collected.unwrap().into_iter();
+        collected
+            .map(|(member, data)| (member.meta.name, data))
             .collect()
     }
 

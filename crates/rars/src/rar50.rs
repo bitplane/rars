@@ -32,12 +32,13 @@ mod extract;
 mod framing;
 #[cfg(feature = "write")]
 pub(crate) mod producer;
+#[cfg(all(test, feature = "recovery"))]
+mod recovery_tests;
 #[cfg(feature = "write")]
 pub(crate) mod write;
 
 #[cfg(any(unix, windows))]
 pub(crate) use block_log::{BlockLog, LoggedMember};
-pub use extract::{extract_volumes_to, extract_volumes_to_with_redirections};
 pub(crate) use extract::{packed_bytes, CommentChecksum};
 #[cfg(all(test, feature = "write"))]
 pub(crate) use write::write_streaming_volumes_to;
@@ -649,7 +650,7 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse(input: &[u8]) -> Result<Self> {
-        Self::parse_with_options(input, crate::ArchiveReadOptions::default())
+        Self::parse_with_options(input, crate::ReadOptions::default())
     }
 
     #[deprecated(
@@ -657,13 +658,12 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_owned(input: Vec<u8>) -> Result<Self> {
-        Self::parse_owned_with_options(input, crate::ArchiveReadOptions::default())
+        Self::parse_owned_with_options(input, crate::ReadOptions::default())
     }
 
-    pub fn parse_with_options(
-        input: &[u8],
-        options: crate::ArchiveReadOptions<'_>,
-    ) -> Result<Self> {
+    /// Of `options`, only the password, cancellation, header limits, salvage and error handler count.
+    pub fn parse_with_options(input: &[u8], options: crate::ReadOptions<'_>) -> Result<Self> {
+        let options = options.as_read();
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
         Self::parse_shared(data, options)
@@ -671,8 +671,9 @@ impl Archive {
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
+        let options = options.as_read();
         options.check_cancelled()?;
         Self::parse_shared(Arc::from(input.into_boxed_slice()), options)
     }
@@ -682,10 +683,7 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_with_password(input: &[u8], password: Option<&[u8]>) -> Result<Self> {
-        Self::parse_with_options(
-            input,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
+        Self::parse_with_options(input, crate::ReadOptions::with_optional_password(password))
     }
 
     #[deprecated(
@@ -693,10 +691,7 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_owned_with_password(input: Vec<u8>, password: Option<&[u8]>) -> Result<Self> {
-        Self::parse_owned_with_options(
-            input,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
+        Self::parse_owned_with_options(input, crate::ReadOptions::with_optional_password(password))
     }
 
     #[deprecated(
@@ -704,7 +699,7 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_path(path: impl AsRef<Path>) -> Result<Self> {
-        Self::parse_path_with_options(path, crate::ArchiveReadOptions::default())
+        Self::parse_path_with_options(path, crate::ReadOptions::default())
     }
 
     #[deprecated(
@@ -715,16 +710,14 @@ impl Archive {
         path: impl AsRef<Path>,
         password: Option<&[u8]>,
     ) -> Result<Self> {
-        Self::parse_path_with_options(
-            path,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
+        Self::parse_path_with_options(path, crate::ReadOptions::with_optional_password(password))
     }
 
     pub fn parse_path_with_options(
         path: impl AsRef<Path>,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
+        let options = options.as_read();
         let path = path.as_ref();
         let (mut file, len, sig) = crate::open_archive_path(path, &options)?;
         if sig.family != ArchiveFamily::Rar50Plus {
@@ -767,9 +760,9 @@ impl Archive {
     pub fn parse_path_with_signature(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_path_with_signature_cached(path, signature, options, Arc::default())
+        Self::parse_path_with_signature_cached(path, signature, options.as_read(), Arc::default())
     }
 
     pub(crate) fn parse_path_with_signature_cached(
@@ -832,7 +825,10 @@ impl Archive {
         }
     }
 
-    fn parse_shared(input: Arc<[u8]>, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {
+    pub(crate) fn parse_shared(
+        input: Arc<[u8]>,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<Self> {
         options.check_cancelled()?;
         let sig = find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
         if sig.family != ArchiveFamily::Rar50Plus {
@@ -998,18 +994,16 @@ impl Archive {
         ))
     }
 
-    /// Decodes the archive comment under the same policy as [`crate::ParsedFile::comment_with_options`].
     /// Its checksum is not checked; [`Self::test_archive_comment_with_options`] checks it.
-    pub fn archive_comment_with_options(
+    pub(crate) fn archive_comment_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Option<Vec<u8>>> {
         self.decoded_archive_comment(options, CommentChecksum::Skip)
     }
 
-    /// Decodes the archive comment, if there is one, and checks it against
-    /// its checksum, as [`crate::ParsedFile::test_comment_with_options`] does.
-    pub fn test_archive_comment_with_options(
+    /// Decodes the archive comment, if there is one, and checks it against its checksum.
+    pub(crate) fn test_archive_comment_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<()> {
@@ -1037,21 +1031,8 @@ impl Archive {
         Ok(None)
     }
 
-    pub fn repair_recovery(&self) -> Result<Vec<u8>> {
-        Ok(self.repair_recovery_with_report(None)?.data)
-    }
-
-    pub fn repair_recovery_with_report(
-        &self,
-        password: Option<&[u8]>,
-    ) -> Result<crate::RecoveryRepairResult> {
-        self.repair_recovery_with_options(crate::ArchiveReadOptions::with_optional_password(
-            password,
-        ))
-    }
-
     /// Repairs embedded recovery data using password and cancellation only.
-    pub fn repair_recovery_with_options(
+    pub(crate) fn repair_recovery_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<crate::RecoveryRepairResult> {
@@ -1060,25 +1041,9 @@ impl Archive {
         Ok(crate::RecoveryRepairResult { data, report })
     }
 
-    pub fn repair_recovery_to(&self, writer: &mut dyn Write) -> Result<()> {
-        self.repair_recovery_to_with_report(writer, None)
-            .map(|_| ())
-    }
-
-    pub fn repair_recovery_to_with_report(
-        &self,
-        writer: &mut dyn Write,
-        password: Option<&[u8]>,
-    ) -> Result<crate::RecoveryRepairReport> {
-        self.repair_recovery_to_with_options(
-            writer,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
-    }
-
     /// Streams repaired bytes with cooperative cancellation; partial output can remain.
     /// Only password and cancellation apply from the read options.
-    pub fn repair_recovery_to_with_options(
+    pub(crate) fn repair_recovery_to_with_options(
         &self,
         writer: &mut dyn Write,
         options: crate::ArchiveReadOptions<'_>,
@@ -1860,7 +1825,7 @@ impl From<Rev5Volume> for Rev5VolumeMeta {
 /// damaged when it does not match its size and checksum in `recovery_volumes`.
 ///
 /// [`crate::VolumeRepair`] reads and places the files of a set too.
-pub fn repair_rev5_volumes_to<F>(
+pub(crate) fn repair_rev5_volumes_to<F>(
     data_volumes: &[Option<&[u8]>],
     recovery_volumes: &[Rev5Volume],
     mut write: F,
@@ -1955,16 +1920,6 @@ where
     }
 }
 
-pub fn repair_inline_recovery_bytes(input: &[u8]) -> Result<Vec<u8>> {
-    Ok(repair_inline_recovery_bytes_with_report(input)?.data)
-}
-
-pub fn repair_inline_recovery_bytes_with_report(
-    input: &[u8],
-) -> Result<crate::RecoveryRepairResult> {
-    repair_inline_recovery_bytes_with_options(input, crate::ArchiveReadOptions::new())
-}
-
 /// [`repair_inline_recovery_bytes_with_options`] for an archive read from
 /// `reader` as needed, published to `path` as
 /// [`crate::RecoveryRepairResult::write_to_path`] publishes: written beside
@@ -1976,7 +1931,9 @@ pub fn repair_inline_recovery_bytes_with_report(
 /// chunks and a rebuilt record's parity. An archive that ends at its recovery
 /// record, or a few bytes after it, is still read whole: its end-of-archive
 /// header has to be framed from the repaired bytes.
-pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Send + 'static>(
+pub(crate) fn repair_inline_recovery_to_path_with_options<
+    R: Read + std::io::Seek + Send + 'static,
+>(
     reader: R,
     path: &std::path::Path,
     options: crate::ArchiveReadOptions<'_>,
@@ -2062,7 +2019,7 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
     }
 }
 
-pub fn repair_inline_recovery_bytes_with_options(
+pub(crate) fn repair_inline_recovery_bytes_with_options(
     input: &[u8],
     options: crate::ArchiveReadOptions<'_>,
 ) -> Result<crate::RecoveryRepairResult> {
@@ -2090,7 +2047,7 @@ pub fn repair_inline_recovery_bytes_with_options(
         )
         .map_err(Error::from)?;
         let parse_target = if repaired == input { input } else { &repaired };
-        let _ = Archive::parse_with_options(parse_target, options)?;
+        let _ = Archive::parse_shared(parse_target.into(), options)?;
         Ok(crate::RecoveryRepairResult {
             data: repaired,
             report,
@@ -2113,7 +2070,7 @@ pub(crate) fn recovery_end_header(
     options: crate::ArchiveReadOptions<'_>,
 ) -> Result<Option<Vec<u8>>> {
     options.check_cancelled()?;
-    let flags = match Archive::parse_with_options(input, options) {
+    let flags = match Archive::parse_shared(input.into(), options) {
         Ok(archive) => archive.expected_end_flags(),
         Err(error) => {
             recovery_end_parse_error(error)?;
@@ -4600,7 +4557,7 @@ mod tests {
             )
             .unwrap();
         let crate::ParsedFile::Rar50Plus(seed) =
-            crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+            crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap()
         else {
             panic!("expected RAR5 archive")
         };
@@ -4662,7 +4619,7 @@ mod tests {
             )
             .unwrap();
         let crate::ParsedFile::Rar50Plus(mut indexed) =
-            crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+            crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap()
         else {
             panic!("expected RAR5 archive")
         };
@@ -5116,14 +5073,18 @@ mod tests {
     fn recovery_entry_points_preserve_missing_record_and_precancellation() {
         let archive = build_archive_with_optional_comment(None);
         assert!(matches!(
-            archive.repair_recovery_to(&mut Vec::new()),
+            archive
+                .repair_recovery_to_with_options(&mut Vec::new(), crate::ArchiveReadOptions::new()),
             Err(Error::InvalidHeader(
                 "RAR 5 archive does not contain an inline recovery record"
             ))
         ));
         let cancelled = crate::ReadCancellation::new();
         cancelled.cancel();
-        let options = crate::ArchiveReadOptions::new().with_cancellation(&cancelled);
+        let options = crate::ArchiveReadOptions {
+            cancellation: Some(&cancelled),
+            ..Default::default()
+        };
         let mut output = Vec::new();
         assert!(matches!(
             archive.repair_recovery_to_with_options(&mut output, options),
@@ -5691,7 +5652,10 @@ mod tests {
                 0,
                 ArchiveSource::Memory(Arc::from(bytes.clone())),
                 cancellation.map_or_else(crate::ArchiveReadOptions::new, |token| {
-                    crate::ArchiveReadOptions::new().with_cancellation(token)
+                    crate::ArchiveReadOptions {
+                        cancellation: Some(token),
+                        ..Default::default()
+                    }
                 }),
             )
         };
@@ -5746,11 +5710,13 @@ mod tests {
                     },
                     encrypted.len(),
                     Some(&keys),
-                    &mut crate::parse_budget::ParseBudget::new(
-                        cancellation.map_or_else(crate::ArchiveReadOptions::new, |token| {
-                            crate::ArchiveReadOptions::new().with_cancellation(token)
-                        }),
-                    ),
+                    &mut crate::parse_budget::ParseBudget::new(cancellation.map_or_else(
+                        crate::ArchiveReadOptions::new,
+                        |token| crate::ArchiveReadOptions {
+                            cancellation: Some(token),
+                            ..Default::default()
+                        },
+                    )),
                 )
             };
             assert_eq!(
@@ -5788,15 +5754,15 @@ mod tests {
         let mut bytes = RAR50_SIGNATURE.to_vec();
         bytes.extend_from_slice(&crc32(&image).to_le_bytes());
         bytes.extend_from_slice(&image);
-        let options = crate::ArchiveReadOptions::with_password(b"pw");
+        let options = crate::ReadOptions::new().password(&b"pw"[..]);
         for result in [
-            Archive::parse_with_options(&bytes, options),
+            Archive::parse_with_options(&bytes, options.clone()),
             Archive::parse_file_backed(
                 &mut std::io::Cursor::new(&bytes),
                 bytes.len(),
                 0,
                 ArchiveSource::Memory(Arc::from(bytes.clone())),
-                options,
+                options.as_read(),
             ),
         ] {
             assert!(matches!(
@@ -5866,9 +5832,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.block.header_type, HEAD_CRYPT);
-        let options = crate::ArchiveReadOptions::with_password(b"pw");
+        let options = crate::ReadOptions::new().password(&b"pw"[..]);
         assert!(
-            Archive::parse_with_options(&bytes, options)
+            Archive::parse_with_options(&bytes, options.clone())
                 .unwrap()
                 .main
                 .rewrite_metadata_complete
@@ -5905,11 +5871,9 @@ mod tests {
             [Block::Unknown(_), Block::End(_)]
         ));
 
-        let error = Archive::parse_with_options(
-            &bytes,
-            crate::ArchiveReadOptions::new().with_max_header_bytes(0),
-        )
-        .unwrap_err();
+        let error =
+            Archive::parse_with_options(&bytes, crate::ReadOptions::new().max_header_bytes(0))
+                .unwrap_err();
         let Error::AtArchiveOffset { offset, source } = error else {
             panic!("header refusal needs its physical offset");
         };
@@ -6234,7 +6198,10 @@ mod tests {
         let mut plain = [0u8; 16];
         plain[4] = 60; // 65 plaintext header bytes, larger than the prefix.
         let mut reader = PrefixReader::new(plain[..14].to_vec());
-        let options = crate::ArchiveReadOptions::new().with_max_header_bytes(64);
+        let options = crate::ArchiveReadOptions {
+            max_header_bytes: Some(64),
+            ..Default::default()
+        };
         let e = read_block_header_at(&mut reader, 128, None, &mut ParseBudget::new(options))
             .map(|_| ())
             .expect_err("header budget must refuse");
@@ -6516,14 +6483,14 @@ mod tests {
             }
             let offset = bytes.len();
             bytes.extend_from_slice(&header);
-            let options = crate::ArchiveReadOptions::with_password(b"secret");
-            let memory = Archive::parse_with_options(&bytes, options);
+            let options = crate::ReadOptions::new().password(&b"secret"[..]);
+            let memory = Archive::parse_with_options(&bytes, options.clone());
             let seekable = Archive::parse_file_backed(
                 &mut std::io::Cursor::new(&bytes),
                 bytes.len(),
                 0,
                 ArchiveSource::Memory(std::sync::Arc::from(bytes.clone())),
-                options,
+                options.as_read(),
             );
             if expected_kind == crate::ErrorKind::UnsupportedFeature
                 && !cfg!(feature = "encryption")
@@ -6687,7 +6654,7 @@ fn redirection_preservation_refuses_inconsistent_header_metadata() {
     builder
         .add_bytes(b"link".to_vec(), Vec::new(), None, None)
         .unwrap();
-    let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
     let original = archive.members().next().unwrap();
     for (kind, flags, host, attr, directory, supported) in [
         (2, 0, 0, 0x400, false, true),
@@ -6749,19 +6716,19 @@ mod end_header_tests {
                 recovery_end_header(
                     bytes,
                     &[],
-                    crate::ArchiveReadOptions::with_password(b"wrong")
+                    crate::ArchiveReadOptions::with_optional_password(Some(b"wrong"))
                 ),
                 Err(Error::WrongPasswordOrCorruptData)
             ));
-            let password = crate::ArchiveReadOptions::with_password(b"password");
+            let password = crate::ArchiveReadOptions::with_optional_password(Some(b"password"));
             let end = recovery_end_header(bytes, &[], password).unwrap().unwrap();
             assert_eq!(end.len(), ENCRYPTED_END_LEN);
         }
         #[cfg(not(feature = "encryption"))]
         for options in [
             crate::ArchiveReadOptions::new(),
-            crate::ArchiveReadOptions::with_password(b"wrong"),
-            crate::ArchiveReadOptions::with_password(b"password"),
+            crate::ArchiveReadOptions::with_optional_password(Some(b"wrong")),
+            crate::ArchiveReadOptions::with_optional_password(Some(b"password")),
         ] {
             let error = recovery_end_header(bytes, &[], options).unwrap_err();
             assert!(
@@ -6804,7 +6771,10 @@ mod open_key_tests {
         input[16..32].copy_from_slice(&main);
 
         let matches = |password: &[u8]| {
-            let options = crate::ArchiveReadOptions::new().with_max_header_bytes(100);
+            let options = crate::ArchiveReadOptions {
+                max_header_bytes: Some(100),
+                ..Default::default()
+            };
             let cache = KeyCache::default();
             header_password_matches(&input, 0, &encryption, password, &cache, options)
         };
@@ -6862,7 +6832,7 @@ mod open_key_tests {
                 .install(|| {
                     Archive::parse_with_options(
                         bytes,
-                        crate::ArchiveReadOptions::with_password(b"password"),
+                        crate::ReadOptions::new().password(&b"password"[..]),
                     )
                 })
                 .unwrap();
@@ -6897,7 +6867,9 @@ mod open_key_tests {
                 let before = derivations();
                 Archive::parse_with_options(
                     &bytes,
-                    crate::ArchiveReadOptions::with_password(b"password").with_threads(2),
+                    crate::ReadOptions::new()
+                        .password(&b"password"[..])
+                        .threads(2),
                 )
                 .unwrap();
                 derivations() - before
@@ -6930,8 +6902,8 @@ mod open_key_tests {
             }
             bytes.extend_from_slice(&right_bytes[right.end..]);
 
-            let options = crate::ArchiveReadOptions::with_password(b"password");
-            let archive = Archive::parse_with_options(&bytes, options).unwrap();
+            let options = crate::ReadOptions::new().password(&b"password"[..]);
+            let archive = Archive::parse_with_options(&bytes, options.clone()).unwrap();
             // Read with the password again, and with the keys checked at opening.
             for password in [Some(&b"password"[..]), None] {
                 for file in archive.files() {
@@ -6954,7 +6926,10 @@ mod open_key_tests {
                 (b"other", PasswordVerdict::Correct),
                 (b"neither", PasswordVerdict::Wrong),
             ] {
-                assert_eq!(archive.password_verdict(password, &options), Ok(verdict));
+                assert_eq!(
+                    archive.password_verdict(password, &options.as_read()),
+                    Ok(verdict)
+                );
             }
         }
     }

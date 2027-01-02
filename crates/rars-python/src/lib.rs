@@ -1756,7 +1756,7 @@ impl RarFile {
         let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
-        let needs_set = volumes.is_some() || self.start_volume().is_volume();
+        let needs_set = volumes.is_some() || self.first.is_volume();
         let names = on_member_error.is_some();
         let call = self.call(py, password, options, volumes, needs_set, names, "testing")?;
         let errors = MemberErrors::new(on_member_error, call.encoding)?;
@@ -1892,7 +1892,7 @@ impl RarFile {
                 "an archive opened from bytes or a file object has no volume paths",
             ));
         }
-        if self.start == VolumeStart::Set && self.start_volume().is_first_volume() == Some(false) {
+        if self.start == VolumeStart::Set && self.first.is_first_volume() == Some(false) {
             return Err(PyValueError::new_err(
                 "volume_paths names a set's volumes from its first volume, and this is a later one",
             ));
@@ -1902,7 +1902,7 @@ impl RarFile {
 
     #[getter]
     fn sfx_offset(&self) -> usize {
-        self.start_volume().sfx_offset()
+        self.first.sfx_offset()
     }
 
     #[getter]
@@ -1912,23 +1912,23 @@ impl RarFile {
 
     #[getter]
     fn is_volume(&self) -> bool {
-        self.start_volume().is_volume()
+        self.first.is_volume()
     }
 
     /// This volume's place in its set, counting the first as 0; None when the headers don't record it.
     #[getter]
     fn volume_index(&self) -> Option<u64> {
-        self.start_volume().volume_index()
+        self.first.volume_index()
     }
 
     #[getter]
     fn is_first_volume(&self) -> Option<bool> {
-        self.start_volume().is_first_volume()
+        self.first.is_first_volume()
     }
 
     #[getter]
     fn volume_naming<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let value = match self.start_volume().volume_naming() {
+        let value = match self.first.volume_naming() {
             rars_rs::volume_name::VolumeNaming::Part => "part",
             rars_rs::volume_name::VolumeNaming::Old => "old",
         };
@@ -2048,10 +2048,6 @@ impl RarFile {
         Ok(call)
     }
 
-    fn start_volume(&self) -> &rars_rs::ParsedFile {
-        self.first.start_volume()
-    }
-
     /// `archive` under one call's settings, but for a name encoding.
     fn with_options(
         &self,
@@ -2075,7 +2071,7 @@ impl RarFile {
         let Some(volumes) = volumes else {
             return Ok((self.set.clone(), self.given.clone()));
         };
-        if self.salvage && self.start_volume().is_volume() {
+        if self.salvage && self.first.is_volume() {
             return Err(PyValueError::new_err(
                 "a RarFile opened with salvage=True reads the volumes it read at opening; pass volumes= when opening it",
             ));
@@ -2141,7 +2137,7 @@ impl RarFile {
             archive,
             given,
             encoding,
-            progress: ReadProgress::new(settings, phase, self.start_volume().is_volume()),
+            progress: ReadProgress::new(settings, phase, self.first.is_volume()),
         })
     }
 
@@ -2215,7 +2211,7 @@ impl RarFile {
         options: rars_rs::ReadOptions<'static>,
         mode: rars_rs::RewriteMode,
     ) -> PyResult<rars_rs::Builder> {
-        let is_volume = self.start_volume().is_volume();
+        let is_volume = self.first.is_volume();
         if is_volume && self.start == VolumeStart::OnlyThis {
             return Err(PyValueError::new_err(
                 "a RarFile opened with start=\"only_this\" cannot rewrite its volume set; open it without that",
@@ -2230,7 +2226,7 @@ impl RarFile {
 
     /// Bytes alone can't find the rest of a set, so only the first volume is listed.
     fn lists_later_volumes(&self) -> bool {
-        self.start_volume().is_volume()
+        self.first.is_volume()
             && self.start != VolumeStart::OnlyThis
             && (self.has_path() || self.given.is_some() || self.salvage)
     }
@@ -2278,7 +2274,7 @@ impl RarFile {
     ) -> PyResult<Vec<PathBuf>> {
         let dir = path.unwrap_or_else(|| PathBuf::from("."));
         let needs_set = match selected {
-            None => volumes.is_some() || self.start_volume().is_volume(),
+            None => volumes.is_some() || self.first.is_volume(),
             Some(selected) => selected
                 .iter()
                 .any(|&index| self.needs_later_volumes(index)),
@@ -2388,7 +2384,7 @@ impl RarFile {
 
     /// A set listed from one volume alone can't find members that start later.
     fn not_found(&self, name: String, listing: &SetListing) -> PyErr {
-        if !self.start_volume().is_volume() {
+        if !self.first.is_volume() {
             return PyKeyError::new_err(name);
         }
         if self.start == VolumeStart::OnlyThis {
@@ -2419,14 +2415,13 @@ impl RarFile {
         volumes: Option<Py<PyTuple>>,
     ) -> PyResult<Self> {
         let salvage = settings.is_some_and(|settings| settings.salvage);
-        let volume = opened.start_volume();
-        let first = if volume.is_volume() && start != VolumeStart::OnlyThis {
+        let first = if opened.is_volume() && start != VolumeStart::OnlyThis {
             opened.alone(start)
         } else {
             opened.clone()
         };
         let (set, given) = match volumes {
-            Some(volumes) if volume.is_volume() => {
+            Some(volumes) if opened.is_volume() => {
                 let (set, paths) = followed_by(&first, volumes);
                 (set, Some(paths))
             }
@@ -3293,16 +3288,15 @@ fn check_password(
     let options = call_options.as_ref();
     check_read_options_cancellation(options)?;
     let probing = python_read_options(options, None);
-    let read_options = probing.as_read();
     let (probe, path) = match py_bytes_like(source)? {
         Some(bytes) => (
-            py.detach(|| PasswordProbe::read_owned(bytes, read_options, allow_truncated)),
+            py.detach(|| PasswordProbe::read_owned(bytes, &probing, allow_truncated)),
             None,
         ),
         None => {
             let path = std::path::absolute(py_path_buf(py, source)?)?;
             (
-                py.detach(|| PasswordProbe::read_path(&path, read_options, allow_truncated)),
+                py.detach(|| PasswordProbe::read_path(&path, &probing, allow_truncated)),
                 Some(path),
             )
         }
@@ -3316,7 +3310,7 @@ fn check_password(
             let candidate = candidate?;
             let password = py_optional_bytes(Some(&candidate))?.unwrap_or_default();
             match py
-                .detach(|| probe.check(&password, read_options))
+                .detach(|| probe.check(&password, &probing))
                 .map_err(map_error)?
             {
                 PasswordVerdict::Correct => {
@@ -3331,17 +3325,20 @@ fn check_password(
     let (archive, password) = match &winner {
         Some((_, password)) if probe.headers_encrypted() => {
             let archive = py
-                .detach(|| probe.open(password, read_options))
+                .detach(|| probe.open(password, &probing))
                 .map_err(map_error)?;
             (archive, Some(password.clone()))
         }
-        _ => (probe.into_archive(), None),
+        _ => (probe.into_input(), None),
     };
     let archive = archive
         .map(|archive| -> PyResult<Py<RarFile>> {
-            let read = python_read_options(options, password.clone());
+            let read = match &password {
+                Some(password) => probing.clone().password(password.clone()),
+                None => probing.clone(),
+            };
             let archive = py
-                .detach(|| Archive::from_parsed(archive, read))
+                .detach(|| Archive::open_with_options(archive, read))
                 .map_err(|error| raise_unopened(py, error, path.as_deref()))?;
             let file =
                 RarFile::from_opened(py, archive, password, options, VolumeStart::Set, None)?;
@@ -4677,10 +4674,12 @@ mod tests {
                     .add_bytes(name.to_vec(), b"repeated payload ".repeat(4), None, None)
                     .unwrap();
             }
-            let archive = rars_rs::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
             let flags: Vec<_> = archive
                 .members()
-                .map(|member| info_from_member(&member, String::new()).is_solid)
+                .unwrap()
+                .iter()
+                .map(|member| info_from_member(member, String::new()).is_solid)
                 .collect();
             assert_eq!(flags, [false, true], "{version:?}");
         }
@@ -5052,29 +5051,19 @@ mod tests {
                         input: Cursor::new(input.to_bytes().unwrap()),
                         bytes: bytes.clone(),
                     });
-                    let opened_archive = Archive::open(input).unwrap();
-                    let archive = opened_archive.start_volume();
+                    let archive = Archive::open(input).unwrap();
                     bytes.store(0, Ordering::Relaxed);
-                    archive
-                        .extract_with_control(rars_rs::ArchiveReadOptions::default(), |_| {
-                            Ok(rars_rs::ExtractionDecision::Extract(Box::new(io::sink())))
-                        })
-                        .unwrap();
+                    archive.test().unwrap();
                     let one_pass = bytes.swap(0, Ordering::Relaxed);
                     let metadata_pass = if with_links {
                         archive
-                            .extract_with_control(
-                                rars_rs::ArchiveReadOptions::default(),
-                                |member| {
-                                    if member.meta.name == b"final" {
-                                        Ok(rars_rs::ExtractionDecision::Stop)
-                                    } else {
-                                        Ok(rars_rs::ExtractionDecision::Extract(Box::new(
-                                            io::sink(),
-                                        )))
-                                    }
-                                },
-                            )
+                            .extract_to(|member: &ArchiveMember| {
+                                Ok(if member.meta.name == b"final" {
+                                    rars_rs::ExtractionDecision::Stop
+                                } else {
+                                    rars_rs::ExtractionDecision::Extract(Box::new(io::sink()))
+                                })
+                            })
                             .unwrap();
                         bytes.swap(0, Ordering::Relaxed)
                     } else {
@@ -5096,7 +5085,7 @@ mod tests {
                             .map(|sub| sub.file.pack_size)
                             .sum::<u64>()
                     });
-                    let source = Py::new(py, opened(py, opened_archive, None, None)).unwrap();
+                    let source = Py::new(py, opened(py, archive, None, None)).unwrap();
                     let directory = pyo3::types::PyString::new(py, root.to_str().unwrap());
                     let builder = RarBuilder::from_archive(
                         py,
@@ -5118,13 +5107,9 @@ mod tests {
                     for _ in 0..2 {
                         let output = builder.to_bytes(py, None, None).unwrap();
                         assert_eq!(bytes.swap(0, Ordering::Relaxed), one_pass, "{format}");
-                        let output =
-                            rars_rs::ArchiveReader::read_owned(output.bind(py).as_bytes().to_vec())
-                                .unwrap();
-                        assert_eq!(
-                            output.read_member(b"final", None).unwrap().unwrap(),
-                            b"final".repeat(100)
-                        );
+                        let output = Archive::open(output.bind(py).as_bytes().to_vec()).unwrap();
+                        let last = output.get(b"final").unwrap().unwrap();
+                        assert_eq!(output.read(last).unwrap(), b"final".repeat(100));
                         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
                     }
                 }
@@ -5238,9 +5223,10 @@ mod tests {
             .unwrap();
 
         let bytes = builder.to_bytes().unwrap();
-        let archive = rars_rs::ArchiveReader::read_owned(bytes).unwrap();
-        let names: Vec<_> = archive.members().map(|member| member.meta.name).collect();
-        assert_eq!(names, vec![b"hello.txt".to_vec()]);
+        let archive = Archive::open(bytes).unwrap();
+        let members = archive.members().unwrap();
+        let names: Vec<_> = members.iter().map(|member| &member.meta.name).collect();
+        assert_eq!(names, [b"hello.txt"]);
     }
 
     #[test]

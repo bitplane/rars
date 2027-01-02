@@ -1,13 +1,16 @@
 //! The builder that [`crate::Archive::rewrite`] gives to edit before writing.
 
 use crate::builder::{Carried, CopiedData};
-use crate::extract_engine::{walk_selected_volumes, Arriving, VolumeSet};
+use crate::extraction_links::Links;
 use crate::output_links::is_legacy_symlink_member;
+use crate::volume_extract::VolumeInput;
 use crate::volume_order::VolumeOrder;
 use crate::{
-    filename, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, AttrSource, Builder,
-    EntrySource, Error, ParsedFile, Result, RewriteMode,
+    filename, ArchiveFamily, ArchiveMember, ArchiveMemberDetail, ArchiveReadOptions, AttrSource,
+    Builder, EntrySource, Error, ExtractedEntryMeta, ExtractedLink, ExtractionDecision, ParsedFile,
+    Result, RewriteMode,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -194,22 +197,38 @@ impl ParsedFile {
         let links: Vec<usize> = (0..members.len())
             .filter(|&index| is_legacy_symlink_member(&members[index].member.meta))
             .collect();
-        let selected = links.iter().copied().collect();
+        let Some(&last) = links.last() else {
+            return Ok(HashMap::new());
+        };
         let mut targets = Vec::new();
-        walk_selected_volumes(
-            VolumeSet::Arriving(Arriving {
-                first: self,
-                later: &mut later_volumes
-                    .iter()
-                    .map(|volume| Ok(ParsedFile::clone(volume))),
-            }),
+        let mut link = |_: &ExtractedEntryMeta, link: ExtractedLink<'_>| {
+            targets.push(link.target().to_vec());
+            Ok(())
+        };
+        let solid = self.is_solid();
+        let emitting = Cell::new(false);
+        let mut next = 0;
+        let mut selector = |member: &ArchiveMember| {
+            let is_link = links.binary_search(&next).is_ok();
+            next += 1;
+            emitting.set(is_link);
+            // Solid history is read regardless.
+            let history = solid && !member.meta.is_directory && !member.meta.is_redirection;
+            Ok(if is_link || history {
+                ExtractionDecision::Extract(Box::new(std::io::sink()))
+            } else {
+                ExtractionDecision::Skip
+            })
+        };
+        self.extract_volume_feed(
+            later_volumes
+                .iter()
+                .map(|volume| Ok(ParsedFile::clone(volume))),
             options,
-            &selected,
-            &mut |_, _| unreachable!("only links are selected"),
-            &mut |_, link| {
-                targets.push(link.target().to_vec());
-                Ok(())
-            },
+            &mut |_| unreachable!("the selector supplies every writer"),
+            Links::EmitChosen(&mut link, &emitting),
+            Some(&mut selector),
+            VolumeInput::ArrivingUpTo(last + 1),
         )?;
         Ok(links.into_iter().zip(targets).collect())
     }

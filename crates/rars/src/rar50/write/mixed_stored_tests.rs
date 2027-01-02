@@ -2,7 +2,7 @@ use super::{write_archive_reporting, ArchiveEntry, ArchiveExtras, WriterOptions}
 use crate::atomic64::AtomicU64;
 use crate::test_data::xorshift;
 use crate::write_stream::CallerOutput;
-use crate::{ArchiveReadOptions, ArchiveReader, EntrySource, FeatureSet, WriterResources};
+use crate::{Archive, EntrySource, FeatureSet, ReadOptions, WriterResources};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -85,15 +85,12 @@ fn seeded<T>(run: impl FnOnce() -> T) -> T {
 }
 
 fn read_back(archive: &[u8], members: &[(&[u8], &[u8])], password: Option<&[u8]>) {
-    let options = match password {
-        Some(password) => ArchiveReadOptions::with_password(password),
-        None => ArchiveReadOptions::new(),
-    };
-    let reader = ArchiveReader::read_with_options(archive, options).unwrap();
-    reader.test(password).unwrap();
+    let options = ReadOptions::with_optional_password(password);
+    let archive = Archive::open_with_options(archive.to_vec(), options).unwrap();
+    archive.test().unwrap();
     for (name, data) in members {
-        let read = reader.read_member(name, password).unwrap();
-        assert_eq!(read.as_deref(), Some(*data));
+        let member = archive.get(name).unwrap().unwrap();
+        assert_eq!(archive.read(member).unwrap(), *data);
     }
 }
 

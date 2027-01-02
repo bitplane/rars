@@ -1,8 +1,9 @@
+use crate::reading;
 use crate::sinks;
 use sinks::Capture;
 
-use rars::rar13::{extract_volumes_to, file_checksum, Archive, Entry, ExtractedEntryMeta};
-use rars::{detect_archive_family, find_archive_start, ArchiveFamily, Error};
+use rars::rar13::{file_checksum, Archive, Entry};
+use rars::{detect_archive_family, find_archive_start, ArchiveFamily, Error, ExtractedEntryMeta};
 use std::cell::RefCell;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -49,8 +50,6 @@ const ENCRYPTED_SPLIT: [&[u8]; 3] = [
 struct CollectedEntry {
     name: Vec<u8>,
     data: Vec<u8>,
-    file_time: u32,
-    file_attr: u8,
     is_directory: bool,
 }
 
@@ -59,8 +58,6 @@ impl CollectedEntry {
         Self {
             name: meta.name,
             data,
-            file_time: meta.file_time,
-            file_attr: meta.file_attr,
             is_directory: meta.is_directory,
         }
     }
@@ -76,8 +73,7 @@ impl CollectedEntry {
 /// rather than of the archive merely parsing.
 #[test]
 fn ignores_a_cleared_solid_flag() {
-    let archive = Archive::parse(SOLID_FLAG_CLEARED).unwrap();
-    let extracted = collect_extract(&archive, None).unwrap();
+    let extracted = collect_extract(SOLID_FLAG_CLEARED, None).unwrap();
 
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].data.len(), 2700);
@@ -96,35 +92,35 @@ fn decrypts_a_rar1402_compressed_member_across_volume_boundaries() {
         .all(|volume| volume.entries[0].is_encrypted()));
     assert!(volumes.iter().all(|volume| !volume.entries[0].is_stored()));
 
-    let extracted = collect_extract_volumes(&volumes, Some(b"password")).unwrap();
+    let extracted = collect_extract_volumes(&ENCRYPTED_SPLIT, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"SOURCE.TXT");
     assert_eq!(extracted[0].data, CMULTI_EXPECTED[..32768]);
     assert_eq!(
-        collect_extract_volumes(&volumes, None).unwrap_err(),
-        Error::NeedPassword
+        collect_extract_volumes(&ENCRYPTED_SPLIT, None)
+            .unwrap_err()
+            .root_cause(),
+        &Error::NeedPassword
     );
     assert_eq!(
-        collect_extract_volumes(&volumes, Some(b"wrong"))
+        collect_extract_volumes(&ENCRYPTED_SPLIT, Some(b"wrong"))
             .unwrap_err()
             .root_cause(),
         &Error::WrongPasswordOrCorruptData
     );
 }
 
-fn collect_extract(
-    archive: &Archive,
-    password: Option<&[u8]>,
-) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = sinks::collect(|open| archive.extract_to(password, open))?;
-    Ok(entries.into_iter().map(CollectedEntry::new).collect())
+fn collect_extract(archive: &[u8], password: Option<&[u8]>) -> Result<Vec<CollectedEntry>, Error> {
+    collect_extract_volumes(&[archive], password)
 }
 
 fn collect_extract_volumes(
-    archives: &[Archive],
+    volumes: &[&[u8]],
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = sinks::collect(|open| extract_volumes_to(archives, password, open))?;
+    let volumes: Vec<_> = volumes.iter().map(|volume| volume.to_vec()).collect();
+    let archive = rars::Archive::open_with_options(volumes, reading::password(password))?;
+    let entries = sinks::collect(|open| archive.extract_to(reading::writers(open)).map(drop))?;
     Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
@@ -161,9 +157,9 @@ fn extract_to_reports_rar13_entry_context_on_write_failure() {
         }
     }
 
-    let archive = Archive::parse(README_STORE).unwrap();
+    let archive = rars::Archive::open(README_STORE.to_vec()).unwrap();
     let error = archive
-        .extract_to(None, |_meta| Ok(Box::new(FailWriter)))
+        .extract_to(reading::writers(|_meta| Ok(Box::new(FailWriter))))
         .unwrap_err();
 
     match error {
@@ -199,7 +195,7 @@ fn parses_rar140_inline_av_shape_fixture() {
         rars::rar13::AuthenticityVerificationStatus::StructurallyPresent
     );
 
-    let extracted = collect_extract(&archive, None).expect("extract AV-bearing archive");
+    let extracted = collect_extract(RAR140_AV, None).expect("extract AV-bearing archive");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].data, b"hello\n");
 }
@@ -235,7 +231,7 @@ fn decodes_real_rar1402_stored_file() {
     let decoded = collect_entry(&archive, entry, None).expect("stored data");
     assert_eq!(decoded, README_EXPECTED);
 
-    let extracted = collect_extract(&archive, None).expect("extract stored archive");
+    let extracted = collect_extract(README_STORE, None).expect("extract stored archive");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"README");
     assert_eq!(extracted[0].data, README_EXPECTED);
@@ -267,7 +263,7 @@ fn decodes_real_rar1402_compressed_file() {
     assert_eq!(entry.header.method, 3);
     assert!(!entry.is_stored());
 
-    let extracted = collect_extract(&archive, None).expect("extract compressed archive");
+    let extracted = collect_extract(README_COMPRESSED, None).expect("extract compressed archive");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"README");
     assert_eq!(extracted[0].data, README_EXPECTED);
@@ -277,7 +273,7 @@ fn decodes_real_rar1402_compressed_file() {
 #[test]
 fn decodes_real_rar1402_compressed_window_wrap_file() {
     let archive = Archive::parse(BIG80K).expect("parse BIG80K RAR 1.402 archive");
-    let extracted = collect_extract(&archive, None).expect("extract BIG80K archive");
+    let extracted = collect_extract(BIG80K, None).expect("extract BIG80K archive");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"BIG80K.TXT");
     assert_eq!(extracted[0].data.len(), 80 * 1024);
@@ -289,8 +285,7 @@ fn decodes_real_rar1402_compressed_window_wrap_file() {
 
 #[test]
 fn decodes_real_rar1402_repeating_pattern_file() {
-    let archive = Archive::parse(REPEATB).expect("parse REPEATB RAR 1.402 archive");
-    let extracted = collect_extract(&archive, None).expect("extract REPEATB archive");
+    let extracted = collect_extract(REPEATB, None).expect("extract REPEATB archive");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"REPEATB.BIN");
     assert_eq!(extracted[0].data, expected_repeatb());
@@ -303,7 +298,7 @@ fn decodes_real_rar1402_solid_archive() {
     assert!(archive.main.is_solid());
     assert_eq!(archive.entries.len(), 3);
 
-    let extracted = collect_extract(&archive, None).expect("extract solid archive");
+    let extracted = collect_extract(SOLID, None).expect("extract solid archive");
     assert_eq!(extracted.len(), 3);
     assert_eq!(extracted[0].name, b"BIG80K.TXT");
     assert_eq!(extracted[0].data.len(), 80 * 1024);
@@ -335,7 +330,7 @@ fn parses_empty_stored_file() {
     );
     entry.verify_checksum(b"").expect("empty checksum");
 
-    let extracted = collect_extract(&archive, None).expect("extract empty archive");
+    let extracted = collect_extract(EMPTY, None).expect("extract empty archive");
     assert_eq!(extracted[0].name, b"EMPTY.BIN");
     assert!(extracted[0].data.is_empty());
 }
@@ -366,7 +361,7 @@ fn parses_multiple_file_headers() {
     assert_eq!(second.header.file_crc, 0x0642);
     assert_eq!(second.header.method, 3);
     assert!(!second.is_stored());
-    let extracted = collect_extract(&archive, None).expect("extract mixed archive");
+    let extracted = collect_extract(MULTIFIL, None).expect("extract mixed archive");
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].name, b"HELLO.TXT");
     assert_eq!(extracted[0].data, b"Hello, RAR 1.402 fixture world.\r\n");
@@ -397,7 +392,7 @@ fn parses_directory_entry_and_following_file() {
     file.verify_checksum(b"Inside subdir.\r\n")
         .expect("inner file checksum");
 
-    let extracted = collect_extract(&archive, None).expect("extract directory archive");
+    let extracted = collect_extract(WITHDIR, None).expect("extract directory archive");
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].name, b"SUBDIR");
     assert!(extracted[0].is_directory);
@@ -425,12 +420,11 @@ fn parses_encrypted_compressed_file_metadata() {
 #[test]
 #[cfg(feature = "encryption")]
 fn decodes_real_rar1402_encrypted_compressed_file() {
-    let archive =
-        Archive::parse(README_PASSWORD).expect("parse encrypted compressed RAR 1.402 archive");
-    assert!(collect_extract(&archive, None).is_err());
+    Archive::parse(README_PASSWORD).expect("parse encrypted compressed RAR 1.402 archive");
+    assert!(collect_extract(README_PASSWORD, None).is_err());
 
-    let extracted =
-        collect_extract(&archive, Some(b"password")).expect("extract encrypted compressed archive");
+    let extracted = collect_extract(README_PASSWORD, Some(b"password"))
+        .expect("extract encrypted compressed archive");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"README");
     assert_eq!(extracted[0].data, README_EXPECTED);
@@ -440,14 +434,14 @@ fn decodes_real_rar1402_encrypted_compressed_file() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extract_to_decodes_real_rar1402_encrypted_compressed_file() {
-    let archive =
-        Archive::parse(README_PASSWORD).expect("parse encrypted compressed RAR 1.402 archive");
+    let archive = rars::Archive::open(README_PASSWORD.to_vec()).unwrap();
     let extracted = Rc::new(RefCell::new(Vec::new()));
     archive
-        .extract_to(Some(b"password"), |meta| {
+        .with(|options| options.password(b"password"))
+        .extract_to(reading::writers(|meta| {
             assert_eq!(meta.name, b"README");
             Ok(Box::new(Capture(extracted.clone())))
-        })
+        }))
         .expect("stream encrypted compressed archive");
 
     let extracted = extracted.borrow();
@@ -457,9 +451,8 @@ fn extract_to_decodes_real_rar1402_encrypted_compressed_file() {
 
 #[test]
 fn rejects_wrong_password_for_encrypted_compressed_file() {
-    let archive =
-        Archive::parse(README_PASSWORD).expect("parse encrypted compressed RAR 1.402 archive");
-    assert!(collect_extract(&archive, Some(b"wrong-password")).is_err());
+    Archive::parse(README_PASSWORD).expect("parse encrypted compressed RAR 1.402 archive");
+    assert!(collect_extract(README_PASSWORD, Some(b"wrong-password")).is_err());
 }
 
 #[test]
@@ -468,8 +461,8 @@ fn rejects_corrupt_stored_payload_checksum() {
     let last = corrupt.last_mut().expect("non-empty fixture");
     *last ^= 0x01;
 
-    let archive = Archive::parse(&corrupt).expect("parse corrupt stored archive");
-    match collect_extract(&archive, None) {
+    Archive::parse(&corrupt).expect("parse corrupt stored archive");
+    match collect_extract(&corrupt, None) {
         Err(Error::ChecksumMismatch(rars::ChecksumDetail::Sum16 { .. })) => {}
         Err(Error::AtEntry { source, .. })
             if matches!(
@@ -494,17 +487,20 @@ fn a_file_cut_early_in_a_member_header_says_so() {
     for left in 1..=20 {
         let cut = &MULTIFIL[..header + left];
         let from_reader =
-            rars::ArchiveReader::read_reader(std::io::Cursor::new(cut.to_vec())).unwrap();
+            rars::Archive::open(rars::Input::reader(std::io::Cursor::new(cut.to_vec()))).unwrap();
         for truncation in [
-            Archive::parse(cut).unwrap().truncation(),
-            from_reader.truncation(),
+            Archive::parse(cut).unwrap().truncation().cloned(),
+            from_reader
+                .truncation()
+                .unwrap()
+                .map(|(_, truncation)| truncation),
         ] {
             let truncation = truncation.unwrap();
             assert_eq!(truncation.block, rars::TruncatedBlock::Unknown, "{left}");
             assert_eq!(truncation.offset, header as u64, "{left}");
             assert!(truncation.started && !truncation.members_complete, "{left}");
         }
-        let extracted = collect_extract(&Archive::parse(cut).unwrap(), None).unwrap();
+        let extracted = collect_extract(cut, None).unwrap();
         assert_eq!(extracted.len(), 1, "{left}");
         assert_eq!(extracted[0].name, b"HELLO.TXT", "{left}");
     }
@@ -522,7 +518,7 @@ fn a_missing_or_wrong_password_names_the_member() {
         (None, Error::NeedPassword),
         (Some(&b"wrong"[..]), Error::WrongPasswordOrCorruptData),
     ] {
-        match collect_extract(&archive, password).err() {
+        match collect_extract(README_PASSWORD, password).err() {
             Some(Error::AtEntry { name, source, .. }) => {
                 assert_eq!(name, archive.entries[0].name);
                 assert_eq!(*source, cause);
@@ -566,7 +562,7 @@ fn decodes_real_rar1402_encrypted_stored_file() {
         .expect("encrypted stored checksum");
 
     let extracted =
-        collect_extract(&archive, Some(b"password")).expect("extract encrypted stored archive");
+        collect_extract(STOREPWD, Some(b"password")).expect("extract encrypted stored archive");
     assert_eq!(extracted[0].name, b"SECRET.TXT");
     assert_eq!(extracted[0].data, b"Stored encrypted fixture.\r\n");
 }
@@ -626,12 +622,7 @@ fn parses_old_style_multivolume_parts() {
 
 #[test]
 fn reassembles_old_style_stored_multivolume_file() {
-    let volumes = [
-        Archive::parse(MULTIVOL_RAR).expect("parse first volume"),
-        Archive::parse(MULTIVOL_R00).expect("parse second volume"),
-        Archive::parse(MULTIVOL_R01).expect("parse third volume"),
-        Archive::parse(MULTIVOL_R02).expect("parse fourth volume"),
-    ];
+    let volumes = [MULTIVOL_RAR, MULTIVOL_R00, MULTIVOL_R01, MULTIVOL_R02];
 
     let extracted = collect_extract_volumes(&volumes, None).expect("join stored volumes");
     assert_eq!(extracted.len(), 1);
@@ -673,14 +664,14 @@ fn parses_old_style_compressed_multivolume_parts() {
 #[test]
 fn reassembles_old_style_compressed_multivolume_file() {
     let volumes = [
-        Archive::parse(CMULTIV_RAR).expect("parse first compressed volume"),
-        Archive::parse(CMULTIV_R00).expect("parse second compressed volume"),
-        Archive::parse(CMULTIV_R01).expect("parse third compressed volume"),
-        Archive::parse(CMULTIV_R02).expect("parse fourth compressed volume"),
-        Archive::parse(CMULTIV_R03).expect("parse fifth compressed volume"),
-        Archive::parse(CMULTIV_R04).expect("parse sixth compressed volume"),
-        Archive::parse(CMULTIV_R05).expect("parse seventh compressed volume"),
-        Archive::parse(CMULTIV_R06).expect("parse eighth compressed volume"),
+        CMULTIV_RAR,
+        CMULTIV_R00,
+        CMULTIV_R01,
+        CMULTIV_R02,
+        CMULTIV_R03,
+        CMULTIV_R04,
+        CMULTIV_R05,
+        CMULTIV_R06,
     ];
 
     let extracted = collect_extract_volumes(&volumes, None).expect("join compressed volumes");
@@ -837,8 +828,7 @@ fn streaming_and_buffered_writers_agree_byte_for_byte() {
                          {streamed_result:?}"
                     );
                     assert_eq!(streamed, buffered, "{label}: archives differ");
-                    let archive = Archive::parse(&streamed).unwrap();
-                    let extracted = collect_extract(&archive, None)
+                    let extracted = collect_extract(&streamed, None)
                         .unwrap_or_else(|error| panic!("{label}: {error:?}"));
                     assert_eq!(extracted.len(), members.len(), "{label}");
                     for (got, (_, want)) in extracted.iter().zip(&members) {

@@ -1653,28 +1653,24 @@ mod tests {
             }
 
             let mut extracted = 0;
-            super::super::extract_volumes_to(
-                &volumes,
-                crate::ArchiveReadOptions::with_password(b"password"),
-                |_| {
+            let right = crate::ReadOptions::new().password(&b"password"[..]);
+            let archive = crate::Archive::open_with_options(parts.clone(), right).unwrap();
+            archive
+                .extract_to(|_: &crate::ArchiveMember| {
                     extracted += 1;
-                    Ok(Box::new(std::io::sink()))
-                },
-            )
-            .unwrap();
+                    Ok(crate::ExtractionDecision::Extract(
+                        Box::new(std::io::sink()),
+                    ))
+                })
+                .unwrap();
             assert_eq!(extracted, 6, "{case}");
             // Only encrypted headers need the password to open the archive.
-            match super::super::Archive::parse_with_password(&parts[0], Some(b"wrong")) {
+            let wrong = crate::ReadOptions::new().password(&b"wrong"[..]);
+            match crate::Archive::open_with_options(parts, wrong) {
                 Err(_) => assert!(header_encryption, "{case}"),
-                Ok(first) => {
+                Ok(archive) => {
                     assert!(!header_encryption, "{case}");
-                    let wrong = crate::ArchiveReadOptions::with_password(b"wrong");
-                    let mut volumes = volumes;
-                    volumes[0] = first;
-                    super::super::extract_volumes_to(&volumes, wrong, |_| {
-                        Ok(Box::new(std::io::sink()))
-                    })
-                    .unwrap_err();
+                    archive.test().unwrap_err();
                 }
             }
         }
@@ -1930,9 +1926,11 @@ mod tests {
         };
         let bytes = write(1024 * 1024).unwrap();
         assert_eq!(bytes, write(256 * 1024 * 1024).unwrap());
-        let archive = crate::ArchiveReader::read_owned(bytes).unwrap();
+        let archive = crate::Archive::open(bytes).unwrap();
         assert_eq!(
-            archive.read_member(b"payload", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"payload").unwrap().unwrap())
+                .unwrap(),
             data
         );
     }
@@ -2337,9 +2335,26 @@ mod tests {
         is_directory: bool,
     }
 
+    fn extract_to(
+        archive: &Archive,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut crate::member_batches::OpenOn<'_, super::super::ExtractedEntryMeta>,
+    ) -> Result<()> {
+        use crate::extraction_links::Links;
+        crate::member_batches::Sequential::sequential(
+            archive,
+            options,
+            open,
+            Links::Skip,
+            None,
+            None,
+        )
+        .map(|_| ())
+    }
+
     fn collect_extract(archive: &Archive) -> Result<Vec<CollectedEntry>> {
         let entries = crate::sinks::collect(|open| {
-            archive.extract_to(crate::ArchiveReadOptions::default(), open)
+            extract_to(archive, crate::ArchiveReadOptions::default(), open)
         })?;
         Ok(entries
             .into_iter()
@@ -2597,8 +2612,13 @@ mod tests {
             &mut bytes,
         )
         .unwrap();
-        let archive = crate::ArchiveReader::read_owned(bytes).unwrap();
-        assert_eq!(archive.read_member(b"second", None).unwrap().unwrap(), data);
+        let archive = crate::Archive::open(bytes).unwrap();
+        assert_eq!(
+            archive
+                .read(archive.get(b"second").unwrap().unwrap())
+                .unwrap(),
+            data
+        );
     }
 
     #[test]
@@ -2646,7 +2666,11 @@ mod tests {
         .unwrap();
         let archive = Archive::parse(&bytes).unwrap();
         let entries = crate::sinks::collect(|open| {
-            archive.extract_to(crate::ArchiveReadOptions::with_password(b"password"), open)
+            extract_to(
+                &archive,
+                crate::ArchiveReadOptions::with_optional_password(Some(b"password")),
+                open,
+            )
         })
         .unwrap();
         assert_eq!(entries.len(), 1);
@@ -2778,13 +2802,15 @@ mod tests {
         let parsed = Archive::parse(&archive).unwrap();
         for buffered_limit in [0, u64::MAX] {
             let output = Rc::new(RefCell::new(Vec::new()));
-            parsed
-                .extract_to(
-                    crate::ArchiveReadOptions::default()
-                        .with_max_rar50_buffered_member_bytes(buffered_limit),
-                    |_| Ok(Box::new(Capture(Rc::clone(&output)))),
-                )
-                .unwrap();
+            extract_to(
+                &parsed,
+                crate::ArchiveReadOptions {
+                    rar50_buffered_decode_limit: Some(buffered_limit),
+                    ..Default::default()
+                },
+                &mut |_| Ok(Box::new(Capture(Rc::clone(&output)))),
+            )
+            .unwrap();
             assert_eq!(*output.borrow(), data, "buffered limit {buffered_limit}");
         }
     }

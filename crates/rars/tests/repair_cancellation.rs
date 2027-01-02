@@ -1,8 +1,6 @@
 #![cfg(all(feature = "write", feature = "recovery"))]
 
-use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ReadCancellation,
-};
+use rars::{Archive, ArchiveVersion, Builder, ErrorKind, Input, ReadCancellation, ReadOptions};
 use std::{
     io::{self, Cursor, Read, Seek, SeekFrom},
     sync::{
@@ -55,23 +53,22 @@ fn cancellation_during_recovery_source_reads_survives_each_format_adapter() {
         };
         let token = ReadCancellation::new();
         let armed = Arc::new(AtomicBool::new(false));
-        let archive = ArchiveReader::read_reader(CancelOnRead {
+        let archive = Archive::open(Input::reader(CancelOnRead {
             input: Cursor::new(bytes),
             armed: armed.clone(),
             token: token.clone(),
-        })
+        }))
         .unwrap();
         armed.store(true, Ordering::Relaxed);
-        let options = ArchiveReadOptions::new().with_cancellation(&token);
+        let options = ReadOptions::new().cancellation(&token);
         assert_eq!(
-            archive
-                .repair_recovery_with_options(options)
+            rars::repair_with_options(archive.clone().into_input(), options)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Cancelled
         );
         armed.store(false, Ordering::Relaxed);
-        let repaired = archive.repair_recovery_with_report(None).unwrap();
+        let repaired = rars::repair(archive.into_input()).unwrap();
         assert!(!repaired.report.changed);
     }
 }
@@ -126,32 +123,25 @@ fn repairing_to_a_path_publishes_what_the_repair_returns_and_nothing_else() {
     ] {
         let source = dir.join("source.rar");
         std::fs::write(&source, &archive_bytes).unwrap();
-        let archive = ArchiveReader::read_path(&source).unwrap();
-        let expected = archive.repair_recovery_with_report(None).unwrap();
+        let expected = rars::repair(&source).unwrap();
 
         let output = dir.join("output.rar");
         std::fs::write(&output, b"keep").unwrap();
         let token = ReadCancellation::new();
         token.cancel();
-        let cancelled = ArchiveReadOptions::new().with_cancellation(&token);
-        let error = archive
-            .repair_recovery_to_path_with_options(&output, cancelled)
-            .unwrap_err();
+        let cancelled = ReadOptions::new().cancellation(&token);
+        let error = rars::repair_to_path_with_options(&source, &output, cancelled).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert_eq!(std::fs::read(&output).unwrap(), b"keep");
         assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 2);
 
-        let report = archive
-            .repair_recovery_to_path_with_options(&output, ArchiveReadOptions::new())
-            .unwrap();
+        let report = rars::repair_to_path(&source, &output).unwrap();
         assert_eq!(report, expected.report);
         assert_eq!(std::fs::read(&output).unwrap(), expected.data);
         assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 2);
 
         // Over its own source, which is read until the repaired copy replaces it.
-        archive
-            .repair_recovery_to_path_with_options(&source, ArchiveReadOptions::new())
-            .unwrap();
+        rars::repair_to_path(&source, &source).unwrap();
         assert_eq!(std::fs::read(&source).unwrap(), expected.data);
         std::fs::remove_file(&output).unwrap();
     }

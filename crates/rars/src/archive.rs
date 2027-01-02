@@ -410,7 +410,10 @@ impl<'a> Archive<'a> {
     /// What waits for the end of a call hears of one with nothing to do too.
     fn reading_nothing<T: Default>(&self) -> Result<T> {
         let arriving = self.arriving.is_some();
-        self.reading(arriving, Some(&HashSet::new()), |_| Ok(T::default()))
+        self.reading(arriving, Some(&HashSet::new()), |read| {
+            read.check_cancelled()?;
+            Ok(T::default())
+        })
     }
 
     /// An error handler is given members that this archive knows as its own.

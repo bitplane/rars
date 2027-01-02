@@ -5,6 +5,9 @@ use crate::codec::rar29::{encode_member_with_custom_filters, COUNTDOWN_VM_PROGRA
 use crate::codec::rarvm::{VM_WORK_ARCHIVE_FLOOR, VM_WORK_MEMBER_FLOOR, VM_WORK_PER_BYTE};
 use crate::crc32::crc32;
 use crate::detect::RAR15_SIGNATURE;
+use crate::extraction_links::Links;
+use crate::member_batches::{self, Sequential};
+
 use crate::sinks::Capture;
 use crate::{ArchiveMember, ArchiveReadOptions, Error, ExtractionErrorAction};
 use std::cell::RefCell;
@@ -69,7 +72,7 @@ fn extract(archive: &Archive, parallel: bool, salvage: bool) -> (Outputs, Vec<(V
         .with_member_error_handler(&carry_on)
         .with_salvage(salvage);
     let outputs = RefCell::new(Vec::new());
-    let open = |meta: &super::ExtractedEntryMeta| -> crate::Result<Box<dyn Write>> {
+    let mut open = |meta: &super::ExtractedEntryMeta| -> crate::Result<Box<dyn Write>> {
         let data = Rc::new(RefCell::new(Vec::new()));
         outputs
             .borrow_mut()
@@ -77,9 +80,9 @@ fn extract(archive: &Archive, parallel: bool, salvage: bool) -> (Outputs, Vec<(V
         Ok(Box::new(Capture(data)))
     };
     if parallel {
-        archive.extract_to_parallel_buffered(options, open).unwrap();
+        member_batches::parallel(archive, options, &mut open, Links::Skip, false, None).unwrap();
     } else {
-        archive.extract_to(options, open).unwrap();
+        Sequential::sequential(archive, options, &mut open, Links::Skip, None, None).unwrap();
     }
     (outputs.into_inner(), failed.into_inner().unwrap())
 }

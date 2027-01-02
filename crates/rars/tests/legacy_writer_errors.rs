@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+use crate::reading;
 use rars::{
     rar15_40, ArchiveVersion, Builder, EntrySource, Error, ErrorKind, FeatureSet, FilterKind,
     FilterPolicy, MemberCoding, WriteCancellation, WriterResources,
@@ -149,9 +150,9 @@ fn embedded_comment_that_exceeds_file_header_size_is_rejected() {
             .set_file_comment(b"file", Some(vec![b'x'; comment_len]))
             .unwrap();
         if fits {
-            let archive = rars::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = rars::Archive::open(builder.to_bytes().unwrap()).unwrap();
             assert_eq!(
-                archive.read_member(b"file", None).unwrap().unwrap(),
+                reading::read(&archive, b"file").unwrap().unwrap(),
                 b"payload"
             );
         } else {

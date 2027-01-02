@@ -8,9 +8,8 @@ use std::sync::{
 
 /// A shared one-way cancellation signal for archive readers.
 /// Clone the token to cancel from another thread or an input/output callback.
-/// Supply it through [`crate::ArchiveReadOptions::with_cancellation`]. A token
+/// Supply it through [`crate::ReadOptions::cancellation`]. A token
 /// cannot be reset; create a new one for another operation after cancellation.
-/// Parsing does not retain the token or apply it to later extraction.
 ///
 /// Readers check before starting work, between headers and members, around
 /// output callbacks, during bounded reads/writes, and periodically in decoder,
@@ -386,9 +385,11 @@ mod tests {
     /// would depend on how far they got.
     #[test]
     fn salvage_decodes_serially_whatever_workers_are_asked_for() {
-        let options = crate::ArchiveReadOptions::new()
-            .with_rar50_decode_workers(8)
-            .with_salvage(true);
+        let options = crate::ArchiveReadOptions {
+            rar50_decode_workers: Some(8),
+            salvage: true,
+            ..Default::default()
+        };
         assert_eq!(
             ReadControl::for_options(&options).decode_workers(),
             DecodeWorkers::Serial

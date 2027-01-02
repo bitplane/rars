@@ -547,20 +547,17 @@ mod tests {
                 .add_bytes(b"file".to_vec(), vec![b'p'; 4096], None, None)
                 .unwrap();
             let original = builder.to_bytes().unwrap();
-            let raw = rars::rar50::Archive::parse_with_options(
-                &original,
-                rars::ArchiveReadOptions::with_optional_password(
-                    encrypted.then_some(b"secret".as_slice()),
-                ),
-            )
-            .unwrap();
+            let options = match encrypted {
+                true => rars::ReadOptions::new().password(b"secret"),
+                false => rars::ReadOptions::new(),
+            };
+            let raw = rars::rar50::Archive::parse_with_options(&original, options).unwrap();
             let mut damaged = original.clone();
             damaged[raw.files().next().unwrap().block.offset] ^= 0xff;
-            assert!(rars::rar50::Archive::parse_with_options(
-                &damaged,
-                rars::ArchiveReadOptions::default()
-            )
-            .is_err());
+            assert!(
+                rars::rar50::Archive::parse_with_options(&damaged, rars::ReadOptions::new())
+                    .is_err()
+            );
             let input = root.join("input.rar");
             let output = root.join("output.rar");
             fs::write(&input, &damaged).unwrap();
@@ -644,14 +641,13 @@ mod tests {
             .add_bytes(b"file".to_vec(), vec![b'p'; 4096], None, None)
             .unwrap();
         let mut damaged = builder.to_bytes().unwrap();
-        let offset =
-            rars::rar50::Archive::parse_with_options(&damaged, rars::ArchiveReadOptions::default())
-                .unwrap()
-                .files()
-                .next()
-                .unwrap()
-                .block
-                .offset;
+        let offset = rars::rar50::Archive::parse_with_options(&damaged, rars::ReadOptions::new())
+            .unwrap()
+            .files()
+            .next()
+            .unwrap()
+            .block
+            .offset;
         damaged[offset] ^= 0xff;
         let input = root.join("input.rar");
         fs::write(&input, &damaged).unwrap();
@@ -767,7 +763,7 @@ mod tests {
             .add_bytes(b"file".to_vec(), vec![b'p'; 4096], None, None)
             .unwrap();
         let original = builder.to_bytes().unwrap();
-        let archive = rars::ArchiveReader::read_owned(original.clone()).unwrap();
+        let archive = rars::Archive::open(original.clone()).unwrap();
         let range = archive
             .as_rar50()
             .unwrap()

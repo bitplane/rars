@@ -30,7 +30,7 @@ use crate::member_batches;
 pub(crate) use crate::source::ArchiveSource;
 use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
-use crate::volume_extract::{LazyChain, VolumeFeed};
+use crate::volume_extract::LazyChain;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::ops::Range;
@@ -544,13 +544,12 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse(input: &[u8]) -> Result<Self> {
-        Self::parse_with_options(input, crate::ArchiveReadOptions::default())
+        Self::parse_with_options(input, crate::ReadOptions::default())
     }
 
-    pub fn parse_with_options(
-        input: &[u8],
-        options: crate::ArchiveReadOptions<'_>,
-    ) -> Result<Self> {
+    /// Of `options`, only the password, cancellation, header limits, salvage and error handler count.
+    pub fn parse_with_options(input: &[u8], options: crate::ReadOptions<'_>) -> Result<Self> {
+        let options = options.as_read();
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
         Self::parse_shared(data, options)
@@ -561,13 +560,14 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_owned(input: Vec<u8>) -> Result<Self> {
-        Self::parse_owned_with_options(input, crate::ArchiveReadOptions::default())
+        Self::parse_owned_with_options(input, crate::ReadOptions::default())
     }
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
+        let options = options.as_read();
         options.check_cancelled()?;
         Self::parse_shared(Arc::from(input.into_boxed_slice()), options)
     }
@@ -577,13 +577,14 @@ impl Archive {
         note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
     )]
     pub fn parse_path(path: impl AsRef<Path>) -> Result<Self> {
-        Self::parse_path_with_options(path, crate::ArchiveReadOptions::default())
+        Self::parse_path_with_options(path, crate::ReadOptions::default())
     }
 
     pub fn parse_path_with_options(
         path: impl AsRef<Path>,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
+        let options = options.as_read();
         let path = path.as_ref();
         let (file, len, sig) = crate::open_archive_path(path, &options)?;
         if sig.family != ArchiveFamily::Rar13 {
@@ -610,9 +611,9 @@ impl Archive {
     pub fn parse_path_with_signature_and_options(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
-        options: crate::ArchiveReadOptions<'_>,
+        options: crate::ReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_path_at_signature(path, signature, options)
+        Self::parse_path_at_signature(path, signature, options.as_read())
     }
 
     pub(crate) fn parse_path_at_signature(
@@ -808,7 +809,7 @@ impl Archive {
 
     /// Where the file is cut short: in the first 20 bytes of a member's
     /// header, or further into a member when it was parsed with a member
-    /// error handler. See [`crate::ParsedFile::truncation`].
+    /// error handler. See [`crate::Archive::truncation`].
     pub fn truncation(&self) -> Option<&Truncation> {
         self.truncation.as_ref()
     }
@@ -821,45 +822,12 @@ impl Archive {
         self.source.range_reader(range)
     }
 
-    /// Streams extracted entries to caller-provided writers.
-    pub fn extract_to<F>(&self, password: Option<&[u8]>, open: F) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        self.extract_to_with_options(
-            crate::ArchiveReadOptions::with_optional_password(password),
-            open,
-        )
-    }
-
-    /// Extracts members with explicit output policy; default wrappers retain their behavior.
-    pub fn extract_to_with_options<F>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        mut open: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        member_batches::Sequential::sequential(
-            self,
-            options,
-            &mut open,
-            crate::extraction_links::Links::Skip,
-            None,
-            None,
-            None,
-        )
-        .map(|_| ())
-    }
-
     #[cfg(all(test, feature = "write"))]
     pub(crate) fn extract_with_allowance(
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
         selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
         allowance: &Allowance,
     ) -> Result<crate::ExtractionOutcome> {
         member_batches::extract_sequential(
@@ -869,7 +837,6 @@ impl Archive {
             open,
             crate::extraction_links::Links::Skip,
             selector,
-            on_error,
             None,
             |_| None::<member_batches::NoLane>,
         )
@@ -936,8 +903,7 @@ impl Archive {
         self.archive_comment_with_options(crate::ArchiveReadOptions::new())
     }
 
-    /// Decodes the archive comment under the same policy as [`crate::ParsedFile::comment_with_options`].
-    pub fn archive_comment_with_options(
+    pub(crate) fn archive_comment_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Option<Vec<u8>>> {
@@ -1238,38 +1204,6 @@ impl Entry {
         };
         error.at_entry(self.name.clone(), operation)
     }
-}
-
-/// Streams a multivolume archive set to caller-provided writers.
-pub fn extract_volumes_to<F>(volumes: &[Archive], password: Option<&[u8]>, open: F) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
-    extract_volumes_to_with_options(
-        volumes,
-        crate::ArchiveReadOptions::with_optional_password(password),
-        open,
-    )
-}
-
-/// Extracts logical volume members with explicit output policy.
-pub fn extract_volumes_to_with_options<F>(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
-    let mut volumes = volumes.iter().cloned().map(Ok);
-    let mut feed = VolumeFeed::complete(&mut volumes, options);
-    crate::volume_extract::extract(
-        &mut feed,
-        options,
-        &mut open,
-        crate::extraction_links::Links::Skip,
-        None,
-    )
 }
 
 struct Rar13ChecksumWriter<'a, W: Write + ?Sized> {

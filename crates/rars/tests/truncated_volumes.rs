@@ -1,9 +1,10 @@
 #![cfg(feature = "write")]
 
 use crate::data;
+use crate::reading;
 use crate::scratch;
 use data::noise;
-use rars::{ArchiveReader, ArchiveVersion, Builder, ParsedFile};
+use rars::{Archive, ArchiveVersion, Builder};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -61,17 +62,6 @@ fn truncate(path: &Path) {
         .unwrap();
 }
 
-fn member_names(volumes: &[ParsedFile]) -> Vec<Vec<u8>> {
-    volumes
-        .iter()
-        .flat_map(|volume| {
-            volume
-                .members()
-                .map(|member| member.meta.name_bytes().to_vec())
-        })
-        .collect()
-}
-
 fn assert_short_read(error: &rars::Error, context: &str) {
     match error.root_cause() {
         rars::Error::Io(io) => assert_eq!(
@@ -95,23 +85,25 @@ fn extracting_a_volume_set_with_a_truncated_volume_fails_with_a_short_read() {
     for (version, stored) in CASES {
         let context = format!("{version:?} stored={stored}");
         let (_dir, paths) = write_set("truncated-extract", version, stored);
-        let volumes: Vec<_> = paths
-            .iter()
-            .map(|path| ArchiveReader::read_path(path).unwrap())
-            .collect();
+        let archive = Archive::open(&paths[..]).unwrap();
         let cut = 1;
         truncate(&paths[cut]);
 
         let opened = Arc::new(Mutex::new(Vec::new()));
         let record = opened.clone();
-        let error = rars::extract_volumes_to(&volumes, None, move |meta| {
-            record.lock().unwrap().push(meta.name.clone());
-            Ok(Box::new(std::io::sink()))
-        })
-        .unwrap_err();
+        let error = archive
+            .extract_to(reading::writers(move |meta| {
+                record.lock().unwrap().push(meta.name.clone());
+                Ok(Box::new(std::io::sink()))
+            }))
+            .unwrap_err();
 
         assert_short_read(&error, &context);
-        let reachable = member_names(&volumes[..=cut]);
+        let members = archive.members().unwrap().iter();
+        let reachable: Vec<_> = members
+            .filter(|member| member.volume_index() <= cut)
+            .map(|member| member.meta.name.clone())
+            .collect();
         for name in opened.lock().unwrap().iter() {
             assert!(
                 reachable.contains(name),
@@ -127,14 +119,13 @@ fn a_truncated_volume_behind_a_caller_reader_fails_with_a_short_read() {
     for (version, stored) in CASES {
         let context = format!("{version:?} stored={stored}");
         let (_dir, paths) = write_set("truncated-reader", version, stored);
-        let volumes: Vec<_> = paths
-            .iter()
-            .map(|path| ArchiveReader::read_reader(std::fs::File::open(path).unwrap()).unwrap())
-            .collect();
+        let readers = paths.iter().map(|path| std::fs::File::open(path).unwrap());
+        let archive = Archive::open(readers.collect::<Vec<_>>()).unwrap();
         let cut = 1;
         truncate(&paths[cut]);
 
-        let error = rars::extract_volumes_to(&volumes, None, |_| Ok(Box::new(std::io::sink())))
+        let error = archive
+            .extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))))
             .unwrap_err();
 
         assert_short_read(&error, &context);
@@ -157,13 +148,13 @@ fn reading_a_member_from_a_truncated_archive_fails_with_a_short_read() {
             let dir = scratch::case("truncated-member");
             let path = dir.join("single.rar");
             std::fs::write(&path, builder.to_bytes().unwrap()).unwrap();
-            let archive = ArchiveReader::read_path(&path).unwrap();
+            let archive = Archive::open(&path).unwrap();
             truncate(&path);
 
-            let error = archive.read_member(b"member", None).unwrap_err();
+            let error = reading::read(&archive, b"member").unwrap_err();
             assert_short_read(&error, &format!("{context} read_member"));
             let error = archive
-                .extract_to_parallel_buffered(None, |_| Ok(Box::new(std::io::sink())))
+                .extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))))
                 .unwrap_err();
             assert_short_read(&error, &format!("{context} parallel"));
         }

@@ -948,7 +948,6 @@ pub(crate) trait Sequential: Family {
         open: &mut OpenOn<'_, Self::Meta>,
         links: Links<'_>,
         selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
         settling: Option<&Settling<'_, Self::Meta>>,
     ) -> Result<crate::ExtractionOutcome>
     where
@@ -961,7 +960,6 @@ pub(crate) trait Sequential: Family {
             open,
             links,
             selector,
-            on_error,
             settling,
             |_| None::<NoLane>,
         )
@@ -980,7 +978,7 @@ pub(crate) fn parallel<F: Sequential>(
     options.check_cancelled()?;
     if decodes_in_one_session(family, &options) {
         return family
-            .sequential(options, open, links, None, None, settling)
+            .sequential(options, open, links, None, settling)
             .map(|_| ());
     }
     extract_parallel(
@@ -1004,7 +1002,6 @@ pub(crate) trait ReadFamily {
         open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
         links: Links<'_>,
         selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
     ) -> Result<crate::ExtractionOutcome>;
     /// [`parallel`]; `verification` decodes members to a sink after `open`.
     fn parallel(
@@ -1034,7 +1031,7 @@ pub(crate) trait ReadFamily {
         open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
         links: Links<'_>,
         selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        input: crate::volume_extract::VolumeInput<'_>,
+        input: crate::volume_extract::VolumeInput,
     ) -> Result<()>;
 }
 
@@ -1045,7 +1042,6 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
         open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
         links: Links<'_>,
         selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
     ) -> Result<crate::ExtractionOutcome> {
         Sequential::sequential(
             self,
@@ -1053,7 +1049,6 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
             &mut |meta| open(&F::common(meta)),
             links,
             selector,
-            on_error,
             None,
         )
     }
@@ -1110,7 +1105,7 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
         open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
         links: Links<'_>,
         selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        input: crate::volume_extract::VolumeInput<'_>,
+        input: crate::volume_extract::VolumeInput,
     ) -> Result<()> {
         let names_volumes = input.names_volumes();
         let mut set = std::iter::once(Ok(self.clone())).chain(later.map(|volume| {
@@ -1202,7 +1197,6 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
     open: &mut OpenOn<'_, F::Meta>,
     mut links: Links<'_>,
     mut selector: Option<&mut crate::extraction_control::Selector<'_>>,
-    mut on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
     settling: Option<&Settling<'_, F::Meta>>,
     lane: impl FnOnce(&crate::output_limit::OutputBudget) -> Option<L>,
 ) -> Result<crate::ExtractionOutcome> {
@@ -1219,17 +1213,17 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
     let files = family.files();
     let own = crate::extraction_control::PasswordProof::default();
     let proof = options.password_proof.unwrap_or(&own);
-    let asks_handler = on_error.is_some() || options.member_errors.is_some();
+    let asks_handler = options.member_errors.is_some();
     proof.seek(&options, asks_handler, |password| {
         family.password_fits(password, &options)
     });
-    let mut finish = |(index, file): (usize, &F::File),
-                      result,
-                      session: &mut F::Session<'o>,
-                      budget: &crate::output_limit::OutputBudget| {
+    let finish = |(index, file): (usize, &F::File),
+                  result,
+                  session: &mut F::Session<'o>,
+                  budget: &crate::output_limit::OutputBudget| {
         use crate::extraction_control::{finish_member, Resume};
         let member = || F::member(file).numbered(index);
-        match finish_member(&mut on_error, options, member, solid, proof, result)? {
+        match finish_member(options, member, solid, proof, result)? {
             Some(Resume::Fresh) => *session = fresh(&budget.control),
             Some(Resume::Solid) => F::passed_over(session),
             None => {}

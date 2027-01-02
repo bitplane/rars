@@ -12,16 +12,7 @@ use std::io::{Read, Result, Write};
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Guesses one encoding for the legacy member names across all the volumes.
-/// The same rules apply as for [`crate::ParsedFile::detect_legacy_name_encoding`].
-pub fn detect_volume_legacy_name_encoding(
-    archives: &[crate::ParsedFile],
-) -> Option<crate::filename::LegacyNameEncoding> {
-    crate::filename::detect_legacy_name_encoding(archives.iter())
-}
-
 pub(crate) type Volumes<'p, A> = dyn Iterator<Item = crate::Result<A>> + Send + 'p;
-pub(crate) type VolumeCompletion<'p> = dyn FnMut(usize) + Send + 'p;
 
 #[derive(Clone, Copy)]
 pub(crate) struct VolumeSelection {
@@ -30,11 +21,11 @@ pub(crate) struct VolumeSelection {
     pub(crate) members: usize,
 }
 
-pub(crate) enum VolumeInput<'a> {
-    Complete,
-    Arriving(Option<Box<VolumeCompletion<'a>>>),
+pub(crate) enum VolumeInput {
     /// Arriving, and ending after this many members without asking for a volume past them.
+    #[cfg(feature = "write")]
     ArrivingUpTo(usize),
+    #[cfg(any(unix, windows))]
     Selected(VolumeSelection),
     /// As a [`crate::Archive`] reads its volumes.
     Set(SetFeed),
@@ -101,27 +92,26 @@ pub(crate) enum CutStart {
     LeftOut,
 }
 
-impl<'a> VolumeInput<'a> {
+impl VolumeInput {
     pub(crate) fn feed<'p, 'o, A: PlacedVolume>(
         self,
         volumes: &'p mut Volumes<'p, A>,
         options: crate::ArchiveReadOptions<'o>,
-    ) -> VolumeFeed<'p, 'o, A>
-    where
-        'a: 'p,
-    {
+    ) -> VolumeFeed<'p, 'o, A> {
         match self {
-            Self::Complete => VolumeFeed::complete(volumes, options),
-            Self::Arriving(completion) => {
-                VolumeFeed::arriving(volumes, options).with_completion(completion)
-            }
+            #[cfg(feature = "write")]
             Self::ArrivingUpTo(members) => {
-                VolumeFeed::arriving(volumes, options).with_selection(VolumeSelection {
+                let selection = VolumeSelection {
                     volume: 0,
                     first_file: 0,
                     members,
-                })
+                };
+                let mut feed = VolumeFeed::complete(volumes, options).with_selection(selection);
+                feed.rules.stop_at_last = true;
+                feed.rules.needs_last = true;
+                feed
             }
+            #[cfg(any(unix, windows))]
             Self::Selected(selection) => {
                 VolumeFeed::complete(volumes, options).with_selection(selection)
             }
@@ -135,8 +125,10 @@ impl<'a> VolumeInput<'a> {
 
     pub(crate) fn names_volumes(&self) -> bool {
         match self {
-            Self::Arriving(_) | Self::ArrivingUpTo(_) => true,
-            Self::Complete | Self::Selected(_) => false,
+            #[cfg(feature = "write")]
+            Self::ArrivingUpTo(_) => true,
+            #[cfg(any(unix, windows))]
+            Self::Selected(_) => false,
             Self::Set(set) => set.is_set,
         }
     }
@@ -326,23 +318,10 @@ pub(crate) struct VolumeFeed<'p, 'o, A> {
     rules: FeedRules,
     ended: bool,
     options: crate::ArchiveReadOptions<'o>,
-    completion: Option<Box<VolumeCompletion<'p>>>,
-    completed: usize,
     selection: Option<VolumeSelection>,
 }
 
 impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
-    /// Volumes may still be arriving, so it is not advanced past one marked last.
-    pub(crate) fn arriving(
-        volumes: &'p mut Volumes<'p, A>,
-        options: crate::ArchiveReadOptions<'o>,
-    ) -> Self {
-        let mut feed = Self::complete(volumes, options);
-        feed.rules.stop_at_last = true;
-        feed.rules.needs_last = true;
-        feed
-    }
-
     pub(crate) fn complete(
         volumes: &'p mut Volumes<'p, A>,
         options: crate::ArchiveReadOptions<'o>,
@@ -354,15 +333,8 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
             rules: FeedRules::default(),
             ended: false,
             options,
-            completion: None,
-            completed: 0,
             selection: None,
         }
-    }
-
-    pub(crate) fn with_completion(mut self, completion: Option<Box<VolumeCompletion<'p>>>) -> Self {
-        self.completion = completion;
-        self
     }
 
     pub(crate) fn with_selection(mut self, selection: VolumeSelection) -> Self {
@@ -389,20 +361,6 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
     pub(crate) fn selection_finished(&self) -> bool {
         self.selection
             .is_some_and(|selection| selection.members == 0)
-    }
-
-    /// Split extraction may retain earlier sources until the member is checked.
-    pub(crate) fn finished_split(&mut self) {
-        self.finish_before(self.current_index());
-    }
-
-    fn finish_before(&mut self, index: usize) {
-        if let Some(completion) = &mut self.completion {
-            for finished in self.completed..index {
-                completion(finished);
-            }
-            self.completed = index;
-        }
     }
 
     pub(crate) fn options(&self) -> crate::ArchiveReadOptions<'o> {
@@ -471,7 +429,6 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
 
     /// The volume after one whose members are all done, unless it says it was the last.
     pub(crate) fn after(&mut self, end: VolumeEnd) -> crate::Result<Option<A>> {
-        self.finish_before(self.index);
         if self.selection_finished() || self.rules.alone {
             return Ok(None);
         }
@@ -591,6 +548,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
             volume.password_fits(password, &options)
         });
         let mut resume = None;
+        let read_ahead = volume.bound_read_ahead(selector.is_some() && !volume.solid());
         let files = volume.files();
         let count = files.len();
         for (index, &file) in files.iter().enumerate().skip(skip) {
@@ -701,7 +659,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     open,
                 );
                 let result = tell_selector(&mut selector, result);
-                finish_member(&mut None, options, member, solid, proof, result)?
+                finish_member(options, member, solid, proof, result)?
             };
             match resumed {
                 Some(Resume::Fresh) => {
@@ -715,8 +673,8 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
             }
         }
         F::end_volume(&mut session);
+        drop(read_ahead);
         if let Some(last) = resume {
-            feed.finished_split();
             (skip, goes_on) = passed_over(&last);
             volume = last;
             continue;
@@ -1190,6 +1148,10 @@ impl<W: FragmentWalk> FragmentWalk for &SharedWalk<'_, W> {
     }
 }
 
+#[cfg(all(test, feature = "write"))]
+#[path = "refused_volume_tests.rs"]
+mod refused_volume_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1539,7 +1501,10 @@ mod tests {
     fn rereading_a_volume_in_memory_stops_once_cancelled() {
         let source = ArchiveSource::Memory(Arc::from(vec![7; 3 << 20]));
         let token = crate::ReadCancellation::new();
-        let options = crate::ArchiveReadOptions::new().with_cancellation(&token);
+        let options = crate::ArchiveReadOptions {
+            cancellation: Some(&token),
+            ..Default::default()
+        };
         let mut read = 0;
         assert_eq!(
             reread(&source, 0..3 << 20, &options, |bytes| read += bytes.len()),

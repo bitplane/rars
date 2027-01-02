@@ -14,6 +14,8 @@ mod fixtures;
 #[cfg(feature = "write")]
 #[path = "support/golden.rs"]
 mod golden;
+#[path = "support/reading.rs"]
+mod reading;
 #[cfg(feature = "write")]
 #[path = "support/rewriting.rs"]
 mod rewriting;
@@ -60,7 +62,6 @@ mod legacy_large_members;
 mod legacy_large_volumes;
 mod legacy_name_encoding;
 mod legacy_name_fields;
-mod legacy_parallel_retention;
 mod legacy_recovery_record;
 mod legacy_streaming_volumes;
 mod legacy_volume_set_members;

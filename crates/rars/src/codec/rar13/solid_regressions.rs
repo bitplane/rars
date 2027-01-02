@@ -417,10 +417,11 @@ fn a_member_that_ends_in_a_stmode_match_leaves_the_next_one_readable() {
                 .add_bytes(vec![b'0' + index as u8], member.clone(), None, None)
                 .unwrap();
         }
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
         for (index, member) in members.iter().enumerate() {
-            let read = archive.read_member(&[b'0' + index as u8], None);
-            assert_eq!(read.unwrap().unwrap(), *member, "{format:?} member {index}");
+            let name = [b'0' + index as u8];
+            let read = archive.read(archive.get(&name).unwrap().unwrap());
+            assert_eq!(read.unwrap(), *member, "{format:?} member {index}");
         }
     }
 }

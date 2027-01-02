@@ -3,10 +3,11 @@
 use crate::family_writers::rar50::{
     write_archive_to_path, write_streaming_archive_to, ArchiveExtras,
 };
-use rars::rar50::{self, ArchiveEntry, WriterOptions};
+use rars::rar50::{ArchiveEntry, WriterOptions};
 use rars::{ArchiveVersion, Builder, EntrySource, FeatureSet, WriterResources};
 
 use crate::data;
+use crate::reading;
 use crate::scratch;
 use data::xorshift;
 
@@ -106,9 +107,9 @@ fn a_file_needs_no_mirror_of_the_archive() {
         let resources = || WriterResources::default().with_temp_dir(root.join("missing"));
         let archive = on_two_threads(|| to_path(&entries, options, &resources())).unwrap();
         assert!(archive.len() > 4 * 1024 * 1024);
-        rars::ArchiveReader::read(&archive)
+        rars::Archive::open(archive.clone())
             .unwrap()
-            .test(None)
+            .test()
             .unwrap();
 
         let error = on_two_threads(|| streamed(&entries, options, &resources())).unwrap_err();
@@ -168,12 +169,7 @@ fn a_damaged_copy_written_to_a_path_repairs_from_its_record() {
             damaged[at..at + 64]
                 .iter_mut()
                 .for_each(|byte| *byte ^= 0xff);
-            let read_options = match password {
-                Some(password) => rars::ArchiveReadOptions::with_password(password),
-                None => rars::ArchiveReadOptions::new(),
-            };
-            let repaired =
-                rar50::repair_inline_recovery_bytes_with_options(&damaged, read_options).unwrap();
+            let repaired = rars::repair_with_options(damaged, reading::password(password)).unwrap();
             assert!(repaired.report.data_repaired, "{case}");
             assert!(repaired.data == archive, "{case}: not repaired");
         }
@@ -200,9 +196,9 @@ fn a_builder_writing_to_a_path_reads_its_record_back() {
     let destination = root.join("protected.rar");
     on_two_threads(|| builder.write_to_path_with_resources(&destination, &resources(), None))
         .unwrap();
-    rars::ArchiveReader::read(&std::fs::read(&destination).unwrap())
+    rars::Archive::open(std::fs::read(&destination).unwrap())
         .unwrap()
-        .test(None)
+        .test()
         .unwrap();
 
     let error =

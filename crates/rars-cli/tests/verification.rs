@@ -148,26 +148,18 @@ fn encrypted_and_solid_split_verification_prints_each_logical_member_once() {
             .collect::<Vec<_>>();
         let options = password.map_or_else(Vec::new, |password| vec!["--password", password]);
         let result = succeeded(test(&paths, &options));
-        let archives = paths
-            .iter()
-            .map(|path| {
-                rars::ArchiveReader::read_path_with_options(
-                    path,
-                    rars::ArchiveReadOptions::with_optional_password(password.map(str::as_bytes)),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
+        let options = match password {
+            Some(password) => rars::ReadOptions::new().password(password.as_bytes()),
+            None => rars::ReadOptions::new(),
+        };
+        let archive = rars::Archive::open_with_options(paths.as_slice(), options).unwrap();
         let mut names = Vec::new();
-        rars::test_volumes_with_options_and_callback(
-            &archives,
-            rars::ArchiveReadOptions::with_optional_password(password.map(str::as_bytes)),
-            |meta| {
-                names.push(meta.name.clone());
-                Ok(())
-            },
-        )
-        .unwrap();
+        archive
+            .extract_to(|member: &rars::ArchiveMember| {
+                names.push(member.meta.name.clone());
+                Ok(rars::ExtractionDecision::Extract(Box::new(std::io::sink())))
+            })
+            .unwrap();
         let expected = names
             .iter()
             .map(|name| format!("OK {}\n", String::from_utf8_lossy(name)))

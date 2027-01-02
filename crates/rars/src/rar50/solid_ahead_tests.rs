@@ -1,3 +1,4 @@
+use super::tests::{extract_serially, extract_volumes};
 use super::*;
 use crate::ArchiveVersion;
 use std::cell::RefCell;
@@ -62,9 +63,11 @@ fn builder(members: &[(Vec<u8>, Vec<u8>)]) -> crate::Builder {
 }
 
 fn options(workers: usize) -> crate::ArchiveReadOptions<'static> {
-    crate::ArchiveReadOptions::new()
-        .with_rar50_decode_workers(workers)
-        .with_max_rar50_buffered_member_bytes(MEMBER_AHEAD_LIMIT)
+    crate::ArchiveReadOptions {
+        rar50_decode_workers: Some(workers),
+        rar50_buffered_decode_limit: Some(MEMBER_AHEAD_LIMIT),
+        ..Default::default()
+    }
 }
 
 const MEMBER_AHEAD_LIMIT: u64 = 1 << 20;
@@ -118,7 +121,7 @@ fn a_solid_chain_extracts_ahead_as_it_does_serially() {
     let members = members();
     let archive = Archive::parse_owned(builder(&members).to_bytes().unwrap()).unwrap();
     let (outputs, error, claimed) =
-        assert_ahead_matches_serial(|options, open| archive.extract_to(options, |meta| open(meta)));
+        assert_ahead_matches_serial(|options, open| extract_serially(&archive, options, open));
     assert_eq!(error, None);
     let files: Vec<_> = outputs
         .into_iter()
@@ -146,7 +149,7 @@ fn a_damaged_member_stops_a_chain_ahead_where_it_stops_serially() {
             damaged[at] ^= 0x10;
             let archive = Archive::parse_owned(damaged).unwrap();
             let (_, error, _) = assert_ahead_matches_serial(|options, open| {
-                archive.extract_to(options, |meta| open(meta))
+                extract_serially(&archive, options, open)
             });
             failed += usize::from(error.is_some());
         }
@@ -165,9 +168,8 @@ fn a_solid_chain_across_volumes_extracts_ahead_as_it_does_serially() {
         .map(|bytes| Archive::parse_owned(bytes).unwrap())
         .collect();
     assert!(volumes.len() > 3);
-    let (outputs, error, claimed) = assert_ahead_matches_serial(|options, open| {
-        extract_volumes_to(&volumes, options, |meta| open(meta))
-    });
+    let (outputs, error, claimed) =
+        assert_ahead_matches_serial(|options, open| extract_volumes(&volumes, options, open));
     assert_eq!(error, None);
     let files: Vec<_> = outputs
         .into_iter()
@@ -188,7 +190,7 @@ fn an_encrypted_solid_chain_extracts_ahead_as_it_does_serially() {
     let archive = Archive::parse_owned(bytes).unwrap();
     let (outputs, error, claimed) = assert_ahead_matches_serial(|mut options, open| {
         options.password = Some(b"ahead");
-        archive.extract_to(options, |meta| open(meta))
+        extract_serially(&archive, options, open)
     });
     assert_eq!(error, None);
     let files: Vec<_> = outputs

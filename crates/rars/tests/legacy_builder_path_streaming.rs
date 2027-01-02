@@ -4,7 +4,8 @@
 //! the crate (`rar15_40/write/builder_path_tests.rs`), where the test can
 //! lower the size members stream above.
 
-use rars::{ArchiveReader, ArchiveVersion, Builder, EntrySource};
+use crate::reading;
+use rars::{Archive, ArchiveVersion, Builder, EntrySource};
 
 use crate::scratch;
 
@@ -32,14 +33,12 @@ fn write_to_path_round_trips_encrypted_and_solid_legacy_archives() {
         }
         let path = dir.join(format!("{index}.rar"));
         builder.write_to_path(&path, None).unwrap();
-        let archive = ArchiveReader::read_path_with_options(
-            &path,
-            rars::ArchiveReadOptions::with_password(b"secret"),
-        )
-        .unwrap();
+        let archive =
+            Archive::open_with_options(&path, rars::ReadOptions::new().password(b"secret"))
+                .unwrap();
         for name in [b"first".as_slice(), b"second"] {
             assert_eq!(
-                archive.read_member(name, Some(b"secret")).unwrap().unwrap(),
+                reading::read(&archive, name).unwrap().unwrap(),
                 payload,
                 "header_encryption={header_encryption} solid={solid}"
             );

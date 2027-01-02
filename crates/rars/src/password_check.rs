@@ -2,7 +2,7 @@ use crate::detect::{find_archive_start, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};
 use crate::key_cache::KeyCache;
 use crate::version::ArchiveFamily;
-use crate::{rar15_40, rar50, ArchiveReadOptions, ArchiveReader, ParsedFile};
+use crate::{rar15_40, rar50, ArchiveReadOptions, ArchiveReader, Input, ParsedFile, ReadOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +16,8 @@ pub enum PasswordVerdict {
     Undetermined,
 }
 
-/// Read once, so candidates are checked in memory and the winner's open reuses their RAR 5 keys.
+/// Read once, so candidates are checked in memory. An archive opened with a clone of the options
+/// reuses their keys.
 pub struct PasswordProbe {
     source: Source,
     evidence: Evidence,
@@ -49,10 +50,12 @@ impl PasswordProbe {
     /// With `allow_truncated`, a volume cut short goes by the member headers it holds.
     pub fn read_path(
         path: impl AsRef<Path>,
-        options: ArchiveReadOptions<'_>,
+        options: &ReadOptions<'_>,
         allow_truncated: bool,
     ) -> Result<Self> {
         let path = path.as_ref();
+        let key_cache = options.key_cache();
+        let options = options.as_read();
         let (mut file, len, signature) = crate::open_archive_path(path, &options)?;
         let available = (len - signature.offset as u64).min(HEADER_PREFIX_LEN as u64) as usize;
         let prefix = crate::io_util::read_exact_at(&mut file, signature.offset, available)?;
@@ -62,6 +65,7 @@ impl PasswordProbe {
             prefix,
             signature.offset,
             options,
+            key_cache,
             allow_truncated,
         )
     }
@@ -69,9 +73,11 @@ impl PasswordProbe {
     /// As [`read_path`](Self::read_path), from a volume's bytes.
     pub fn read_owned(
         input: Vec<u8>,
-        options: ArchiveReadOptions<'_>,
+        options: &ReadOptions<'_>,
         allow_truncated: bool,
     ) -> Result<Self> {
+        let key_cache = options.key_cache();
+        let options = options.as_read();
         options.check_cancelled()?;
         let signature =
             find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
@@ -83,6 +89,7 @@ impl PasswordProbe {
             prefix,
             signature.offset,
             options,
+            key_cache,
             allow_truncated,
         )
     }
@@ -93,6 +100,7 @@ impl PasswordProbe {
         prefix: Vec<u8>,
         sfx_offset: usize,
         options: ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
         allow_truncated: bool,
     ) -> Result<Self> {
         let header_evidence = match family {
@@ -116,7 +124,7 @@ impl PasswordProbe {
             source,
             evidence: Evidence::Unencrypted,
             archive: None,
-            key_cache: Arc::default(),
+            key_cache,
             allow_truncated,
         };
         match header_evidence {
@@ -147,11 +155,8 @@ impl PasswordProbe {
         )
     }
 
-    pub fn check(
-        &self,
-        password: &[u8],
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<PasswordVerdict> {
+    pub fn check(&self, password: &[u8], options: &ReadOptions<'_>) -> Result<PasswordVerdict> {
+        let options = options.as_read();
         options.check_cancelled()?;
         let correct = match &self.evidence {
             Evidence::Unencrypted | Evidence::Undetermined => {
@@ -192,27 +197,23 @@ impl PasswordProbe {
         })
     }
 
-    /// Opens the volume with `password`, reusing the keys checking derived; None for one
+    /// Reads the volume with `password`, reusing the keys checking derived; None for one
     /// cut short, where that is allowed.
-    pub fn open(
-        &self,
-        password: &[u8],
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<Option<ParsedFile>> {
+    pub fn open(&self, password: &[u8], options: &ReadOptions<'_>) -> Result<Option<Input>> {
         let archive = self.parse(ArchiveReadOptions {
             password: Some(password),
-            ..options
+            ..options.as_read()
         });
         match archive {
             Err(error) if self.allow_truncated && is_cut_short(&error) => Ok(None),
-            archive => archive.map(Some),
+            archive => archive.map(|archive| Some(Input::opened(archive))),
         }
     }
 
     /// None when the headers are encrypted, since it was read without a password, or when the
     /// volume is cut short.
-    pub fn into_archive(self) -> Option<ParsedFile> {
-        self.archive
+    pub fn into_input(self) -> Option<Input> {
+        self.archive.map(Input::opened)
     }
 
     fn parse(&self, options: ArchiveReadOptions<'_>) -> Result<ParsedFile> {
@@ -228,7 +229,7 @@ impl PasswordProbe {
 
 /// Whether `password` fits any encrypted member of `archives`, going by the
 /// check values RAR 5 members carry. Wrong only when it can fit none of them.
-pub fn fits_any_member<'f>(
+pub(crate) fn fits_any_member<'f>(
     archives: impl IntoIterator<Item = &'f ParsedFile>,
     password: &[u8],
     options: ArchiveReadOptions<'_>,

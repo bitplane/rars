@@ -353,7 +353,10 @@ mod native {
         let cancellation = options
             .cancellation
             .map_or_else(ReadCancellation::new, ReadCancellation::child);
-        let options = options.with_cancellation(&cancellation);
+        let options = ArchiveReadOptions {
+            cancellation: Some(&cancellation),
+            ..options
+        };
         let progress = progress.map(|callback| Progress {
             callback,
             cancellation: &cancellation,

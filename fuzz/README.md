@@ -41,7 +41,7 @@ RAM-backed `/tmp`. After a rars version or dependency change, refresh
   do. A file cut through a member parses up to the cut, and a solid member after
   a failed one decodes from the state the failed one left.
 - `salvage_volumes`: the same for one to three volumes taken from the input,
-  after `drop_incomplete_members`. The input layout is in the target's header.
+  without the members that a missing volume cuts. The input layout is in the target's header.
 
 `salvage_seeds.py` writes seed corpora for the two salvage targets with a rars
 binary, and `salvage.dict` is a dictionary for them:

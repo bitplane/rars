@@ -1,11 +1,9 @@
 #![cfg(all(feature = "write", feature = "recovery"))]
 
-use crate::rewriting::Rewriting;
+use crate::rewriting::kept_settings;
 use crate::scratch;
-use rars::rar50::{Archive, Block};
-use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, RewriteMode, WriterResources,
-};
+use rars::rar50::{self, Block};
+use rars::{Archive, ArchiveVersion, Builder, ReadOptions, RewriteMode, WriterResources};
 
 const SKIP_IF_UNKNOWN: u64 = 0x0004;
 const CHILD: u64 = 0x0020;
@@ -28,7 +26,7 @@ fn builder(version: ArchiveVersion, encrypted: bool) -> Builder {
 }
 
 fn skip_flags(bytes: &[u8]) -> Vec<(String, bool)> {
-    let archive = Archive::parse_with_password(bytes, Some(PASSWORD)).unwrap();
+    let archive = rar50::Archive::parse_with_password(bytes, Some(PASSWORD)).unwrap();
     let main = ("main".into(), archive.main.block.flags);
     let blocks = archive.blocks.iter().map(|block| match block {
         Block::File(file) | Block::Service(file) => (
@@ -107,7 +105,7 @@ fn a_rewrite_marks_the_records_of_an_archive_written_without_the_flag() {
         .quick_open(true)
         .to_bytes()
         .unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
+    let archive = rar50::Archive::parse(&bytes).unwrap();
     let services = archive
         .services()
         .filter(|service| matches!(&service.name[..], b"QO" | b"RR"))
@@ -122,8 +120,8 @@ fn a_rewrite_marks_the_records_of_an_archive_written_without_the_flag() {
         .collect();
     assert_eq!(flagged, ["main", "RARS"]);
 
-    let source = ArchiveReader::read_owned(bytes).unwrap();
-    let mut rewrite = source.kept_settings(None).unwrap();
+    let source = Archive::open(bytes).unwrap();
+    let mut rewrite = kept_settings(&source).unwrap();
     rewrite
         .add_bytes(b"file".to_vec(), vec![42; 9000], None, None)
         .unwrap();
@@ -144,7 +142,7 @@ fn commented(version: ArchiveVersion, encrypted: bool) -> Builder {
 }
 
 fn child_flags(bytes: &[u8]) -> Vec<(String, bool)> {
-    let archive = Archive::parse_with_password(bytes, Some(PASSWORD)).unwrap();
+    let archive = rar50::Archive::parse_with_password(bytes, Some(PASSWORD)).unwrap();
     let mut owner = "archive".to_string();
     let mut found = Vec::new();
     for block in &archive.blocks {
@@ -168,10 +166,10 @@ fn child_flags(bytes: &[u8]) -> Vec<(String, bool)> {
 }
 
 fn rewritten(bytes: Vec<u8>) -> Vec<u8> {
-    let options = ArchiveReadOptions::with_password(PASSWORD);
-    let source = ArchiveReader::read_owned_with_options(bytes, options).unwrap();
-    assert_eq!(source.rewrite_issues(), [""; 0]);
-    let rewrite = source.rewrite(Some(PASSWORD), RewriteMode::Keep).unwrap();
+    let options = ReadOptions::new().password(PASSWORD);
+    let source = Archive::open_with_options(bytes, options).unwrap();
+    assert_eq!(source.rewrite_preservation_issues(), [""; 0]);
+    let rewrite = source.rewrite(RewriteMode::Keep).unwrap();
     // Nothing may be staged, so every file is copied.
     rewrite.max_staged_bytes(Some(0)).to_bytes().unwrap()
 }
@@ -181,15 +179,17 @@ fn assert_comments(bytes: &[u8], case: &str) {
     let owners = owners.map(|(owner, flagged)| (owner.to_string(), flagged));
     assert_eq!(child_flags(bytes), owners, "{case}");
 
-    let options = ArchiveReadOptions::with_password(PASSWORD);
-    let archive = ArchiveReader::read_owned_with_options(bytes.to_vec(), options).unwrap();
+    let options = ReadOptions::new().password(PASSWORD);
+    let archive = Archive::open_with_options(bytes.to_vec(), options).unwrap();
     assert_eq!(
-        archive.comment(Some(PASSWORD)).unwrap().as_deref(),
+        archive.comment().unwrap().as_deref(),
         Some(&b"note"[..]),
         "{case}"
     );
+    let members = archive.members().unwrap().iter();
+    let comments = members.map(|member| archive.member_comment(member).unwrap());
     assert_eq!(
-        archive.member_comments(Some(PASSWORD)).unwrap(),
+        comments.collect::<Vec<_>>(),
         [Some(b"file".to_vec()), None, Some(b"remark".to_vec())],
         "{case}"
     );
@@ -216,7 +216,7 @@ fn file_comments_are_tied_to_their_file_and_the_archive_comment_is_not() {
 #[test]
 fn a_rewrite_ties_the_comments_of_an_archive_written_without_the_flag() {
     let mut bytes = commented(ArchiveVersion::Rar50, false).to_bytes().unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
+    let archive = rar50::Archive::parse(&bytes).unwrap();
     let headers: Vec<_> = archive
         .services()
         .filter(|service| service.block.flags & CHILD != 0)

@@ -1,14 +1,17 @@
 #![cfg(feature = "write")]
 
-use crate::rewriting::Rewriting;
+use crate::reading;
+use crate::rewriting::kept_settings;
 use crate::volume_size;
-use rars::rar50::{Archive, Block};
-use rars::{ArchiveReader, ArchiveVersion, Builder};
+use rars::rar50::{self, Block};
+#[cfg(feature = "encryption")]
+use rars::ReadOptions;
+use rars::{Archive, ArchiveVersion, Builder};
 
 const PRODUCER: &[u8] =
     concat!("rars/", env!("CARGO_PKG_VERSION"), "\nmarker-schema=1\n").as_bytes();
 
-fn assert_marker(archive: &Archive) {
+fn assert_marker(archive: &rar50::Archive) {
     assert!(
         matches!(&archive.blocks[0], Block::Service(marker) if marker.name == b"RARS"),
         "producer must precede files and user comments"
@@ -18,7 +21,7 @@ fn assert_marker(archive: &Archive) {
 
 /// Later volumes start with their split member, as RAR writes them, and carry
 /// the producer after their files.
-fn assert_volume_marker(archive: &Archive, index: usize) {
+fn assert_volume_marker(archive: &rar50::Archive, index: usize) {
     if index == 0 {
         return assert_marker(archive);
     }
@@ -34,7 +37,7 @@ fn assert_volume_marker(archive: &Archive, index: usize) {
     check_marker(archive, at);
 }
 
-fn check_marker(archive: &Archive, at: usize) {
+fn check_marker(archive: &rar50::Archive, at: usize) {
     let Block::Service(marker) = &archive.blocks[at] else {
         unreachable!("checked by the caller");
     };
@@ -62,15 +65,12 @@ fn producer_is_not_a_member_or_a_user_comment_including_empty_archives() {
                         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
                         .unwrap();
                 }
-                let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+                let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
                 assert_marker(archive.as_rar50().unwrap());
-                assert_eq!(archive.members().count(), usize::from(!empty));
-                assert_eq!(
-                    archive.comment(None).unwrap(),
-                    Some(b"user comment".to_vec())
-                );
-                archive.test(None).unwrap();
-                assert!(archive.rewrite_issues().is_empty());
+                assert_eq!(archive.members().unwrap().len(), usize::from(!empty));
+                assert_eq!(archive.comment().unwrap(), Some(b"user comment".to_vec()));
+                archive.test().unwrap();
+                assert!(archive.rewrite_preservation_issues().is_empty());
             }
         }
     }
@@ -89,7 +89,7 @@ fn every_volume_has_an_independent_producer_record() {
         .unwrap();
         assert!(volumes.len() > 1);
         for (index, volume) in volumes.iter().enumerate() {
-            assert_volume_marker(&Archive::parse(volume).unwrap(), index);
+            assert_volume_marker(&rar50::Archive::parse(volume).unwrap(), index);
         }
     }
 }
@@ -110,11 +110,10 @@ fn encrypted_headers_keep_producer_payload_public_and_rewritable() {
         assert!(!bytes
             .windows(b"private-name".len())
             .any(|part| part == b"private-name"));
-        let archive = Archive::parse_with_password(&bytes, Some(b"secret")).unwrap();
-        assert_marker(&archive);
-        assert!(rars::ParsedFile::Rar50Plus(archive)
-            .kept_settings(Some(b"secret"))
-            .is_ok());
+        let archive =
+            Archive::open_with_options(bytes, ReadOptions::new().password(b"secret")).unwrap();
+        assert_marker(archive.as_rar50().unwrap());
+        assert!(kept_settings(&archive).is_ok());
         for (index, volume) in volume_size::sized_for_payload(16, |size| {
             builder.clone().volume_size(Some(size)).build_volumes(None)
         })
@@ -123,7 +122,7 @@ fn encrypted_headers_keep_producer_payload_public_and_rewritable() {
         .enumerate()
         {
             assert_volume_marker(
-                &Archive::parse_with_password(volume, Some(b"secret")).unwrap(),
+                &rar50::Archive::parse_with_password(volume, Some(b"secret")).unwrap(),
                 index,
             );
         }
@@ -133,7 +132,7 @@ fn encrypted_headers_keep_producer_payload_public_and_rewritable() {
 // Replace only the version/schema bytes, updating both CRCs as a different
 // producer version would. The fixture uses one-byte sizes and stored data.
 fn replace_marker(mut bytes: Vec<u8>, mutate: impl FnOnce(&mut [u8])) -> Vec<u8> {
-    let archive = Archive::parse(&bytes).unwrap();
+    let archive = rar50::Archive::parse(&bytes).unwrap();
     let marker = archive.services().find(|s| s.name == b"RARS").unwrap();
     let range = marker.block.data_range.clone();
     mutate(&mut bytes[range.clone()]);
@@ -161,15 +160,16 @@ fn rewrite_replaces_old_producer_and_rejects_unknown_or_damaged_records() {
             }
         }
     });
-    let source = ArchiveReader::read_owned(old).unwrap();
-    let mut rewrite = source.kept_settings(None).unwrap();
+    let source = Archive::open(old).unwrap();
+    let mut rewrite = kept_settings(&source).unwrap();
     rewrite
         .add_bytes(b"new".to_vec(), b"new data".to_vec(), None, None)
         .unwrap();
-    let rewritten = ArchiveReader::read_owned(rewrite.to_bytes().unwrap()).unwrap();
+    let mut duplicate = rewrite.to_bytes().unwrap();
+    let rewritten = Archive::open(duplicate.clone()).unwrap();
     assert_marker(rewritten.as_rar50().unwrap());
     assert_eq!(
-        rewritten.read_member(b"new", None).unwrap().unwrap(),
+        reading::read(&rewritten, b"new").unwrap().unwrap(),
         b"new data"
     );
 
@@ -177,23 +177,20 @@ fn rewrite_replaces_old_producer_and_rejects_unknown_or_damaged_records() {
         let end = data.len();
         data[end - 2] = b'2';
     });
-    assert!(ArchiveReader::read_owned(unknown)
-        .unwrap()
-        .kept_settings(None)
-        .is_err());
+    assert!(kept_settings(&Archive::open(unknown).unwrap()).is_err());
     let mut damaged = bytes;
-    let archive = Archive::parse(&damaged).unwrap();
+    let archive = rar50::Archive::parse(&damaged).unwrap();
     let offset = archive.services().next().unwrap().block.data_range.start;
     damaged[offset] ^= 1;
-    assert!(ArchiveReader::read_owned(damaged)
-        .unwrap()
-        .kept_settings(None)
-        .is_err());
+    assert!(kept_settings(&Archive::open(damaged).unwrap()).is_err());
 
-    let mut duplicate = rewritten.clone();
-    let rars::ParsedFile::Rar50Plus(raw) = &mut duplicate else {
-        unreachable!()
+    let Block::Service(marker) = &rewritten.as_rar50().unwrap().blocks[0] else {
+        unreachable!("checked above");
     };
-    raw.blocks.insert(0, raw.blocks[0].clone());
-    assert!(duplicate.kept_settings(None).is_err());
+    let start = marker.block.offset;
+    duplicate.splice(
+        start..start,
+        duplicate[start..marker.block.data_range.end].to_vec(),
+    );
+    assert!(kept_settings(&Archive::open(duplicate).unwrap()).is_err());
 }

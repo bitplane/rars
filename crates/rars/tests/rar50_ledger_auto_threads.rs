@@ -9,7 +9,7 @@ use crate::scratch;
 
 use crate::family_writers::rar50::ArchiveExtras;
 use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
-use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+use rars::{Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 
 const MIB: usize = 1024 * 1024;
 
@@ -66,7 +66,7 @@ fn filtered_runs_under_a_ledger_write_alike_at_any_thread_count() {
         })
         .collect();
     let expected = write(&entries, 1);
-    ArchiveReader::read(&expected).unwrap().test(None).unwrap();
+    Archive::open(expected.clone()).unwrap().test().unwrap();
     for threads in [2, 8] {
         assert!(
             write(&entries, threads) == expected,

@@ -3,6 +3,7 @@
 use crate::family_writers::rar50::{
     write_archive_to_path, write_streaming_archive_to, ArchiveExtras,
 };
+use crate::reading;
 use crate::scratch;
 use rars::atomic64::AtomicU64;
 use rars::rar50::{self, ArchiveEntry, WriterOptions};
@@ -95,9 +96,9 @@ fn written_when_the_last_is_opened(options: WriterOptions, to_path: bool) -> (Ve
     #[cfg(not(feature = "parallel"))]
     let written_archive = write();
     let archive = written_archive.unwrap();
-    rars::ArchiveReader::read(&archive)
+    rars::Archive::open(archive.clone())
         .unwrap()
-        .test(None)
+        .test()
         .unwrap();
     let at_last_open = *at_last_open.get().unwrap();
     (archive, at_last_open)
@@ -210,13 +211,12 @@ fn file_and_stream_outputs_extract_the_same_with_every_layout_feature() {
                         assert!(to_path == streamed, "{case}: outputs differ");
                     }
                     for archive in [&to_path, &streamed] {
-                        let read_options = match password {
-                            Some(password) => rars::ArchiveReadOptions::with_password(password),
-                            None => rars::ArchiveReadOptions::new(),
-                        };
-                        let reader =
-                            rars::ArchiveReader::read_with_options(archive, read_options).unwrap();
-                        reader.test(password).unwrap();
+                        let reader = rars::Archive::open_with_options(
+                            archive.to_vec(),
+                            reading::password(password),
+                        )
+                        .unwrap();
+                        reader.test().unwrap();
                         if header_encryption && quick_open {
                             // Behind encrypted headers UnRAR reads headers
                             // from the quick-open record only when a file
@@ -231,10 +231,7 @@ fn file_and_stream_outputs_extract_the_same_with_every_layout_feature() {
                         for (index, bytes) in data.iter().enumerate() {
                             let name = format!("member{index}.bin");
                             assert_eq!(
-                                reader
-                                    .read_member(name.as_bytes(), password)
-                                    .unwrap()
-                                    .as_ref(),
+                                reading::read(&reader, name.as_bytes()).unwrap().as_ref(),
                                 Some(bytes),
                                 "{case}: {name}"
                             );
@@ -277,9 +274,9 @@ fn with_quick_open_comments_services_and_empty_archives_match_a_stream_output() 
                 entries.len(),
                 comment.is_some()
             );
-            rars::ArchiveReader::read(&to_path)
+            rars::Archive::open(to_path.clone())
                 .unwrap()
-                .test(None)
+                .test()
                 .unwrap();
         }
     }

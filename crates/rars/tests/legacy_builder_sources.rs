@@ -1,7 +1,8 @@
 #![cfg(feature = "write")]
 
+use crate::reading;
 use rars::{
-    ArchiveReader, ArchiveVersion, Builder, EntrySource, ErrorKind, WriteOperation, WriteProgress,
+    Archive, ArchiveVersion, Builder, EntrySource, ErrorKind, WriteOperation, WriteProgress,
     WriteProgressEvent, WriterResources,
 };
 use std::io::Cursor;
@@ -47,16 +48,13 @@ fn source_and_inline_members_have_identical_legacy_output() {
                 .unwrap();
             assert_eq!(streamed, expected);
             assert_eq!(actual, expected, "{format:?} store={store} solid={solid}");
-            let archive = ArchiveReader::read_owned(actual).unwrap();
+            let archive = Archive::open(actual).unwrap();
+            assert_eq!(reading::read(&archive, b"first").unwrap().unwrap(), payload);
             assert_eq!(
-                archive.read_member(b"first", None).unwrap().unwrap(),
-                payload
-            );
-            assert_eq!(
-                archive.read_member(b"second", None).unwrap().unwrap(),
+                reading::read(&archive, b"second").unwrap().unwrap(),
                 b"second input"
             );
-            assert_eq!(archive.read_member(b"empty", None).unwrap().unwrap(), b"");
+            assert_eq!(reading::read(&archive, b"empty").unwrap().unwrap(), b"");
         }
     }
 }
@@ -322,9 +320,9 @@ fn legacy_builder_emits_before_opening_later_sources() {
                 Some(&(bytes.len() as u64, Some(bytes.len() as u64), true))
             );
             assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
-            let archive = ArchiveReader::read_owned(bytes).unwrap();
+            let archive = Archive::open(bytes).unwrap();
             assert_eq!(
-                archive.read_member(b"second", None).unwrap().unwrap(),
+                reading::read(&archive, b"second").unwrap().unwrap(),
                 b"second"
             );
         }
@@ -408,15 +406,9 @@ fn ordinary_legacy_sources_keep_parallel_preparation() {
                 )
                 .unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         for value in 0..2u8 {
-            assert_eq!(
-                archive
-                    .read_member_at(value as usize, None)
-                    .unwrap()
-                    .unwrap(),
-                [value]
-            );
+            assert_eq!(reading::read_at(&archive, value as usize).unwrap(), [value]);
         }
     });
 }

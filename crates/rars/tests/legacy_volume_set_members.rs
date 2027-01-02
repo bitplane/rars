@@ -4,8 +4,9 @@ use crate::sinks;
 use sinks::Capture;
 
 use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry, WriterOptions};
-use rars::rar15_40::{extract_volumes_to, Archive, CollectedVolumes, EntrySource, MemberCoding};
-use rars::{ArchiveReadOptions, ArchiveVersion, FeatureSet, WriterResources};
+use crate::reading;
+use rars::rar15_40::{self, CollectedVolumes, EntrySource, MemberCoding};
+use rars::{Archive, ArchiveVersion, FeatureSet, WriterResources};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -67,26 +68,21 @@ struct Extracted {
 }
 
 fn extract(volumes: &[Vec<u8>], password: Option<&[u8]>) -> Vec<Extracted> {
-    let archives: Vec<_> = volumes
-        .iter()
-        .map(|volume| Archive::parse_with_password(volume, password).unwrap())
-        .collect();
-    extract_archives(&archives, password).unwrap()
+    let archive = Archive::open_with_options(volumes, reading::password(password)).unwrap();
+    extract_archive(&archive, password).unwrap()
 }
 
-fn extract_archives(archives: &[Archive], password: Option<&[u8]>) -> rars::Result<Vec<Extracted>> {
-    let options = match password {
-        Some(password) => ArchiveReadOptions::with_password(password),
-        None => ArchiveReadOptions::default(),
-    };
+fn extract_archive(archive: &Archive, password: Option<&[u8]>) -> rars::Result<Vec<Extracted>> {
     let found = RefCell::new(Vec::new());
-    extract_volumes_to(archives, options, |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        found
-            .borrow_mut()
-            .push((meta.name.clone(), meta.is_directory, Rc::clone(&data)));
-        Ok(Box::new(Capture(data)))
-    })?;
+    archive
+        .with(|_| reading::password(password))
+        .extract_to(reading::writers(|meta| {
+            let data = Rc::new(RefCell::new(Vec::new()));
+            found
+                .borrow_mut()
+                .push((meta.name.clone(), meta.is_directory, Rc::clone(&data)));
+            Ok(Box::new(Capture(data)))
+        }))?;
     Ok(found
         .into_inner()
         .into_iter()
@@ -252,7 +248,7 @@ fn old_volumes_end_mid_member_so_readers_move_on() {
             let (last, rest) = volumes.split_last().unwrap();
             for volume in rest {
                 assert!(volume.len() <= volume_size);
-                let archive = Archive::parse(volume).unwrap();
+                let archive = rar15_40::Archive::parse(volume).unwrap();
                 let tail = archive.files().last().unwrap();
                 assert!(
                     tail.is_split_after(),
@@ -390,14 +386,18 @@ fn a_split_member_keeps_its_flags_and_needs_its_password() {
 
                 if protection == Protection::Headers {
                     assert!(
-                        matches!(Archive::parse(&volumes[0]), Err(rars::Error::NeedPassword)),
+                        matches!(
+                            rar15_40::Archive::parse(&volumes[0]),
+                            Err(rars::Error::NeedPassword)
+                        ),
                         "{case}"
                     );
                 }
                 let archives: Vec<_> = volumes
                     .iter()
-                    .map(|volume| Archive::parse_with_password(volume, password).unwrap())
+                    .map(|volume| rar15_40::Archive::parse_with_password(volume, password).unwrap())
                     .collect();
+                let set = Archive::open_with_options(volumes, reading::password(password)).unwrap();
                 assert!(archives[0].main.is_volume(), "{case}");
                 assert!(archives[0].main.is_first_volume(), "{case}");
                 assert_eq!(
@@ -415,13 +415,8 @@ fn a_split_member_keeps_its_flags_and_needs_its_password() {
                 assert_eq!(first.is_encrypted(), password.is_some(), "{case}");
 
                 if protection == Protection::Password {
-                    assert!(
-                        matches!(
-                            extract_archives(&archives, None),
-                            Err(rars::Error::NeedPassword)
-                        ),
-                        "{case}"
-                    );
+                    let error = extract_archive(&set, None).unwrap_err();
+                    assert_eq!(error.root_cause(), &rars::Error::NeedPassword, "{case}");
                     if target != ArchiveVersion::Rar15 && target != ArchiveVersion::Rar20 {
                         // Every volume repeats the member's salt.
                         assert!(first.salt.is_some(), "{case}");
@@ -437,17 +432,14 @@ fn a_split_member_keeps_its_flags_and_needs_its_password() {
                     }
                 }
                 if password.is_some() {
-                    assert!(
-                        matches!(
-                            extract_archives(&archives, Some(b"wrong")),
-                            Err(rars::Error::AtEntry { source, .. })
-                                if *source == rars::Error::WrongPasswordOrCorruptData
-                        ),
-                        "{case}"
-                    );
+                    let error = extract_archive(&set, Some(b"wrong")).unwrap_err();
+                    let wrong = &rars::Error::WrongPasswordOrCorruptData;
+                    assert_eq!(error.root_cause(), wrong, "{case}");
+                    let name = error.entry_context().map(|(name, _)| name);
+                    assert_eq!(name, Some(&b"split.bin"[..]), "{case}");
                 }
                 assert_eq!(
-                    extract_archives(&archives, password).unwrap(),
+                    extract_archive(&set, password).unwrap(),
                     expected(&[("split.bin", Some(data.clone()))]),
                     "{case}"
                 );

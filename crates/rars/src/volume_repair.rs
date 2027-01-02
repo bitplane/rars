@@ -180,11 +180,14 @@ impl VolumeRepair {
     /// A RAR 5 volume is damaged when it does not match the size and checksum
     /// in the recovery volumes. A RAR 3 one is when it cannot be read as a
     /// volume, or does not match the CRC its end block may carry; a recovery
-    /// volume no missing or damaged volume needs checks the rest, as
-    /// [`crate::rar15_40::repair_rev3_volumes_to`] says.
+    /// volume no missing or damaged volume needs checks the rest: one alone
+    /// shows that something is wrong, two also find the damaged volume. A
+    /// rebuilt RAR 3 volume with encrypted headers keeps the zeros that pad it
+    /// to the length of a recovery volume.
     ///
     /// Fails before the first write when more volumes are missing or damaged
-    /// than can be rebuilt. The error is [`Error::DamagedRecoveryVolumes`] when
+    /// than can be rebuilt, or when RAR 3 volumes do not match the recovery
+    /// volumes and it is not clear which is wrong. The error is [`Error::DamagedRecoveryVolumes`] when
     /// recovery volumes were left out.
     pub fn repair_to<F>(&self, mut write: F) -> Result<()>
     where

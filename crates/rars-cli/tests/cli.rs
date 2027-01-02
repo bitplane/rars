@@ -277,12 +277,13 @@ fn salvage_fixture(
             .unwrap();
     }
     builder.write_to_path(path, None).unwrap();
-    let ranges = match rars::ArchiveReader::read_path(path).unwrap() {
-        rars::ParsedFile::Rar15To40(archive) => archive
+    let archive = rars::Archive::open(fs::read(path).unwrap()).unwrap();
+    let ranges = match (archive.as_rar15_40(), archive.as_rar50()) {
+        (Some(archive), _) => archive
             .files()
             .map(|file| file.packed_range.clone())
             .collect(),
-        rars::ParsedFile::Rar50Plus(archive) => archive
+        (_, Some(archive)) => archive
             .files()
             .map(|file| file.block.data_range.clone())
             .collect(),
@@ -371,12 +372,13 @@ fn keep_broken_fixture(
             .unwrap();
     }
     builder.write_to_path(path, None).unwrap();
-    let ranges = match rars::ArchiveReader::read_path(path).unwrap() {
-        rars::ParsedFile::Rar15To40(archive) => archive
+    let archive = rars::Archive::open(fs::read(path).unwrap()).unwrap();
+    let ranges = match (archive.as_rar15_40(), archive.as_rar50()) {
+        (Some(archive), _) => archive
             .files()
             .map(|file| file.packed_range.clone())
             .collect(),
-        rars::ParsedFile::Rar50Plus(archive) => archive
+        (_, Some(archive)) => archive
             .files()
             .map(|file| file.block.data_range.clone())
             .collect(),
@@ -672,9 +674,8 @@ fn rar50_file_fields(header: &[u8]) -> Rar50FileFields {
 /// Rewrites the header of RAR 5 member `index` with `edit`, which gets the
 /// header after its size field, and reseals it.
 fn edit_rar50_header(path: &Path, index: usize, edit: impl FnOnce(&mut Vec<u8>)) {
-    let rars::ParsedFile::Rar50Plus(archive) = rars::ArchiveReader::read_path(path).unwrap() else {
-        unreachable!("a RAR 5 archive");
-    };
+    let archive = rars::Archive::open(fs::read(path).unwrap()).unwrap();
+    let archive = archive.as_rar50().expect("a RAR 5 archive");
     let offset = archive.files().nth(index).unwrap().block.offset;
     let bytes = fs::read(path).unwrap();
     let mut at = offset + 4;
@@ -692,14 +693,15 @@ fn edit_rar50_header(path: &Path, index: usize, edit: impl FnOnce(&mut Vec<u8>))
 }
 
 fn forget_declared_size(path: &Path) {
-    let offset = match rars::ArchiveReader::read_path(path).unwrap() {
-        rars::ParsedFile::Rar50Plus(_) => {
+    let archive = rars::Archive::open(fs::read(path).unwrap()).unwrap();
+    let offset = match (archive.as_rar15_40(), archive.as_rar50()) {
+        (_, Some(_)) => {
             return edit_rar50_header(path, 0, |header| {
                 let file_flags = rar50_file_fields(header).unpacked_size.start - 1;
                 header[file_flags] |= 0x08;
             });
         }
-        rars::ParsedFile::Rar15To40(archive) => archive.files().next().unwrap().block.offset,
+        (Some(archive), _) => archive.files().next().unwrap().block.offset,
         _ => unreachable!("only RAR 2.9 and 5 are written here"),
     };
     // Both size words are all ones, and the high ones take eight bytes more.
@@ -713,8 +715,9 @@ fn forget_declared_size(path: &Path) {
 
 /// Raises member `index`'s declared size by `delta`, in either family.
 fn raise_declared_size(path: &Path, index: usize, delta: u64) {
-    match rars::ArchiveReader::read_path(path).unwrap() {
-        rars::ParsedFile::Rar50Plus(_) => edit_rar50_header(path, index, |header| {
+    let archive = rars::Archive::open(fs::read(path).unwrap()).unwrap();
+    match (archive.as_rar15_40(), archive.as_rar50()) {
+        (_, Some(_)) => edit_rar50_header(path, index, |header| {
             let fields = rar50_file_fields(header);
             let mut at = fields.unpacked_size.start;
             let size = read_rar50_vint(header, &mut at);
@@ -801,19 +804,18 @@ fn test_fails_on_a_damaged_archive_comment() {
         let output = rars().arg("test").arg(&path).output().unwrap();
         assert!(output.status.success(), "{version:?}: {}", stderr(&output));
 
-        let comment_data = match rars::ArchiveReader::read_path(&path).unwrap() {
-            rars::ParsedFile::Rar15To40(archive) => archive
+        let archive = rars::Archive::open(&path).unwrap();
+        let comment_data = match (archive.as_rar15_40(), archive.as_rar50()) {
+            (Some(archive), _) => archive
                 .new_subs()
                 .find(|sub| sub.kind == rar15_40::NewSubKind::ArchiveComment)
                 .map(|sub| sub.file.packed_range.clone()),
-            rars::ParsedFile::Rar50Plus(archive) => {
-                archive.blocks.iter().find_map(|block| match block {
-                    rars::rar50::Block::Service(service) if service.name == b"CMT" => {
-                        Some(service.block.data_range.clone())
-                    }
-                    _ => None,
-                })
-            }
+            (_, Some(archive)) => archive.blocks.iter().find_map(|block| match block {
+                rars::rar50::Block::Service(service) if service.name == b"CMT" => {
+                    Some(service.block.data_range.clone())
+                }
+                _ => None,
+            }),
             _ => unreachable!("only RAR 2.9 and 5 are written here"),
         }
         .unwrap();
@@ -1054,8 +1056,9 @@ fn test_checks_the_data_area_of_a_redirection() {
         );
         assert!(stdout(&output).contains("OK m1.txt\n"), "solid={solid}");
 
-        let data = match rars::ArchiveReader::read_path(&path).unwrap() {
-            rars::ParsedFile::Rar50Plus(archive) => {
+        let archive = rars::Archive::open(&path).unwrap();
+        let data = match (archive.as_rar15_40(), archive.as_rar50()) {
+            (_, Some(archive)) => {
                 let file = archive.files().nth(1).unwrap();
                 assert!(file.redirection.is_some(), "solid={solid}");
                 file.block.data_range.clone()
@@ -1109,12 +1112,13 @@ fn a_damaged_member_in_a_volume_set_is_reported_and_the_others_read() {
         let damaged = volumes
             .iter()
             .find_map(|volume| {
-                let whole = match rars::ArchiveReader::read_path(volume).unwrap() {
-                    rars::ParsedFile::Rar15To40(archive) => archive
+                let archive = rars::Archive::open(fs::read(volume).unwrap()).unwrap();
+                let whole = match (archive.as_rar15_40(), archive.as_rar50()) {
+                    (Some(archive), _) => archive
                         .files()
                         .find(|file| !file.is_split_before() && !file.is_split_after())
                         .map(|file| (file.name.clone(), file.packed_range.clone())),
-                    rars::ParsedFile::Rar50Plus(archive) => archive
+                    (_, Some(archive)) => archive
                         .files()
                         .find(|file| !file.is_split_before() && !file.is_split_after())
                         .map(|file| (file.name.clone(), file.block.data_range.clone())),
@@ -3060,8 +3064,8 @@ fn create_and_extract_preserve_mtime_and_permissions() {
         .arg(&archive)
         .arg(&source));
 
-    let archive = rars::ArchiveReader::read_path(&archive).unwrap();
-    let members: Vec<_> = archive.members().collect();
+    let archive = rars::Archive::open(&archive).unwrap();
+    let members = archive.members().unwrap();
     assert_eq!(members.len(), 1);
     assert_eq!(
         members[0].meta.modification_time(),
@@ -3174,9 +3178,11 @@ fn extract_restores_directory_mtime_after_child_files() {
     // A DOS timestamp is a wall-clock reading, so the instant it names depends
     // on the local zone, which `TZ` can't pin on Windows. Ask the library what
     // instant each entry names here, the same conversion extraction uses.
-    let reader = rars::ArchiveReader::read_path(&archive).unwrap();
+    let reader = rars::Archive::open(&archive).unwrap();
     let member_times: Vec<(String, u64)> = reader
         .members()
+        .unwrap()
+        .iter()
         .map(|member| {
             let seconds = member.meta.modification_time().unwrap().unix_seconds();
             (
@@ -5251,11 +5257,12 @@ fn add_base_dir_stores_relative_names_and_writes_archive_in_current_directory() 
             assert!(create.status.success(), "{format}: {}", stderr(&create));
             assert!(!root.join("src/out.rar").exists());
             let path = root.join("out.rar");
-            let archive = rars::ArchiveReader::read_path(&path).unwrap();
-            let names: Vec<_> = archive
-                .members()
+            let archive = rars::Archive::open(&path).unwrap();
+            let members = archive.members().unwrap();
+            let names: Vec<_> = members
+                .iter()
                 .map(|member| {
-                    String::from_utf8(member.meta.name)
+                    String::from_utf8(member.meta.name.clone())
                         .unwrap()
                         .replace('\\', "/")
                 })
@@ -5270,16 +5277,8 @@ fn add_base_dir_stores_relative_names_and_writes_archive_in_current_directory() 
                 ],
                 "{format}"
             );
-            assert_eq!(
-                archive.read_member_at(1, None).unwrap().unwrap(),
-                b"first\n",
-                "{format}"
-            );
-            assert_eq!(
-                archive.read_member_at(3, None).unwrap().unwrap(),
-                b"second\n",
-                "{format}"
-            );
+            assert_eq!(archive.read(&members[1]).unwrap(), b"first\n", "{format}");
+            assert_eq!(archive.read(&members[3]).unwrap(), b"second\n", "{format}");
             fs::remove_file(path).unwrap();
         }
     }
@@ -5375,19 +5374,12 @@ fn add_base_dir_stores_relative_names_in_volume_sets() {
             .output()
             .unwrap();
         assert!(create.status.success(), "{format}: {}", stderr(&create));
-        let volumes =
-            [first, second].map(|name| rars::ArchiveReader::read_path(root.join(name)).unwrap());
-        let members = rars::volume_members(&volumes).unwrap();
+        let archive = rars::Archive::open([first, second].map(|name| root.join(name))).unwrap();
+        let members = archive.members().unwrap();
         assert_eq!(members.len(), 1, "{format}");
         let name = String::from_utf8_lossy(&members[0].meta.name).replace('\\', "/");
         assert_eq!(name, "dir/file.txt", "{format}");
-        assert_eq!(
-            rars::read_volume_member_at(&volumes, 0, None)
-                .unwrap()
-                .unwrap(),
-            payload,
-            "{format}"
-        );
+        assert_eq!(archive.read(&members[0]).unwrap(), payload, "{format}");
     }
 }
 
@@ -5654,8 +5646,8 @@ fn partial_set_fixture(root: &Path, format: &str) -> (Vec<PathBuf>, Vec<(String,
 fn member_volumes(volumes: &[PathBuf]) -> Vec<(String, Vec<usize>)> {
     let mut placement: Vec<(String, Vec<usize>)> = Vec::new();
     for (index, path) in volumes.iter().enumerate() {
-        let archive = rars::ArchiveReader::read_path(path).unwrap();
-        for member in archive.members() {
+        let archive = rars::Archive::open(fs::read(path).unwrap()).unwrap();
+        for member in archive.members().unwrap() {
             let name = String::from_utf8_lossy(&member.meta.name).into_owned();
             match placement.iter_mut().find(|(known, _)| *known == name) {
                 Some((_, held)) => held.push(index),
@@ -7596,9 +7588,9 @@ fn a_memory_limit_refusal_does_not_replace_output() {
             assert_eq!(fs::read(root.join("archive.rar")).unwrap(), b"");
             assert_eq!(fs::read_dir(&*root).unwrap().count(), 2);
         } else {
-            rars::ArchiveReader::read(&fs::read(root.join("archive.rar")).unwrap())
+            rars::Archive::open(root.join("archive.rar"))
                 .unwrap()
-                .test(None)
+                .test()
                 .unwrap();
         }
     }
