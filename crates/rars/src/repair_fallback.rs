@@ -752,7 +752,10 @@ mod tests {
             let record = legacy_record(original);
             let mut dropped = 0;
             for len in 1..40 {
-                let damaged = insert(original, record.end - 100, &noise(len, 9));
+                let mut bytes = noise(len, 9);
+                // A zero put into a record of zeros would change nothing in it.
+                bytes[0] = 1;
+                let damaged = insert(original, record.end - 100, &bytes);
                 // What is pushed out of the record can keep it from opening.
                 if ArchiveReader::read(&damaged).is_err() {
                     assert!(repair_every_way(&damaged, None).is_err());
@@ -907,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn zeros_inserted_into_a_legacy_record_of_zeros_are_dropped() {
+    fn zeros_inserted_into_a_legacy_record_of_zeros_are_dropped_if_an_end_block_follows() {
         for version in [ArchiveVersion::Rar20, ArchiveVersion::Rar40] {
             let mut builder = Builder::new(version).store(true).recovery_percent(Some(20));
             builder
@@ -918,8 +921,35 @@ mod tests {
             for len in 1..7 {
                 let damaged = insert(&original, record.end - 400, &vec![0; len]);
                 let repaired = repair_every_way(&damaged, None).unwrap();
-                assert!(repaired.data == original, "{version:?}, {len}");
+                // Without one, they are the same bytes as zeros after the archive.
+                let expected = match version {
+                    ArchiveVersion::Rar20 => &damaged,
+                    _ => &original,
+                };
+                assert!(repaired.data == *expected, "{version:?}, {len}");
             }
+        }
+    }
+
+    #[test]
+    fn zeros_after_a_rar2_archive_are_kept() {
+        let original = recoverable_noise(ArchiveVersion::Rar20, 3, None);
+        assert_eq!(legacy_record(&original).end, original.len());
+        for len in [1, 6, 7, 20, 92, 600, 70_000] {
+            let padded = [&original[..], &vec![0; len]].concat();
+            let repaired = repair_every_way(&padded, None).unwrap();
+            assert!(repaired.data == padded, "{len}");
+            assert!(!repaired.report.changed, "{len}");
+
+            let salvage = ArchiveReadOptions::new().with_salvage(true);
+            let repaired = ArchiveReader::repair_with_options(&padded, salvage).unwrap();
+            assert!(repaired.data == padded && !repaired.report.changed, "{len}");
+
+            let mut damaged = padded.clone();
+            damaged[5000] ^= 1;
+            let repaired = repair_every_way(&damaged, None).unwrap();
+            assert!(repaired.data == padded, "{len}");
+            assert!(repaired.report.data_repaired, "{len}");
         }
     }
 
