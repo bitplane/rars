@@ -154,6 +154,7 @@ export interface RepairReport {
   dataRepaired: boolean;
   recoveryRecordRebuilt: boolean;
   endRecordRebuilt: boolean;
+  /** Recovery shards found whole: one that lost some of its chunks doesn't count, though the rest are used. */
   availableRecoveryShards?: number;
   expectedRecoveryShards?: number;
 }

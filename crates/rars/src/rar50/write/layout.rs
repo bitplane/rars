@@ -77,8 +77,8 @@ pub(super) fn resolve_layout(
     Ok(layout)
 }
 
-/// Whether a recovery record can be built over `prefix_len` bytes. Its shard
-/// size is a 32-bit field, which caps a record at about 859 GB.
+/// Whether a recovery record can be built over `prefix_len` bytes, which the
+/// width of its shards caps at about 859 GB.
 pub(super) fn recovery_covers(prefix_len: u64, percent: u64) -> bool {
     #[cfg(feature = "recovery")]
     {
