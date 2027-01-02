@@ -3949,6 +3949,8 @@ struct HeaderPrefix {
 impl HeaderPrefix {
     /// The longest one is a checksum and a ten-byte size.
     const MAX_LEN: usize = 14;
+    /// RAR 5 caps the size field at three bytes, and so a header at 2 MiB.
+    const MAX_SIZE_LEN: usize = 3;
 
     /// The prefix that starts `bytes`, and the length of the whole header.
     fn parse(bytes: &[u8], plaintext: bool) -> Result<(Self, usize)> {
@@ -3964,6 +3966,14 @@ impl HeaderPrefix {
             plaintext,
         };
         Ok((prefix, header_total))
+    }
+
+    /// Refuses a header longer than the format allows, which is not worth reading.
+    fn check_size_len(&self) -> Result<()> {
+        if self.size_len > Self::MAX_SIZE_LEN {
+            return Err(Error::InvalidHeader("RAR 5 header size is too long"));
+        }
+        Ok(())
     }
 }
 
@@ -4011,6 +4021,7 @@ fn read_block_header(
             if header_total > remaining {
                 return Err(Error::TooShort);
             }
+            prefix.check_size_len()?;
             budget.admit(header_total, offset)?;
             (read(offset, header_total)?, prefix, header_total)
         }
@@ -4044,6 +4055,7 @@ fn read_block_header(
             if disk_header_len > remaining {
                 return Err(Error::TooShort);
             }
+            prefix.check_size_len()?;
             budget.admit(header_total, offset)?;
             let mut header = read(offset + 16, encrypted_len)?;
             Rar50Cipher::new(keys.key, iv)
@@ -4257,13 +4269,12 @@ pub(crate) enum MappedBlock {
 
 /// None until `prefix` holds the size field, which RAR 5 caps at three bytes.
 pub(crate) fn mapped_header_len(prefix: &[u8]) -> Option<Result<usize>> {
-    const MAX_SIZE_LEN: usize = 3;
     match read_vint_at(prefix, 4, prefix.len()) {
-        Ok((size, len)) if len <= MAX_SIZE_LEN => Some(
+        Ok((size, len)) if len <= HeaderPrefix::MAX_SIZE_LEN => Some(
             usize_from_u64(size, "RAR 5 header size overflows usize").map(|size| 4 + len + size),
         ),
         Ok(_) => Some(Err(Error::InvalidHeader("RAR 5 header size is too long"))),
-        Err(Error::TooShort) if prefix.len() < 4 + MAX_SIZE_LEN => None,
+        Err(Error::TooShort) if prefix.len() < 4 + HeaderPrefix::MAX_SIZE_LEN => None,
         Err(Error::TooShort) => Some(Err(Error::InvalidHeader("RAR 5 header size is too long"))),
         Err(error) => Some(Err(error)),
     }
@@ -4301,6 +4312,9 @@ pub(crate) fn mapped_encrypted_header_len(prefix: &[u8], key: [u8; 32]) -> Optio
 fn encrypted_header_total(first: &[u8; 16]) -> Result<(usize, u32, u64, usize)> {
     let crc = u32::from_le_bytes([first[0], first[1], first[2], first[3]]);
     let (size, size_len) = read_vint_at(first, 4, first.len())?;
+    if size_len > HeaderPrefix::MAX_SIZE_LEN {
+        return Err(Error::InvalidHeader("RAR 5 header size is too long"));
+    }
     let body = usize_from_u64(size, "RAR 5 header size overflows usize")?;
     let total = (4 + size_len)
         .checked_add(body)
@@ -5349,6 +5363,39 @@ mod tests {
                     matches!(result, Err(Error::InvalidHeader(message)) if message == expected)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_header_longer_than_the_format_allows_is_refused_unread() {
+        let refused = |start: &[u8], keys: Option<&Rar50Keys>| {
+            // Asked for the whole header, this panics.
+            let mut read = |offset: usize, len: usize| Ok(start[offset..offset + len].to_vec());
+            let options = crate::ArchiveReadOptions::new();
+            let mut budget = crate::parse_budget::ParseBudget::new(options);
+            let len = 4 << 20;
+            let result = read_block_header(&mut read, 0, len, 0, keys, &mut budget, len);
+            matches!(
+                result,
+                Err(Error::InvalidHeader("RAR 5 header size is too long"))
+            )
+        };
+        // A size of 2 MiB, which takes four bytes.
+        let mut start = vec![0, 0, 0, 0, 0x80, 0x80, 0x80, 1];
+        start.resize(16, 0);
+        assert!(refused(&start, None));
+        #[cfg(feature = "encryption")]
+        {
+            let keys = Rar50Keys::derive(b"pw", [0; 16], 0).unwrap();
+            Rar50Cipher::new(keys.key, [0; 16])
+                .encrypt_in_place(&mut start)
+                .unwrap();
+            let disk = [&[0; 16], &start[..]].concat();
+            assert!(refused(&disk, Some(&keys)));
+            assert!(matches!(
+                mapped_encrypted_header_len(&disk, keys.key),
+                Some(Err(Error::InvalidHeader("RAR 5 header size is too long")))
+            ));
         }
     }
 
