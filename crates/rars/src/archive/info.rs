@@ -154,7 +154,8 @@ impl Archive<'_> {
 
     /// Guesses one encoding from every RAR 1.3 to 4.x name in the set that
     /// isn't stored as Unicode, or from those there are when a volume is
-    /// missing. `None` when they can't tell.
+    /// missing. See [`LegacyNameEncoding::Detect`] for the detection rules.
+    /// Returns `None` when the available names are inconclusive.
     pub fn detect_legacy_name_encoding(&self) -> Option<LegacyNameEncoding> {
         let read = self.options.as_read();
         self.set.detect_name_encoding(read, self.arriving.is_some())

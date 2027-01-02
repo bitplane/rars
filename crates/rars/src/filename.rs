@@ -387,11 +387,11 @@ pub enum LegacyNameEncoding {
     Cp950,
     /// Resolve using the archive's legacy names before decoding.
     ///
-    /// Non-ASCII names from MS-DOS or Windows can suggest an OEM code page.
-    /// Short names often cannot distinguish CP437, CP850, CP852, or another
-    /// encoding. A DOS guess requires the plausible DOS pages to decode all
-    /// observed names to the same text. If detection cannot decide, specify the
-    /// code page explicitly.
+    /// Detection also considers CP437, CP850, and CP852 when all non-ASCII
+    /// legacy names are from RAR 1.3/1.4 or have MS-DOS, OS/2, or Windows hosts
+    /// in RAR 1.5 through 4.x. The result is inconclusive if equally plausible
+    /// DOS pages give different names. Short DOS names can still be misread.
+    /// Set the source code page explicitly when known.
     Detect,
 }
 
@@ -540,9 +540,9 @@ pub(crate) fn detect_legacy_name_encoding<'a>(
 
     let members = archives
         .flat_map(crate::ParsedFile::member_refs)
-        .filter(|member| !member.name_is_unicode());
+        .filter(|member| !member.name_is_unicode() && !member.name_bytes().is_ascii());
     let names = members.clone().map(crate::ArchiveMemberRef::name_bytes);
-    let mut non_ascii = names.clone().filter(|name| !name.is_ascii());
+    let mut non_ascii = names.clone();
     let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
     detector.feed(non_ascii.next()?, false);
     for name in non_ascii {
@@ -562,95 +562,144 @@ pub(crate) fn detect_legacy_name_encoding<'a>(
         e if e == IBM866 => Some(Cp866),
         _ => None,
     };
-    if guess.is_some_and(|encoding| names.clone().any(|name| encoding.decode(name).is_err())) {
-        return None;
-    }
-    if matches!(guess, Some(Utf8 | Cp866 | Windows1251)) {
+    // RAR 1.3/1.4 have no host field. In 1.5–4.x, 0 through 2 stand for
+    // MS-DOS, OS/2, and Windows.
+    let dos_hosts = members.clone().all(|member| match member {
+        crate::ArchiveMemberRef::Rar13(_) => true,
+        crate::ArchiveMemberRef::Rar15To40(file) => matches!(file.host_os, 0..=2),
+        _ => false,
+    });
+    let guess = guess.filter(|&encoding| {
+        names.clone().all(|name| {
+            encoding
+                .decode(name)
+                .is_ok_and(|text| !dos_hosts || encoding == Utf8 || !has_misplaced_non_latin(&text))
+        })
+    });
+    if !dos_hosts || guess.is_some_and(|encoding| encoding != Windows1252) {
         return guess;
     }
-
-    // RAR 1.5–4.x host codes 0 and 2 stand for MS-DOS and Win32.
-    let dos_hosts = members
-        .filter(|member| !member.name_bytes().is_ascii())
-        .all(|member| {
-            matches!(member, crate::ArchiveMemberRef::Rar15To40(file) if matches!(file.host_os, 0 | 2))
-        });
-    if !dos_hosts {
-        return guess;
-    }
-    let Some(dos) = dos_legacy_name_encoding(names.clone()) else {
-        return guess;
-    };
-    let Some(encoding) = guess else {
-        return Some(dos);
-    };
-
-    let mut decoded = names.filter_map(|name| encoding.decode(name).ok());
-    if encoding == Windows1252 {
-        if decoded.any(|text| misplaced_punctuation(&text, true)) {
-            return Some(dos);
-        }
-    } else {
-        // A multibyte guess supported only by brackets in Latin words is
-        // ambiguous. Preserve guesses with actual letters in those scripts.
-        let mut misplaced = false;
-        if decoded.all(|text| {
-            misplaced |= misplaced_punctuation(&text, false);
-            !text.chars().any(|ch| !ch.is_ascii() && ch.is_alphabetic())
-        }) && misplaced
-        {
-            return None;
-        }
-    }
-    guess
+    dos_legacy_name_encoding(names, guess)
 }
 
 #[cfg(feature = "cjk-names")]
 fn dos_legacy_name_encoding<'a>(
-    names: impl Iterator<Item = &'a [u8]>,
+    names: impl Iterator<Item = &'a [u8]> + Clone,
+    windows_guess: Option<LegacyNameEncoding>,
 ) -> Option<LegacyNameEncoding> {
     use LegacyNameEncoding::*;
 
     let mut used = [false; 128];
-    for byte in names.flatten().copied().filter(|byte| !byte.is_ascii()) {
+    for byte in names
+        .clone()
+        .flatten()
+        .copied()
+        .filter(|byte| !byte.is_ascii())
+    {
         used[usize::from(byte - 128)] = true;
     }
-    // Only consider OEM readings where every high byte is a Latin letter.
-    // Comparing the bytes observed in the archive avoids allocating names.
-    let mut plausible = [(Cp437, &CP437), (Cp850, &CP850), (Cp852, &CP852)]
-        .into_iter()
-        .filter(|(_, table)| {
-            used.iter().zip(table.iter()).all(|(&used, &code)| {
-                !used
-                    || char::from_u32(code.into())
-                        .is_some_and(|ch| ch <= '\u{024f}' && ch.is_alphabetic())
-            })
+    // The Windows-1252 ligatures Œ and œ can also decode to DOS letters.
+    // Require evidence from another high byte to make a DOS guess.
+    if used
+        .iter()
+        .enumerate()
+        .all(|(i, &used)| !used || matches!(i + 128, 0x8c | 0x9c))
+    {
+        return windows_guess;
+    }
+
+    let candidates =
+        [(Cp437, &CP437), (Cp850, &CP850), (Cp852, &CP852)].map(|(encoding, table)| {
+            let (total, unusual) =
+                names
+                    .clone()
+                    .try_fold((0usize, 0usize), |(total, unusual), name| {
+                        let unusual_case = dos_name_has_unusual_case(name, table)?;
+                        Some((total + 1, unusual + usize::from(unusual_case)))
+                    })?;
+            // Mixed case is common in filenames. Count it against a page only
+            // when it appears in a majority of the non-ASCII names.
+            Some((encoding, table, unusual.saturating_sub(total / 2)))
         });
-    let (encoding, first) = plausible.next()?;
-    plausible
-        .all(|(_, table)| {
-            used.iter()
-                .enumerate()
-                .all(|(i, &used)| !used || first[i] == table[i])
-        })
-        .then_some(encoding)
+    let Some(best_penalty) = candidates
+        .iter()
+        .flatten()
+        .map(|&(_, _, penalty)| penalty)
+        .min()
+    else {
+        return windows_guess;
+    };
+    let mut best = candidates
+        .into_iter()
+        .flatten()
+        .filter(|&(_, _, penalty)| penalty == best_penalty);
+    let (encoding, first, _) = best.next()?;
+    if !best.all(|(_, table, _)| {
+        used.iter()
+            .enumerate()
+            .all(|(i, &used)| !used || first[i] == table[i])
+    }) {
+        return None;
+    }
+    if best_penalty != 0 {
+        return windows_guess.or(Some(encoding));
+    }
+    Some(encoding)
 }
 
 #[cfg(feature = "cjk-names")]
-fn misplaced_punctuation(text: &str, western: bool) -> bool {
-    let mut chars = text.chars().peekable();
-    let mut previous_letter = false;
+fn is_latin_letter(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ('\u{00c0}'..='\u{024f}').contains(&ch) && ch.is_alphabetic()
+}
+
+#[cfg(feature = "cjk-names")]
+fn dos_name_has_unusual_case(name: &[u8], table: &[u16; 128]) -> Option<bool> {
+    let mut chars = name
+        .iter()
+        .map(|&byte| {
+            if byte.is_ascii() {
+                Some(char::from(byte))
+            } else {
+                char::from_u32(u32::from(table[usize::from(byte - 128)]))
+                    .filter(|&ch| is_latin_letter(ch))
+            }
+        })
+        .peekable();
+    let mut previous = '\0';
+    let mut unusual = false;
     while let Some(ch) = chars.next() {
-        let next_letter = chars.peek().is_some_and(|ch| ch.is_alphabetic());
-        let misplaced = if western {
-            matches!(ch, '‚' | '„') || next_letter && matches!(ch, '¡' | '¿')
-        } else {
-            next_letter && ('\u{3008}'..='\u{301b}').contains(&ch)
-        };
-        if previous_letter && misplaced {
+        let ch = ch?;
+        if !ch.is_ascii() {
+            let next = chars.peek().copied().flatten().unwrap_or('\0');
+            // Letters within words provide more evidence than bare symbols
+            // that happen to map to letters on one page.
+            if !is_latin_letter(previous) && !is_latin_letter(next) {
+                return None;
+            }
+            unusual |= ch.is_uppercase() && previous.is_lowercase()
+                || ch.is_lowercase() && previous.is_uppercase() && next.is_uppercase();
+        }
+        previous = ch;
+    }
+    Some(unusual)
+}
+
+#[cfg(feature = "cjk-names")]
+fn has_misplaced_non_latin(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    let mut previous_latin = false;
+    while let Some(ch) = chars.next() {
+        let latin = is_latin_letter(ch);
+        if previous_latin
+            && !latin
+            && !ch.is_ascii()
+            && !ch.is_whitespace()
+            && !matches!(ch, '’' | '‐' | '‑' | '–' | '—')
+            && (matches!(ch, '‚' | '„') || chars.peek().copied().is_some_and(is_latin_letter))
+        {
             return true;
         }
-        previous_letter = ch.is_alphabetic();
+        previous_latin = latin;
     }
     false
 }
@@ -983,7 +1032,7 @@ mod tests {
 
         for host in [0, 2] {
             for (raw, result) in [
-                (b"M\x81ller.txt".as_slice(), None),
+                (b"M\x81ller.txt".as_slice(), Some((Cp437, "Müller.txt"))),
                 (b"caf\x82.txt", Some((Cp437, "café.txt"))),
                 (b"p\xfd\xa1loha.txt", Some((Cp852, "příloha.txt"))),
                 (b"\x9abersicht.txt", Some((Cp437, "Übersicht.txt"))),
@@ -1021,6 +1070,7 @@ mod tests {
         for (raw, expected, text) in [
             ("café.txt".as_bytes(), Utf8, "café.txt"),
             (b"C\x9cur.pdf", Windows1252, "Cœur.pdf"),
+            (b"r\xe9sum\xe9.txt", Windows1252, "résumé.txt"),
             (b"Rock \x96 Live.mp3", Windows1252, "Rock – Live.mp3"),
             (b"100\x80.txt", Windows1252, "100€.txt"),
             (

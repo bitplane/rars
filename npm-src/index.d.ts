@@ -35,6 +35,9 @@ export interface ReadOptions extends OperationOptions {
   /**
    * Source encoding for names without Unicode; open() retains the decoded entry view.
    * Use "detect" to guess one encoding from the legacy names across the archive or volume set.
+   * It also tries CP437, CP850, and CP852 when all non-ASCII legacy names are from RAR 1.3/1.4
+   * or from MS-DOS, OS/2, or Windows hosts in RAR 1.5 through 4.x.
+   * Short DOS names can still be misread. Set the source code page explicitly when known.
    */
   legacyNameEncoding?:
     | "cp437" | "cp850" | "cp852" | "cp866" | "cp1251" | "cp1252" | "windows-1251" | "windows-1252" | "utf8" | "utf-8"

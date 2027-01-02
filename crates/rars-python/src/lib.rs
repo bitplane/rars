@@ -1402,6 +1402,10 @@ impl RarFile {
     ///
     /// With `legacy_name_encoding="detect"`, opening reads the available
     /// volume headers to choose one encoding for their legacy filenames.
+    /// It also tries CP437, CP850, and CP852 when all non-ASCII legacy names
+    /// are from RAR 1.3/1.4 or from MS-DOS, OS/2, or Windows hosts in RAR 1.5
+    /// through 4.x. Short DOS names can still be misread. Set the source code
+    /// page explicitly when known.
     ///
     /// `salvage=True` reads what survives. Opening reads past damaged headers,
     /// listed in `header_damage`, and lists a member the file is cut short
