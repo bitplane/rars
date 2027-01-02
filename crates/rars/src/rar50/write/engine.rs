@@ -37,7 +37,7 @@ use super::{encrypt_reader_to, ArchiveEntry, CopiedPayload};
 use crate::crypto::rar50::Rar50Keys;
 use crate::detect::RAR50_SIGNATURE;
 use crate::rar50::{
-    FHEXTRA_SUBDATA, HEAD_FILE, HEAD_SERVICE, HFL_DATA, HFL_EXTRA, HFL_SKIP_IF_UNKNOWN,
+    FHEXTRA_SUBDATA, HEAD_FILE, HEAD_SERVICE, HFL_CHILD, HFL_DATA, HFL_EXTRA, HFL_SKIP_IF_UNKNOWN,
     MHFL_RECOVERY, MHFL_SOLID,
 };
 #[cfg(feature = "recovery")]
@@ -1262,7 +1262,7 @@ fn quick_open_header_parts(
 fn stored_service_block<'a>(
     name: &[u8],
     data: &'a [u8],
-    service_data: &[u8],
+    owner_flag: u64,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedBlock<'a>> {
@@ -1271,7 +1271,7 @@ fn stored_service_block<'a>(
             name,
             data.len() as u64,
             crate::crc32::crc32(data),
-            service_data,
+            owner_flag,
             header_keys,
             resources,
         )?,
@@ -1288,14 +1288,14 @@ fn stored_service_header(
     name: &[u8],
     data_len: u64,
     crc32: u32,
-    service_data: &[u8],
+    owner_flag: u64,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedHeader> {
-    let (specific, extra) = stored_service_parts(name, data_len, crc32, service_data, resources)?;
+    let (specific, extra) = stored_service_parts(name, data_len, crc32, resources)?;
     prepared_header_image(
         HEAD_SERVICE,
-        HFL_EXTRA | HFL_DATA,
+        HFL_EXTRA | HFL_DATA | owner_flag,
         Some(data_len),
         &specific,
         &extra,
@@ -1308,11 +1308,10 @@ fn stored_service_parts(
     name: &[u8],
     data_len: u64,
     crc32: u32,
-    service_data: &[u8],
     resources: &WriterResources,
 ) -> Result<(Bytes, Bytes)> {
     let mut extra = Bytes::new(resources);
-    write_extra_record(&mut extra, FHEXTRA_SUBDATA, service_data)?;
+    write_extra_record(&mut extra, FHEXTRA_SUBDATA, &[])?;
     let specific = stored_file_specific(name, data_len, crc32, 0, None, 0, resources)?;
     Ok((specific, extra))
 }
@@ -1371,14 +1370,14 @@ fn prepare_comment<'a>(
         Some(password) => encrypted_service_block(
             b"CMT",
             data,
-            &[],
+            0,
             password,
             write_keys,
             header_keys,
             resources,
         ),
         None => {
-            let mut block = stored_service_block(b"CMT", data, &[], header_keys, resources)?;
+            let mut block = stored_service_block(b"CMT", data, 0, header_keys, resources)?;
             // Plain comments are listed by quick-open; encrypted ones are not.
             block.quick_open_cached = true;
             Ok(block)
@@ -1400,13 +1399,19 @@ fn prepare_service<'a>(
         Some(password) => encrypted_service_block(
             &service.name,
             &service.data,
-            &[],
+            HFL_CHILD,
             password,
             write_keys,
             header_keys,
             resources,
         ),
-        None => stored_service_block(&service.name, &service.data, &[], header_keys, resources),
+        None => stored_service_block(
+            &service.name,
+            &service.data,
+            HFL_CHILD,
+            header_keys,
+            resources,
+        ),
     }
 }
 
@@ -1414,7 +1419,7 @@ fn prepare_service<'a>(
 fn encrypted_service_block<'a>(
     name: &[u8],
     data: &'a [u8],
-    service_data: &[u8],
+    owner_flag: u64,
     password: &'a [u8],
     write_keys: &mut WriteKeys<'a>,
     header_keys: Option<&HeaderEncryptionKeys>,
@@ -1425,7 +1430,7 @@ fn encrypted_service_block<'a>(
     let iv = fresh_iv()?;
 
     let mut extra = Bytes::new(resources);
-    write_extra_record(&mut extra, FHEXTRA_SUBDATA, service_data)?;
+    write_extra_record(&mut extra, FHEXTRA_SUBDATA, &[])?;
     write_file_encryption_record(
         &mut extra,
         &file_encryption(salt, iv, keys.checked_password_record()?),
@@ -1448,7 +1453,7 @@ fn encrypted_service_block<'a>(
         & !15;
     let header = prepared_header_image(
         HEAD_SERVICE,
-        HFL_EXTRA | HFL_DATA,
+        HFL_EXTRA | HFL_DATA | owner_flag,
         Some(payload_len),
         &specific,
         &extra,
@@ -5109,8 +5114,8 @@ mod service_payload_tests {
     fn prepared_services_borrow_input_and_stream_identical_ciphertext() {
         for size in [0usize, 1, 15, 16, 65535, 65536, 65537, 131089] {
             let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            let plain = stored_service_block(b"CMT", &data, &[], None, &WriterResources::default())
-                .unwrap();
+            let plain =
+                stored_service_block(b"CMT", &data, 0, None, &WriterResources::default()).unwrap();
             let Payload::Borrowed(borrowed) = plain.payload else {
                 panic!("expected borrowed service")
             };
@@ -5121,7 +5126,7 @@ mod service_payload_tests {
                 let encrypted = encrypted_service_block(
                     b"CMT",
                     &data,
-                    &[],
+                    0,
                     b"secret",
                     &mut WriteKeys::default(),
                     None,
@@ -6238,7 +6243,7 @@ mod emission_ledger_tests {
         let error = encrypted_service_block(
             &name,
             b"payload",
-            &[],
+            0,
             b"secret",
             &mut WriteKeys::default(),
             None,
