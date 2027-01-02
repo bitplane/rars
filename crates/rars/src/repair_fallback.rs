@@ -527,6 +527,27 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_end_is_rebuilt_without_the_skip_flag_if_the_record_lacks_it() {
+        let mut original = recoverable();
+        let parsed = crate::rar50::Archive::parse(&original).unwrap();
+        let record = parsed.services().find(|service| service.name == b"RR");
+        let record = record.unwrap().block.clone();
+        let end = original.len() - 8;
+        for header in [record.offset..record.data_range.start, end..end + 8] {
+            // A CRC32, the size, the type and the flags.
+            original[header.start + 6] &= !(crate::rar50::HFL_SKIP_IF_UNKNOWN as u8);
+            let crc = crate::crc32::crc32(&original[header.start + 4..header.end]);
+            original[header.start..header.start + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+        assert_eq!(original[end + 4..], [3, 5, 0, 0]);
+        for cut in 1..=8 {
+            let repaired = repair_both_ways(&original[..original.len() - cut], None).unwrap();
+            assert!(repaired.data == original, "cut {cut}");
+            assert!(repaired.report.end_record_rebuilt);
+        }
+    }
+
+    #[test]
     fn a_missing_end_is_rebuilt_behind_a_self_extracting_module() {
         let mut original = b"MZ, a self-extracting module".to_vec();
         original.extend(recoverable());

@@ -64,8 +64,8 @@ const HFL_DATA: u64 = 0x0002;
 const HFL_SPLIT_BEFORE: u64 = 0x0008;
 const HFL_SPLIT_AFTER: u64 = 0x0010;
 /// Asks an updater to drop the block if it does not know the type. RAR sets
-/// it on its main, quick-open, recovery and end headers; it carries no data,
-/// and a rewrite that regenerates those headers loses nothing by clearing it.
+/// it on its main, quick-open, recovery and end headers, and keeps an outdated
+/// quick-open or recovery record that lacks it when it updates an archive.
 #[cfg(any(feature = "write", feature = "recovery"))]
 pub(crate) const HFL_SKIP_IF_UNKNOWN: u64 = 0x0004;
 
@@ -1171,7 +1171,7 @@ impl Archive {
     fn expected_end_flags(&self) -> EndFlags {
         let continues = self.files().last().is_some_and(FileHeader::is_split_after);
         EndFlags {
-            // WinRAR sets it on service blocks and the end alike, rars on neither.
+            // Set on the recovery record and the end alike, or on neither by rars up to 0.13.7.
             header: self
                 .recovery_service()
                 .map_or(0, |record| record.block.flags & HFL_SKIP_IF_UNKNOWN),
