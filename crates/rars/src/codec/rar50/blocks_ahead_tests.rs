@@ -27,8 +27,10 @@ impl Run {
 fn decoder(workers: Option<usize>) -> ReaderState {
     let mut state = ReaderState::new(&Allowance::default());
     if let Some(workers) = workers {
-        state.read_control =
-            ReadControl::for_options(&ArchiveReadOptions::new().with_rar50_decode_workers(workers));
+        state.read_control = ReadControl::for_options(&ArchiveReadOptions {
+            rar50_decode_workers: Some(workers),
+            ..Default::default()
+        });
     }
     state
 }
@@ -374,11 +376,11 @@ fn workers_observe_cancellation_between_chunks() {
     let stream = lz_stream(&data, &[], 20_000);
     let token = crate::ReadCancellation::new();
     let mut state = ReaderState::new(&Allowance::default());
-    state.read_control = ReadControl::for_options(
-        &ArchiveReadOptions::new()
-            .with_cancellation(&token)
-            .with_rar50_decode_workers(2),
-    );
+    state.read_control = ReadControl::for_options(&ArchiveReadOptions {
+        cancellation: Some(&token),
+        rar50_decode_workers: Some(2),
+        ..Default::default()
+    });
     let run = decode_with(&mut state, &stream, data.len(), false, |_| {
         token.cancel();
         Ok(())

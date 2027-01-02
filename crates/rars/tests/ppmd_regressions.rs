@@ -1,18 +1,18 @@
 use crate::fixtures;
+use crate::reading;
 use crate::sinks;
 use fixtures::fixture;
 
 use rars::crc32::crc32;
-use rars::rar15_40::Archive;
-use rars::{ArchiveMember, ArchiveReadOptions, ArchiveReader, ExtractionErrorAction, Result};
+use rars::{Archive, ArchiveMember, ExtractionErrorAction, ReadOptions, Result};
 use std::sync::Mutex;
 
 struct CollectedEntry {
     data: Vec<u8>,
 }
 
-fn collect_extract(archive: &Archive) -> Result<Vec<CollectedEntry>> {
-    let entries = sinks::collect(|open| archive.extract_to(ArchiveReadOptions::default(), open))?;
+fn collect_extract(archive: &Archive<'_>) -> Result<Vec<CollectedEntry>> {
+    let entries = sinks::collect(|open| archive.extract_to(reading::writers(open)).map(drop))?;
     Ok(entries
         .into_iter()
         .map(|(_meta, data)| CollectedEntry { data })
@@ -22,8 +22,8 @@ fn collect_extract(archive: &Archive) -> Result<Vec<CollectedEntry>> {
 #[test]
 fn ppmd_block_can_emit_embedded_lz_distance_matches() {
     let expected = std::fs::read(fixture("rar15_40/ppmd/ppmd_lz_match.txt")).unwrap();
-    let archive = Archive::parse_path(fixture("rar15_40/ppmd/ppmd_lz_match_rar300.rar")).unwrap();
-    let files: Vec<_> = archive.files().collect();
+    let archive = Archive::open(fixture("rar15_40/ppmd/ppmd_lz_match_rar300.rar")).unwrap();
+    let files: Vec<_> = archive.as_rar15_40().unwrap().files().collect();
 
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, b"repeated_phrase_64k.txt");
@@ -41,8 +41,8 @@ fn ppmd_block_can_emit_embedded_lz_distance_matches() {
 
 #[test]
 fn ppmd_block_can_emit_embedded_one_byte_lz_repeats() {
-    let archive = Archive::parse_path(fixture("rar15_40/ppmd/ppmd_lz_repeat_rar3.cbr")).unwrap();
-    let files: Vec<_> = archive.files().collect();
+    let archive = Archive::open(fixture("rar15_40/ppmd/ppmd_lz_repeat_rar3.cbr")).unwrap();
+    let files: Vec<_> = archive.as_rar15_40().unwrap().files().collect();
 
     assert_eq!(files.len(), 2);
     assert_eq!(files[0].name, b"testfile.jpg");
@@ -89,12 +89,17 @@ fn a_member_continuing_a_failed_ppmd_model_fails_cleanly() {
                 .push((member.meta.name_lossy(), error.to_string()));
             Ok(ExtractionErrorAction::Continue)
         };
-        let options = ArchiveReadOptions::new().with_member_error_handler(&handler);
-        let archive = ArchiveReader::read_with_options(&data, options).unwrap();
-        let names: Vec<_> = archive.members().map(|m| m.meta.name_lossy()).collect();
+        let options = ReadOptions::new().on_member_error(&handler);
+        let archive = Archive::open_with_options(data, options).unwrap();
+        let names: Vec<_> = archive
+            .members()
+            .unwrap()
+            .iter()
+            .map(|m| m.meta.name_lossy())
+            .collect();
         assert_eq!(names.len(), 2, "{name}");
 
-        archive.test_with_options(options).unwrap();
+        archive.test().unwrap();
         let expected: Vec<_> = [first, "RAR PPMd block reuses missing model"]
             .into_iter()
             .zip(&names)
@@ -107,7 +112,7 @@ fn a_member_continuing_a_failed_ppmd_model_fails_cleanly() {
 
         failures.lock().unwrap().clear();
         archive
-            .extract_to_with_options(options, |_| Ok(Box::new(std::io::sink())))
+            .extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))))
             .unwrap();
         assert_eq!(*failures.lock().unwrap(), expected, "{name}");
     }

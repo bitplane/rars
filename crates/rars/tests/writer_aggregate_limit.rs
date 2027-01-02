@@ -1,7 +1,9 @@
 #![cfg(feature = "write")]
 
+#[cfg(feature = "encryption")]
+use crate::reading;
 use crate::scratch;
-use rars::{ArchiveReader, ArchiveVersion, Builder, ErrorKind, WriterResources};
+use rars::{Archive, ArchiveVersion, Builder, ErrorKind, WriterResources};
 
 fn builder(version: ArchiveVersion) -> Builder {
     let mut builder = Builder::new(version).store(true);
@@ -43,9 +45,9 @@ fn aggregate_limit_preserves_output_and_releases_execution_owners() {
                 let output = builder.to_output(&resources, None).unwrap();
                 assert_eq!(output.as_bytes(), expected);
                 assert!(resources.managed_memory_in_use() >= output.as_bytes().len() as u64);
-                ArchiveReader::read(output.as_bytes())
+                Archive::open(output.as_bytes().to_vec())
                     .unwrap()
-                    .test(None)
+                    .test()
                     .unwrap();
                 let bytes = output.into_vec();
                 assert_eq!(resources.managed_memory_in_use(), 0);
@@ -126,9 +128,9 @@ fn managed_builder_handles_encrypted_file_comment_and_releases_its_charge() {
         .with_temp_dir(&*root);
     let output = builder.to_output(&resources, None).unwrap();
     assert!(resources.managed_memory_in_use() >= output.as_bytes().len() as u64);
-    let archive = ArchiveReader::read(output.as_bytes()).unwrap();
+    let archive = Archive::open(output.as_bytes().to_vec()).unwrap();
     assert_eq!(
-        archive.read_member(b"file", None).unwrap().unwrap(),
+        reading::read(&archive, b"file").unwrap().unwrap(),
         b"payload"
     );
     drop(archive);

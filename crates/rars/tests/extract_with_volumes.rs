@@ -1,11 +1,12 @@
 #![cfg(feature = "write")]
 
 use crate::data;
+use crate::reading;
 use crate::sinks;
 use data::noise;
 use sinks::CollectByName;
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ParsedFile};
+use rars::{Archive, ArchiveVersion, Builder, Input, ReadOptions, Result};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,21 +55,25 @@ fn build_set(version: ArchiveVersion, stored: bool) -> (Members, Vec<Vec<u8>>) {
     (expected, volumes)
 }
 
-fn recording<'a>(
-    pulled: &'a mut Vec<usize>,
-    mut next: impl FnMut(usize) -> Option<rars::Result<ParsedFile>> + Send + 'a,
-) -> impl Iterator<Item = rars::Result<ParsedFile>> + Send + 'a {
+type Pulled = Arc<Mutex<Vec<usize>>>;
+
+fn recording(
+    mut next: impl FnMut(usize) -> Option<Result<Input>> + Send + 'static,
+) -> (Pulled, impl Iterator<Item = Result<Input>> + Send + 'static) {
+    let pulled = Pulled::default();
+    let seen = Arc::clone(&pulled);
     let mut index = 0;
-    std::iter::from_fn(move || {
+    let volumes = std::iter::from_fn(move || {
         index += 1;
-        pulled.push(index);
+        seen.lock().unwrap().push(index);
         next(index)
-    })
+    });
+    (pulled, volumes)
 }
 
 fn collector() -> (
     Outputs,
-    impl FnMut(&rars::ExtractedEntryMeta) -> rars::Result<Box<dyn Write>>,
+    impl FnMut(&rars::ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 ) {
     let outputs: Outputs = Arc::default();
     let sink = outputs.clone();
@@ -82,20 +87,15 @@ fn collector() -> (
 fn extracts_a_set_pulling_each_later_volume_in_order() {
     for (version, stored) in cases() {
         let (expected, volumes) = build_set(version, stored);
-        let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
-        let mut pulled = Vec::new();
+        let first = Archive::open(volumes[0].clone()).unwrap();
+        let count = volumes.len();
+        let (pulled, later) =
+            recording(move |index| volumes.get(index).map(|bytes| Ok(bytes.clone().into())));
         let (outputs, open) = collector();
 
         first
-            .extract_with_volumes(
-                recording(&mut pulled, |index| {
-                    volumes
-                        .get(index)
-                        .map(|bytes| ArchiveReader::read_owned(bytes.clone()))
-                }),
-                ArchiveReadOptions::new(),
-                open,
-            )
+            .arriving(later)
+            .extract_to(reading::writers(open))
             .unwrap();
 
         assert_eq!(
@@ -104,14 +104,18 @@ fn extracts_a_set_pulling_each_later_volume_in_order() {
             "{version:?} stored={stored}"
         );
         // RAR 1.3 to 2.0 volumes have no end block to mark the last, so the iterator ending ends the set.
-        let mut wanted: Vec<_> = (1..volumes.len()).collect();
+        let mut wanted: Vec<_> = (1..count).collect();
         if matches!(
             version,
             ArchiveVersion::Rar13 | ArchiveVersion::Rar15 | ArchiveVersion::Rar20
         ) {
-            wanted.push(volumes.len());
+            wanted.push(count);
         }
-        assert_eq!(pulled, wanted, "{version:?} stored={stored}");
+        assert_eq!(
+            *pulled.lock().unwrap(),
+            wanted,
+            "{version:?} stored={stored}"
+        );
     }
 }
 
@@ -137,14 +141,13 @@ impl Seek for Retirable {
     }
 }
 
-fn retirable(bytes: &[u8]) -> (ParsedFile, Arc<AtomicBool>) {
+fn retirable(bytes: &[u8]) -> (Input, Arc<AtomicBool>) {
     let retired = Arc::new(AtomicBool::new(false));
-    let archive = ArchiveReader::read_reader(Retirable {
+    let volume = Input::reader(Retirable {
         data: std::io::Cursor::new(bytes.to_vec()),
         retired: retired.clone(),
-    })
-    .unwrap();
-    (archive, retired)
+    });
+    (volume, retired)
 }
 
 #[test]
@@ -153,20 +156,18 @@ fn never_reads_a_volume_again_once_the_next_is_pulled() {
         let (expected, volumes) = build_set(version, stored);
         let (first, first_retired) = retirable(&volumes[0]);
         let mut retired = vec![first_retired];
-        let mut pulled = Vec::new();
+        let (_, later) = recording(move |index| {
+            retired[index - 1].store(true, Ordering::SeqCst);
+            let (volume, flag) = retirable(volumes.get(index)?);
+            retired.push(flag);
+            Some(Ok(volume))
+        });
         let (outputs, open) = collector();
 
-        first
-            .extract_with_volumes(
-                recording(&mut pulled, |index| {
-                    retired[index - 1].store(true, Ordering::SeqCst);
-                    let (volume, flag) = retirable(volumes.get(index)?);
-                    retired.push(flag);
-                    Some(Ok(volume))
-                }),
-                ArchiveReadOptions::new(),
-                open,
-            )
+        Archive::open(first)
+            .unwrap()
+            .arriving(later)
+            .extract_to(reading::writers(open))
             .unwrap();
 
         assert_eq!(
@@ -179,21 +180,19 @@ fn never_reads_a_volume_again_once_the_next_is_pulled() {
 
 fn extract_from_bytes(
     volumes: &[Vec<u8>],
-    options: ArchiveReadOptions<'_>,
-    mut deliver: impl FnMut(usize, ParsedFile) -> Option<ParsedFile> + Send,
-) -> (rars::Result<()>, Vec<usize>) {
-    let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
-    let mut pulled = Vec::new();
+    options: ReadOptions<'_>,
+    mut deliver: impl FnMut(usize, Vec<u8>) -> Option<Vec<u8>> + Send + 'static,
+) -> (Result<()>, Vec<usize>) {
+    let first = Archive::open_with_options(volumes[0].clone(), options).unwrap();
+    let volumes = volumes.to_vec();
+    let (pulled, later) = recording(move |index| {
+        let volume = volumes.get(index)?.clone();
+        deliver(index, volume).map(|volume| Ok(volume.into()))
+    });
     let (_, open) = collector();
-    let result = first.extract_with_volumes(
-        recording(&mut pulled, |index| {
-            let volume = ArchiveReader::read_owned(volumes.get(index)?.clone()).unwrap();
-            deliver(index, volume).map(Ok)
-        }),
-        options,
-        open,
-    );
-    (result, pulled)
+    let result = first.arriving(later).extract_to(reading::writers(open));
+    let pulled = pulled.lock().unwrap().clone();
+    (result.map(drop), pulled)
 }
 
 #[test]
@@ -217,27 +216,23 @@ fn a_write_error_stops_a_stored_split_member_before_its_other_volumes() {
             .add_bytes(b"m0".to_vec(), data.clone(), None, None)
             .unwrap();
         let volumes = builder.build_volumes(None).unwrap();
-        let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
-        let mut pulled = Vec::new();
+        let first = Archive::open(volumes[0].clone()).unwrap();
+        let count = volumes.len();
+        let (pulled, later) =
+            recording(move |index| volumes.get(index).map(|bytes| Ok(bytes.clone().into())));
         let error = first
-            .extract_with_volumes(
-                recording(&mut pulled, |index| {
-                    let bytes = volumes.get(index)?;
-                    Some(ArchiveReader::read_owned(bytes.clone()))
-                }),
-                ArchiveReadOptions::new().with_threads(1),
-                |_| Ok(Box::new(Full) as Box<dyn Write>),
-            )
+            .with(|options| options.threads(1))
+            .arriving(later)
+            .extract_to(reading::writers(|_| Ok(Box::new(Full))))
             .unwrap_err();
         assert!(
             matches!(error.root_cause(), rars::Error::Io(io) if io.kind == std::io::ErrorKind::StorageFull),
             "{version:?}: {error:?}"
         );
         assert!(
-            pulled.len() < volumes.len() / 2,
-            "{version:?}: asked for {} of {}",
-            pulled.len(),
-            volumes.len()
+            pulled.lock().unwrap().len() < count / 2,
+            "{version:?}: asked for {} of {count}",
+            pulled.lock().unwrap().len()
         );
     }
 }
@@ -246,10 +241,9 @@ fn a_write_error_stops_a_stored_split_member_before_its_other_volumes() {
 fn volumes_ending_early_abort_the_set() {
     for (version, stored) in cases() {
         let (_, volumes) = build_set(version, stored);
-        let (result, pulled) =
-            extract_from_bytes(&volumes, ArchiveReadOptions::new(), |index, volume| {
-                (index != 2).then_some(volume)
-            });
+        let (result, pulled) = extract_from_bytes(&volumes, ReadOptions::new(), |index, volume| {
+            (index != 2).then_some(volume)
+        });
 
         assert!(result.is_err(), "{version:?} stored={stored}");
         assert_eq!(pulled, [1, 2], "{version:?} stored={stored}");
@@ -261,11 +255,11 @@ fn cancelling_while_waiting_for_a_volume_stops_before_the_next() {
     for (version, stored) in cases() {
         let (_, volumes) = build_set(version, stored);
         let token = rars::ReadCancellation::new();
-        let mut options = ArchiveReadOptions::new();
-        options.cancellation = Some(&token);
-        let (result, pulled) = extract_from_bytes(&volumes, options, |index, volume| {
+        let options = ReadOptions::new().cancellation(&token);
+        let cancelled = token.clone();
+        let (result, pulled) = extract_from_bytes(&volumes, options, move |index, volume| {
             if index == 2 {
-                token.cancel();
+                cancelled.cancel();
             }
             Some(volume)
         });
@@ -279,13 +273,10 @@ fn cancelling_while_waiting_for_a_volume_stops_before_the_next() {
     }
 }
 
-fn fixture(path: &str) -> ParsedFile {
-    ArchiveReader::read_path(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(path),
-    )
-    .unwrap()
+fn fixture(path: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(path)
 }
 
 #[test]
@@ -307,16 +298,19 @@ fn extracts_sets_made_by_rar_without_pulling_past_the_last_volume() {
     for set in sets {
         let volumes: Vec<_> = set.iter().map(|path| fixture(path)).collect();
         let (expected, open) = collector();
-        rars::extract_volumes_to(&volumes, None, open).unwrap();
+        Archive::open(volumes.clone())
+            .unwrap()
+            .extract_to(reading::writers(open))
+            .unwrap();
+        let count = volumes.len();
+        let first = Archive::open(&volumes[0]).unwrap();
+        let (pulled, later) =
+            recording(move |index| volumes.get(index).map(|path| Ok(path.into())));
         let (outputs, open) = collector();
-        let mut pulled = Vec::new();
 
-        volumes[0]
-            .extract_with_volumes(
-                recording(&mut pulled, |index| volumes.get(index).cloned().map(Ok)),
-                ArchiveReadOptions::new(),
-                open,
-            )
+        first
+            .arriving(later)
+            .extract_to(reading::writers(open))
             .unwrap();
 
         assert_eq!(
@@ -325,7 +319,12 @@ fn extracts_sets_made_by_rar_without_pulling_past_the_last_volume() {
             "{}",
             set[0]
         );
-        assert_eq!(pulled, (1..volumes.len()).collect::<Vec<_>>(), "{}", set[0]);
+        assert_eq!(
+            *pulled.lock().unwrap(),
+            (1..count).collect::<Vec<_>>(),
+            "{}",
+            set[0]
+        );
     }
 }
 
@@ -343,15 +342,12 @@ fn waits_for_volumes_delivered_by_another_thread() {
                 }
             })
         };
-        let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
+        let first = Archive::open(volumes[0].clone()).unwrap();
         let (outputs, open) = collector();
 
         first
-            .extract_with_volumes(
-                receive.into_iter().map(ArchiveReader::read_owned),
-                ArchiveReadOptions::new(),
-                open,
-            )
+            .arriving(receive.into_iter().map(|bytes: Vec<u8>| Ok(bytes.into())))
+            .extract_to(reading::writers(open))
             .unwrap();
         feeder.join().unwrap();
 
@@ -366,10 +362,11 @@ fn waits_for_volumes_delivered_by_another_thread() {
 #[test]
 fn refuses_a_rar5_volume_out_of_order() {
     let (_, volumes) = build_set(ArchiveVersion::Rar50, true);
+    let swapped = volumes[3].clone();
     let (result, pulled) =
-        extract_from_bytes(&volumes, ArchiveReadOptions::new(), |index, volume| {
+        extract_from_bytes(&volumes, ReadOptions::new(), move |index, volume| {
             if index == 2 {
-                Some(ArchiveReader::read_owned(volumes[3].clone()).unwrap())
+                Some(swapped.clone())
             } else {
                 Some(volume)
             }
@@ -387,29 +384,23 @@ fn refuses_a_rar5_volume_out_of_order() {
 fn reads_rar3_end_block_volume_numbers_and_refuses_a_volume_out_of_order() {
     // rars writes the end block RAR 3.93 does, with each volume's number.
     let (expected, volumes) = build_set(ArchiveVersion::Rar29, true);
-    let last = ArchiveReader::read_owned(volumes[3].clone()).unwrap();
-    let rars::ParsedFile::Rar15To40(archive) = &last else {
-        panic!("a RAR 2.9 volume");
-    };
-    assert_eq!(archive.end_volume_number(), Some(3));
+    let last = Archive::open(volumes[3].clone()).unwrap();
+    assert_eq!(last.as_rar15_40().unwrap().end_volume_number(), Some(3));
 
-    let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
+    let first = Archive::open(volumes[0].clone()).unwrap();
+    let later: Vec<_> = volumes[1..].iter().cloned().map(Input::from).collect();
     let (outputs, open) = collector();
     first
-        .extract_with_volumes(
-            volumes[1..]
-                .iter()
-                .map(|volume| ArchiveReader::read_owned(volume.clone())),
-            ArchiveReadOptions::new(),
-            open,
-        )
+        .arriving(later.into_iter().map(Ok))
+        .extract_to(reading::writers(open))
         .unwrap();
     assert_eq!(*outputs.lock().unwrap(), expected);
 
+    let swapped = volumes[3].clone();
     let (result, pulled) =
-        extract_from_bytes(&volumes, ArchiveReadOptions::new(), |index, volume| {
+        extract_from_bytes(&volumes, ReadOptions::new(), move |index, volume| {
             if index == 2 {
-                Some(ArchiveReader::read_owned(volumes[3].clone()).unwrap())
+                Some(swapped.clone())
             } else {
                 Some(volume)
             }
@@ -425,27 +416,27 @@ fn reads_rar3_end_block_volume_numbers_and_refuses_a_volume_out_of_order() {
 #[test]
 fn a_set_given_whole_reports_a_swapped_volume_from_every_reader() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
-        let (_, volumes) = build_set(version, true);
-        let mut archives: Vec<ParsedFile> = volumes
-            .iter()
-            .map(|volume| ArchiveReader::read_owned(volume.clone()).unwrap())
-            .collect();
-        archives.swap(1, 2);
-        let out_of_order = |result: rars::Result<()>| {
+        let (expected, mut volumes) = build_set(version, true);
+        volumes.swap(1, 2);
+        let archive = Archive::open(volumes).unwrap();
+        let out_of_order = |result: Result<()>| {
             assert!(
                 matches!(&result, Err(error @ rars::Error::InVolume { index: 1, .. })
                     if error.root_cause() == &rars::Error::VolumeOutOfOrder),
                 "{version:?}: {result:?}"
             );
         };
-        out_of_order(rars::volume_members(&archives).map(drop));
+        out_of_order(archive.members().map(drop));
         let (_, open) = collector();
-        out_of_order(rars::extract_volumes_to(&archives, None, open));
-        out_of_order(rars::test_volumes_with_options(
-            &archives,
-            ArchiveReadOptions::new(),
-        ));
-        out_of_order(rars::read_volume_member_at(&archives, 0, None).map(drop));
+        out_of_order(archive.extract_to(reading::writers(open)).map(drop));
+        out_of_order(archive.test());
+        let (_, open) = collector();
+        let last = [expected.len() - 1];
+        out_of_order(
+            archive
+                .extract_members_to(&last, reading::writers(open))
+                .map(drop),
+        );
     }
 }
 
@@ -453,14 +444,14 @@ fn a_set_given_whole_reports_a_swapped_volume_from_every_reader() {
 fn volumes_without_a_recorded_number_cannot_be_reported_out_of_order() {
     for version in [ArchiveVersion::Rar13, ArchiveVersion::Rar20] {
         let (_, volumes) = build_set(version, true);
-        let (result, _) =
-            extract_from_bytes(&volumes, ArchiveReadOptions::new(), |index, volume| {
-                if index == 2 {
-                    Some(ArchiveReader::read_owned(volumes[3].clone()).unwrap())
-                } else {
-                    Some(volume)
-                }
-            });
+        let swapped = volumes[3].clone();
+        let (result, _) = extract_from_bytes(&volumes, ReadOptions::new(), move |index, volume| {
+            if index == 2 {
+                Some(swapped.clone())
+            } else {
+                Some(volume)
+            }
+        });
         let error = result.expect_err("a swapped set fails somewhere");
         assert_ne!(
             error.root_cause(),
@@ -479,10 +470,9 @@ fn volumes_without_a_recorded_number_cannot_be_reported_out_of_order() {
 fn a_missing_volume_is_reported_the_same_inside_and_between_members() {
     let (_, volumes) = build_set(ArchiveVersion::Rar50, true);
     for missing in 1..volumes.len() {
-        let (result, _) =
-            extract_from_bytes(&volumes, ArchiveReadOptions::new(), |index, volume| {
-                (index != missing).then_some(volume)
-            });
+        let (result, _) = extract_from_bytes(&volumes, ReadOptions::new(), move |index, volume| {
+            (index != missing).then_some(volume)
+        });
         assert!(
             matches!(&result, Err(error @ rars::Error::InVolume { index, .. })
                 if *index == missing && error.root_cause() == &rars::Error::MissingVolume),
@@ -503,14 +493,15 @@ fn a_later_volume_whose_headers_cannot_be_read_is_named() {
             damages.push(flipped);
         }
         for damaged in damages {
-            let unreadable = ArchiveReader::read_owned(damaged.clone()).unwrap_err();
-            let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
-            let later = volumes[1..].iter().enumerate().map(|(index, volume)| {
-                ArchiveReader::read_owned(if index == 1 { &damaged } else { volume }.clone())
-            });
+            let unreadable = Archive::open(damaged.clone()).unwrap_err();
+            let first = Archive::open(volumes[0].clone()).unwrap();
+            let mut later = volumes[1..].to_vec();
+            later[1] = damaged;
+            let later = later.into_iter().map(|volume| Ok(volume.into()));
             let (_, open) = collector();
             let error = first
-                .extract_with_volumes(later, ArchiveReadOptions::new(), open)
+                .arriving(later)
+                .extract_to(reading::writers(open))
                 .unwrap_err();
             assert_eq!(error.volume_index(), Some(2), "{version:?}: {error}");
             assert_eq!(error.root_cause(), unreadable.root_cause(), "{version:?}");
@@ -528,8 +519,11 @@ fn rar3_volumes_rars_writes_record_their_numbers() {
         volumes
             .iter()
             .map(|volume| {
-                let archive =
-                    rars::rar15_40::Archive::parse_with_password(volume, password).unwrap();
+                let archive = rars::rar15_40::Archive::parse_with_options(
+                    volume,
+                    reading::password(password),
+                )
+                .unwrap();
                 let Some(rars::rar15_40::Block::End(end)) = archive.blocks.last() else {
                     panic!("the volume ends in its end block");
                 };
@@ -578,6 +572,30 @@ fn rar3_volumes_rars_writes_record_their_numbers() {
     assert_eq!(numbers(&[single], None), [None]);
 }
 
+struct Held {
+    data: std::io::Cursor<Vec<u8>>,
+    index: usize,
+    dropped: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Read for Held {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.data.read(buf)
+    }
+}
+
+impl Seek for Held {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(from)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.dropped.lock().unwrap().push(self.index);
+    }
+}
+
 #[test]
 fn completion_releases_prefetched_volumes_after_the_split_member() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
@@ -588,61 +606,32 @@ fn completion_releases_prefetched_volumes_after_the_split_member() {
         builder
             .add_bytes(b"split".to_vec(), data.clone(), None, None)
             .unwrap();
-        let bytes = builder.build_volumes(None).unwrap();
-        let last = bytes.len() - 1;
-        assert!(last >= 2);
-        let (archives, retired): (Vec<_>, Vec<_>) = bytes
-            .iter()
-            .enumerate()
-            .map(|(index, bytes)| {
-                let (mut archive, retired) = retirable(bytes);
-                if index != last {
-                    // Stdin volumes carry the unpacked size only in the final header.
-                    match &mut archive {
-                        ParsedFile::Rar15To40(volume) => {
-                            for block in &mut volume.blocks {
-                                if let rars::rar15_40::Block::File(file) = block {
-                                    file.block.flags |= 0x0100;
-                                    file.unp_size = u64::MAX;
-                                    assert_eq!(file.known_unp_size(), None);
-                                }
-                            }
-                        }
-                        ParsedFile::Rar50Plus(volume) => {
-                            for block in &mut volume.blocks {
-                                if let rars::rar50::Block::File(file) = block {
-                                    file.file_flags |= 0x0008;
-                                    assert_eq!(file.known_unpacked_size(), None);
-                                }
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                (archive, retired)
-            })
-            .unzip();
-        let completed = Mutex::new(Vec::new());
+        // Only the last header has the unpacked size, so a limit has every volume read for it first.
+        let volumes = crate::stdin_volume_sets::from_stdin(builder.build_volumes(None).unwrap());
+        assert!(volumes.len() > 2);
+        let count = volumes.len();
+        let first = Archive::open(volumes[0].clone()).unwrap();
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::clone(&dropped);
         let (outputs, open) = collector();
-        archives[0]
-            .extract_with_volumes_and_completion(
-                archives[1..].iter().map(|archive| {
-                    assert!(completed.lock().unwrap().is_empty());
-                    Ok(archive.clone())
-                }),
-                ArchiveReadOptions::new().with_max_total_output_bytes(data.len() as u64),
-                open,
-                |index| {
-                    retired[index].store(true, Ordering::SeqCst);
-                    completed.lock().unwrap().push(index);
-                },
-            )
+        let written = Arc::clone(&outputs);
+        let (pulled, later) = recording(move |index| {
+            assert!(written.lock().unwrap().values().all(Vec::is_empty));
+            assert!(held.lock().unwrap().is_empty());
+            Some(Ok(Input::reader(Held {
+                data: std::io::Cursor::new(volumes.get(index)?.clone()),
+                index,
+                dropped: Arc::clone(&held),
+            })))
+        });
+        first
+            .with(|options| options.max_total_output_bytes(data.len() as u64))
+            .arriving(later)
+            .extract_to(reading::writers(open))
             .unwrap();
+        assert_eq!(*pulled.lock().unwrap(), (1..count).collect::<Vec<_>>());
         assert_eq!(outputs.lock().unwrap()[b"split".as_slice()], data);
-        assert_eq!(
-            completed.into_inner().unwrap(),
-            (0..archives.len()).collect::<Vec<_>>()
-        );
+        assert_eq!(*dropped.lock().unwrap(), (1..count).collect::<Vec<_>>());
     }
 }
 
@@ -683,17 +672,15 @@ fn stored_split_on_disk(
 }
 
 fn extract_paths(paths: &[std::path::PathBuf], threads: usize) -> (Members, Option<String>) {
-    let volumes: Vec<ParsedFile> = paths
-        .iter()
-        .map(|path| ArchiveReader::read_path(path).unwrap())
-        .collect();
     let outputs: Outputs = Arc::default();
-    let result = volumes[0].extract_with_volumes_and_completion(
-        volumes[1..].iter().cloned().map(Ok),
-        ArchiveReadOptions::default().with_threads(threads),
-        |meta| Ok(Box::new(CollectByName(outputs.clone(), meta.name.clone())) as Box<dyn Write>),
-        |_| {},
-    );
+    let later: Vec<_> = paths[1..].iter().map(Input::from).collect();
+    let result = Archive::open(&paths[0])
+        .unwrap()
+        .with(|options| options.threads(threads))
+        .arriving(later.into_iter().map(Ok))
+        .extract_to(reading::writers(|meta| {
+            Ok(Box::new(CollectByName(outputs.clone(), meta.name.clone())))
+        }));
     let members = std::mem::take(&mut *outputs.lock().unwrap());
     (members, result.err().map(|error| error.to_string()))
 }

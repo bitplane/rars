@@ -4,14 +4,15 @@ use crate::family_writers::rar15_40::{
     write_stored_volumes_to, write_volumes_to, StreamingEntry, WriterOptions,
 };
 use rars::crc32::Crc32;
-use rars::rar15_40::{Archive, Block, EntrySource, VolumeOutput, VolumeSink};
-use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, FeatureSet, MemberCoding, WriterResources,
-};
+use rars::rar15_40::{self, Block, EntrySource, VolumeOutput, VolumeSink};
+#[cfg(feature = "encryption")]
+use rars::ReadOptions;
+use rars::{Archive, ArchiveVersion, FeatureSet, MemberCoding, WriterResources};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::reading;
 use crate::scratch;
 use crate::unrar;
 
@@ -133,7 +134,7 @@ fn a_stored_member_over_4_gib_splits_across_volumes_with_large_headers() {
     let mut packed_total = 0;
     for (index, path) in sink.paths.iter().enumerate() {
         assert!(std::fs::metadata(path).unwrap().len() <= VOLUME_SIZE as u64);
-        let archive = Archive::parse_path(path).unwrap();
+        let archive = rar15_40::Archive::parse_path(path).unwrap();
         let files: Vec<_> = archive.files().collect();
         let [file] = files.as_slice() else {
             panic!("volume {index} has {} file headers", files.len());
@@ -261,7 +262,7 @@ fn compressed_set_round_trip(password: Option<&[u8]>, header_encryption: bool) {
     if !header_encryption {
         let last = sink.paths.len() - 1;
         for (index, path) in sink.paths.iter().enumerate() {
-            let archive = Archive::parse_path(path).unwrap();
+            let archive = rar15_40::Archive::parse_path(path).unwrap();
             let files: Vec<_> = archive.files().collect();
             let [file] = files.as_slice() else {
                 panic!("volume {index} has {} file headers", files.len());
@@ -272,22 +273,17 @@ fn compressed_set_round_trip(password: Option<&[u8]>, header_encryption: bool) {
             assert_eq!(file.is_split_after(), index < last, "volume {index}");
         }
     }
-    let options = || match password {
-        Some(password) => ArchiveReadOptions::with_password(password),
-        None => ArchiveReadOptions::default(),
-    };
-    let archives: Vec<_> = sink
-        .paths
-        .iter()
-        .map(|path| ArchiveReader::read_path_with_options(path, options()).unwrap())
-        .collect();
-    let sizes: Vec<_> = rars::volume_members(&archives)
+    let paths: Vec<_> = sink.paths.iter().map(PathBuf::as_path).collect();
+    let options = reading::password(password);
+    let archive = Archive::open_with_options(paths, options).unwrap();
+    let sizes: Vec<_> = archive
+        .members()
         .unwrap()
-        .into_iter()
+        .iter()
         .map(|member| member.meta.unpacked_size)
         .collect();
     assert_eq!(sizes, [SIZE]);
-    rars::test_volumes_with_options(&archives, options()).unwrap();
+    archive.test().unwrap();
 
     if let Some(mut unrar) = unrar::command() {
         unrar.arg("t");
@@ -338,14 +334,16 @@ fn an_encrypted_rar20_member_just_under_4_gib_fills_one_large_volume() {
     .unwrap();
 
     assert_eq!(sink.paths.len(), 1);
-    let options = || ArchiveReadOptions::with_password(b"secret");
-    let archive = ArchiveReader::read_path_with_options(&sink.paths[0], options()).unwrap();
+    let options = ReadOptions::new().password(b"secret");
+    let archive = Archive::open_with_options(&sink.paths[0], options).unwrap();
     let sizes: Vec<_> = archive
         .members()
+        .unwrap()
+        .iter()
         .map(|member| member.meta.unpacked_size)
         .collect();
     assert_eq!(sizes, [size]);
-    rars::test_volumes_with_options(&[archive], options()).unwrap();
+    archive.test().unwrap();
 
     if let Some(mut unrar) = unrar::command() {
         let result = unrar

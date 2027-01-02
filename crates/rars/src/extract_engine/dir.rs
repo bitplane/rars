@@ -1,6 +1,4 @@
-use super::volumes::{
-    read_segments, walk_selected_volumes, walk_volumes, Segment, VolumeSet, Volumes,
-};
+use super::volumes::{read_segments, Segment};
 use super::{restore_output_metadata, ExtractEngine, Warning};
 use crate::extract_dir::{ExtractError, ExtractedDir, OnLeftOut, SkippedLink};
 use crate::member::Place;
@@ -32,7 +30,7 @@ pub struct DirMode {
     pub careful: bool,
 }
 
-/// The engine behind [`crate::ParsedFile::extract_to_dir`] and the Python binding's `extractall`.
+/// The engine behind [`crate::Archive::extract_all`] and the Python binding's `extractall`.
 /// Stages each file and publishes it once verified, so a hard link or FIFO at the destination
 /// is never written through, unless writing in place.
 pub struct DirExtraction<'a> {
@@ -125,7 +123,11 @@ impl<'a> DirExtraction<'a> {
     }
 
     /// See [`ExtractEngine::mark_of_the_web`].
-    pub fn mark_of_the_web(&mut self, archive: &crate::ParsedFile, policy: crate::MarkOfTheWeb) {
+    pub(crate) fn mark_of_the_web(
+        &mut self,
+        archive: &crate::ParsedFile,
+        policy: crate::MarkOfTheWeb,
+    ) {
         if let Some(path) = archive.file_source_path() {
             self.engine.mark_of_the_web(path, policy);
         }
@@ -211,7 +213,7 @@ impl<'a> DirExtraction<'a> {
     }
 }
 
-/// Where [`extract_archive`] writes: [`DirExtraction`], or a wrapper around an engine.
+/// Where directory extraction writes: [`DirExtraction`], or a wrapper around an engine.
 pub trait Outputs {
     fn open(&mut self, meta: &crate::ExtractedEntryMeta) -> crate::Result<Box<dyn Write + Send>>;
     fn settle(&mut self, outcome: Settled) -> crate::Result<()>;
@@ -273,7 +275,7 @@ impl Outputs for DirExtraction<'_> {
 }
 
 /// The one choice of decode path for directory extraction, so the library, Python and the CLI agree.
-pub fn extract_archive(
+pub(crate) fn extract_archive(
     archive: &crate::ParsedFile,
     read: crate::ArchiveReadOptions<'_>,
     select: Option<&Select<'_>>,
@@ -304,42 +306,6 @@ pub fn extract_archive(
     crate::output_links::extract_settled(archive, read, select, open, link, settled)
 }
 
-/// [`extract_archive`] for a volume set, read in one pass. An opened, non-solid set's members
-/// that lie wholly inside a volume decode as that volume's own archive would.
-pub fn extract_volumes(
-    set: impl Volumes,
-    read: crate::ArchiveReadOptions<'_>,
-    outputs: &Mutex<impl Outputs + Send>,
-) -> crate::Result<()> {
-    if let Some(volumes) = set.opened() {
-        if let Some(segments) = super::volumes::segments(volumes, &[], &[], &read) {
-            return extract_segments(volumes, segments, read, outputs, |read, at, open, link| {
-                let run = crate::volume_extract::VolumeSelection {
-                    volume: at.volume,
-                    first_file: at.file,
-                    members: 1,
-                };
-                walk_run(volumes, &mut std::iter::empty(), run, read, open, link)
-            });
-        }
-    }
-    settle_volumes(read, outputs, |read, open, link| {
-        walk_volumes(set, read, &mut |_, meta| open(meta), link)
-    })
-}
-
-/// [`extract_volumes`] for the members in `selected`.
-pub fn extract_selected_volumes(
-    set: VolumeSet<'_>,
-    read: crate::ArchiveReadOptions<'_>,
-    selected: &HashSet<usize>,
-    outputs: &Mutex<impl Outputs + Send>,
-) -> crate::Result<()> {
-    settle_volumes(read, outputs, |read, open, link| {
-        walk_selected_volumes(set, read, selected, &mut |_, meta| open(meta), link)
-    })
-}
-
 /// Members outside every run are never read, so their data may be missing. The last
 /// run goes on into the volumes `arriving` after `volumes`.
 #[cfg(any(unix, windows))]
@@ -368,30 +334,19 @@ fn extract_run(
     read: crate::ArchiveReadOptions<'_>,
     outputs: &Mutex<impl Outputs + Send>,
 ) -> crate::Result<()> {
-    settle_volumes(read, outputs, |read, open, link| {
-        walk_run(volumes, arriving, run, read, open, link)
-    })
-}
-
-fn walk_run(
-    volumes: &[crate::ParsedFile],
-    arriving: &mut (dyn Iterator<Item = crate::Result<crate::ParsedFile>> + Send),
-    run: crate::volume_extract::VolumeSelection,
-    read: crate::ArchiveReadOptions<'_>,
-    open: &mut OpenOutput<'_>,
-    link: &mut MakeLink<'_>,
-) -> crate::Result<()> {
     let (first, later) = volumes[run.volume..]
         .split_first()
         .ok_or(crate::Error::InvalidHeader("volume set is empty"))?;
-    first.extract_volume_feed(
-        later.iter().cloned().map(Ok).chain(arriving),
-        read,
-        open,
-        crate::extraction_links::Links::Emit(link),
-        None,
-        crate::volume_extract::VolumeInput::Selected(run),
-    )
+    settle_volumes(read, outputs, |read, open, link| {
+        first.extract_volume_feed(
+            later.iter().cloned().map(Ok).chain(arriving),
+            read,
+            open,
+            crate::extraction_links::Links::Emit(link),
+            None,
+            crate::volume_extract::VolumeInput::Selected(run),
+        )
+    })
 }
 
 /// `walk_split` reads the one member at a place, which goes on into later volumes.

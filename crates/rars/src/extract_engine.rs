@@ -10,12 +10,10 @@ use crate::output_links::{
 use crate::output_staging::{check_symlink_at_destination, refused_output};
 use crate::output_staging::{ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
-pub use dir::{
-    extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
-};
-pub(crate) use dir::{extract_segments, settle_volumes};
+pub(crate) use dir::{extract_archive, extract_segments, settle_volumes};
 #[cfg(any(unix, windows))]
 pub(crate) use dir::{extract_volume_runs, LinkTarget};
+pub use dir::{DirExtraction, DirMode, Outputs};
 #[cfg(any(unix, windows))]
 pub(crate) use publisher::{AlreadyThere, PlacingReport};
 pub use publisher::{Ended, OutputKind, PublishReport, Uncreated, UncreatedReport};
@@ -28,9 +26,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 pub(crate) use volumes::{read_segments, segments, Segment};
-pub use volumes::{
-    walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSet, Volumes,
-};
 
 pub type Selection<'a> = dyn Fn(&crate::ExtractedEntryMeta) -> bool + Send + 'a;
 

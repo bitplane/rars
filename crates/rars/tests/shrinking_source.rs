@@ -2,8 +2,8 @@
 
 use rars::atomic64::AtomicU64;
 use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ExtractionDecision,
-    ExtractionOutcome, ParsedFile,
+    Archive, ArchiveMember, ArchiveVersion, Builder, ExtractionDecision, ExtractionOutcome, Input,
+    ReadOptions,
 };
 use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -87,11 +87,6 @@ fn extract_single_members_from_a_shrinking_reader() {
         }
     }
     check_path(&members);
-
-    let docs = include_str!("../src/lib.rs");
-    assert!(
-        docs.contains("For solid archives, the source's contents and length must remain unchanged")
-    );
 }
 
 fn check_reader(
@@ -136,73 +131,74 @@ fn check_reader(
         end: end.clone(),
         pos: 0,
     };
-    let options = password.map_or_else(ArchiveReadOptions::new, ArchiveReadOptions::with_password);
+    let options = crate::reading::password(password);
     let archive = if encrypted_headers {
-        ArchiveReader::read_reader_with_options(source, options)
+        Archive::open_with_options(Input::reader(source), options.clone())
     } else {
-        ArchiveReader::read_reader(source)
+        Archive::open(Input::reader(source))
     }
     .unwrap_or_else(|error| panic!("{case}: parse: {error}"));
 
     assert_eq!(
-        archive.comment(password).unwrap().as_deref(),
+        archive
+            .with(|_| options.clone())
+            .comment()
+            .unwrap()
+            .as_deref(),
         Some(comment.as_slice()),
         "{case}"
     );
-    let packed: Vec<_> = match &archive {
-        ParsedFile::Rar13(raw) => raw
-            .entries
+    let packed: Vec<_> = if let Some(raw) = archive.as_rar13() {
+        raw.entries
             .iter()
             .map(|entry| (entry.packed_range.end, entry.is_stored()))
-            .collect(),
-        ParsedFile::Rar15To40(raw) => {
-            assert_eq!(
-                raw.main.has_encrypted_headers(),
-                encrypted_headers,
-                "{case}"
-            );
-            raw.files()
-                .map(|file| (file.packed_range.end, file.is_stored()))
-                .collect()
-        }
-        ParsedFile::Rar50Plus(raw) => {
-            assert_eq!(raw.main.encrypted_headers, encrypted_headers, "{case}");
-            let locator = raw.main.locator().unwrap();
-            assert_eq!(
-                locator.quick_open_offset.is_some_and(|offset| offset > 0),
-                !encrypted_headers,
-                "{case}"
-            );
-            #[cfg(feature = "recovery")]
-            assert!(
-                locator
-                    .recovery_record_offset
-                    .is_some_and(|offset| offset > 0),
-                "{case}"
-            );
-            raw.files()
-                .map(|file| (file.block.data_range.end, file.is_stored()))
-                .collect()
-        }
-        _ => unreachable!("unexpected archive family"),
+            .collect()
+    } else if let Some(raw) = archive.as_rar15_40() {
+        assert_eq!(
+            raw.main.has_encrypted_headers(),
+            encrypted_headers,
+            "{case}"
+        );
+        raw.files()
+            .map(|file| (file.packed_range.end, file.is_stored()))
+            .collect()
+    } else {
+        let raw = archive.as_rar50().unwrap();
+        assert_eq!(raw.main.encrypted_headers, encrypted_headers, "{case}");
+        let locator = raw.main.locator().unwrap();
+        assert_eq!(
+            locator.quick_open_offset.is_some_and(|offset| offset > 0),
+            !encrypted_headers,
+            "{case}"
+        );
+        #[cfg(feature = "recovery")]
+        assert!(
+            locator
+                .recovery_record_offset
+                .is_some_and(|offset| offset > 0),
+            "{case}"
+        );
+        raw.files()
+            .map(|file| (file.block.data_range.end, file.is_stored()))
+            .collect()
     };
     assert_eq!(packed.len(), members.len(), "{case}");
     for ((name, expected), &(packed_end, is_stored)) in members.iter().zip(&packed).rev() {
         assert_eq!(is_stored, stored, "{case}");
         end.store(packed_end as u64, Relaxed);
-        assert_eq!(extract(&archive, options, name, &case), *expected, "{case}");
+        assert_eq!(
+            extract(&archive, options.clone(), name, &case),
+            *expected,
+            "{case}"
+        );
     }
 }
 
-fn extract(
-    archive: &ParsedFile,
-    options: ArchiveReadOptions<'_>,
-    name: &[u8],
-    case: &str,
-) -> Vec<u8> {
+fn extract(archive: &Archive<'_>, options: ReadOptions<'_>, name: &[u8], case: &str) -> Vec<u8> {
     let output = Output::default();
     let outcome = archive
-        .extract_with_control(options, |member| {
+        .with(|_| options)
+        .extract_to(|member: &ArchiveMember| {
             if member.meta.name == name {
                 Ok(ExtractionDecision::Extract(Box::new(output.clone())))
             } else {
@@ -212,6 +208,37 @@ fn extract(
         .unwrap_or_else(|error| panic!("{case}, member {name:?}: {error}"));
     assert_eq!(outcome, ExtractionOutcome::Complete, "{case}");
     output.0.take()
+}
+
+#[test]
+fn a_member_that_arrives_after_another_was_read_is_read_as_it_is_now() {
+    for version in ArchiveVersion::ALL {
+        let members = [
+            (b"first".as_slice(), b"here already".to_vec()),
+            (b"second".as_slice(), b"arrives later".to_vec()),
+        ];
+        let mut builder = Builder::new(version).store(true);
+        for (name, data) in &members {
+            builder
+                .add_bytes(name.to_vec(), data.clone(), None, None)
+                .unwrap();
+        }
+        let bytes = builder.to_bytes().unwrap();
+        let mut partial = bytes.clone();
+        let at = bytes
+            .windows(members[1].1.len())
+            .position(|window| window == members[1].1)
+            .unwrap();
+        partial[at..at + members[1].1.len()].fill(0);
+        let dir = scratch::case("arriving-source");
+        let path = dir.join("archive.rar");
+        std::fs::write(&path, partial).unwrap();
+        let archive = Archive::open(&path).unwrap();
+        let listed = archive.members().unwrap();
+        assert_eq!(archive.read(&listed[0]).unwrap(), members[0].1, "{version}");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(archive.read(&listed[1]).unwrap(), members[1].1, "{version}");
+    }
 }
 
 fn check_path(members: &[(&[u8], Vec<u8>)]) {
@@ -228,7 +255,7 @@ fn check_path(members: &[(&[u8], Vec<u8>)]) {
     let path = dir.join("archive.rar");
     std::fs::write(&path, builder.to_bytes().unwrap()).unwrap();
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    let archive = ArchiveReader::read_path(path).unwrap();
+    let archive = Archive::open(path).unwrap();
     let packed_ends: Vec<_> = archive
         .as_rar50()
         .unwrap()
@@ -236,14 +263,14 @@ fn check_path(members: &[(&[u8], Vec<u8>)]) {
         .map(|file| file.block.data_range.end as u64)
         .collect();
     assert_eq!(packed_ends.len(), members.len());
-    let options = ArchiveReadOptions::new();
+    let options = ReadOptions::new();
 
     // Probe a full-length file so a successful short read at EOF cannot hide
     // speculative reads into the next member. Linux counts bytes per thread.
     #[cfg(target_os = "linux")]
     if let Some((before, sample_len)) = thread_bytes_read() {
         let (name, expected) = &members[0];
-        let output = extract(&archive, options, name, "read_path");
+        let output = extract(&archive, options.clone(), name, "read_path");
         let (after, _) = thread_bytes_read().unwrap();
         let read = after - before - sample_len;
         let packed_end = packed_ends[0];
@@ -256,7 +283,10 @@ fn check_path(members: &[(&[u8], Vec<u8>)]) {
 
     for ((name, expected), packed_end) in members.iter().zip(packed_ends).rev() {
         file.set_len(packed_end).unwrap();
-        assert_eq!(extract(&archive, options, name, "read_path"), *expected);
+        assert_eq!(
+            extract(&archive, options.clone(), name, "read_path"),
+            *expected
+        );
     }
 }
 
@@ -289,7 +319,7 @@ fn extract_large_member_from_a_truncated_path_in_rayon_pools() {
     builder.write_to_path(&path, None).unwrap();
     drop(builder);
 
-    let archive = ArchiveReader::read_path(&path).unwrap();
+    let archive = Archive::open(&path).unwrap();
     let mut files = archive.as_rar50().unwrap().files();
     let first = files.next().unwrap();
     assert!(!first.is_stored());
@@ -308,10 +338,11 @@ fn extract_large_member_from_a_truncated_path_in_rayon_pools() {
             .num_threads(threads)
             .build()
             .unwrap();
-        let options = ArchiveReadOptions::new()
-            .with_threads(threads)
-            .with_rar50_decode_workers(threads);
-        let output = pool.install(|| extract(&archive, options, b"large.txt", "truncated path"));
+        let options = ReadOptions::new()
+            .threads(threads)
+            .rar50_decode_workers(threads);
+        let output =
+            pool.install(|| extract(&archive, options.clone(), b"large.txt", "truncated path"));
         assert!(output == expected, "truncated path with {threads} threads");
     }
 }

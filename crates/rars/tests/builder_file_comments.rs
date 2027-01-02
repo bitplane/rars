@@ -1,10 +1,24 @@
 #![cfg(feature = "write")]
 
-use crate::rewriting::Rewriting;
-use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile,
-    ReadCancellation,
-};
+use crate::reading;
+#[cfg(feature = "encryption")]
+use crate::rewriting::kept_settings;
+use rars::{Archive, ArchiveVersion, Builder, ErrorKind, ReadCancellation, ReadOptions};
+
+fn member_comments(archive: &Archive<'_>) -> rars::Result<Vec<Option<Vec<u8>>>> {
+    let members = archive.members()?.iter();
+    members
+        .map(|member| archive.member_comment(member))
+        .collect()
+}
+
+fn comment_encryption(archive: &Archive<'_>) -> Vec<bool> {
+    let services = archive.as_rar50().unwrap().services();
+    services
+        .filter(|service| service.name == b"CMT")
+        .map(|service| service.encrypted)
+        .collect()
+}
 
 #[test]
 #[cfg(feature = "recovery")]
@@ -18,18 +32,14 @@ fn recovery_service_does_not_change_rar5_member_comments() {
     builder
         .set_file_comment(b"file", Some(b"note".to_vec()))
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let ParsedFile::Rar50Plus(ref rar50) = archive else {
-        unreachable!()
-    };
-    assert!(rar50.blocks.iter().any(
-        |block| matches!(block, rars::rar50::Block::Service(service) if service.name == b"RR")
-    ));
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    let rar50 = archive.as_rar50().unwrap();
+    assert!(rar50.services().any(|service| service.name == b"RR"));
     assert_eq!(
-        archive.member_comments(None).unwrap(),
+        member_comments(&archive).unwrap(),
         vec![Some(b"note".to_vec())]
     );
-    assert_eq!(archive.member_comment_encryption(), [false]);
+    assert_eq!(comment_encryption(&archive), [false]);
 }
 
 #[test]
@@ -41,18 +51,22 @@ fn rar5_comment_before_first_file_belongs_to_archive() {
     builder
         .set_file_comment(b"file", Some(b"note".to_vec()))
         .unwrap();
-    let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let ParsedFile::Rar50Plus(ref mut rar50) = archive else {
-        unreachable!()
+    let mut bytes = builder.to_bytes().unwrap();
+    let rar50 = rars::rar50::Archive::parse(&bytes).unwrap();
+    let rars::rar50::Block::File(file) = &rar50.blocks[1] else {
+        panic!("the member comes first");
     };
-    assert!(matches!(rar50.blocks[1], rars::rar50::Block::File(_)));
-    assert!(matches!(rar50.blocks[2], rars::rar50::Block::Service(_)));
-    rar50.blocks.swap(1, 2);
+    let rars::rar50::Block::Service(comment) = &rar50.blocks[2] else {
+        panic!("its comment follows it");
+    };
+    let (file, comment) = (&file.block, &comment.block);
+    bytes[file.offset..comment.data_range.end].rotate_left(comment.offset - file.offset);
+    let archive = Archive::open(bytes).unwrap();
 
-    assert_eq!(archive.comment(None).unwrap(), Some(b"note".to_vec()));
-    assert_eq!(archive.member_comments(None).unwrap(), vec![None]);
-    assert_eq!(archive.member_comment_encryption(), [false]);
-    assert!(archive.rewrite_issues().is_empty());
+    assert_eq!(archive.comment().unwrap(), Some(b"note".to_vec()));
+    assert_eq!(member_comments(&archive).unwrap(), vec![None]);
+    assert_eq!(comment_encryption(&archive), [false]);
+    assert!(archive.rewrite_preservation_issues().is_empty());
 }
 
 #[test]
@@ -80,23 +94,15 @@ fn comments_follow_renames_and_round_trip_through_supported_writers() {
                 .unwrap();
             builder.set_file_comment(b"second", Some(vec![])).unwrap();
             builder.rename(b"first", b"renamed".to_vec()).unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
             assert_eq!(
-                archive.member_comments(None).unwrap(),
+                member_comments(&archive).unwrap(),
                 vec![Some(b"note\xff".to_vec()), Some(vec![])],
                 "{version:?}"
             );
             assert_eq!(
-                archive.member_comment_at(0, None).unwrap(),
-                Some(b"note\xff".to_vec())
-            );
-            assert_eq!(
-                archive.read_member(b"renamed", None).unwrap().unwrap(),
+                reading::read(&archive, b"renamed").unwrap().unwrap(),
                 b"payload"
-            );
-            assert_eq!(
-                archive.member_comment_at(2, None).unwrap_err().kind(),
-                ErrorKind::EntryNotFound
             );
         }
     }
@@ -124,10 +130,10 @@ fn encrypted_headers_reject_incompatible_embedded_comments() {
         ));
         builder.set_file_comment(b"file", None).unwrap();
         let builder = builder.header_encryption(false).password(None);
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        assert_eq!(archive.member_comments(None).unwrap(), vec![None]);
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        assert_eq!(member_comments(&archive).unwrap(), vec![None]);
         assert_eq!(
-            archive.read_member(b"file", None).unwrap().unwrap(),
+            reading::read(&archive, b"file").unwrap().unwrap(),
             b"payload"
         );
     }
@@ -171,24 +177,24 @@ fn rar5_file_comments_follow_output_encryption_and_can_be_removed() {
     builder
         .set_file_comment(b"file", Some(b"private note".to_vec()))
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     assert_eq!(
-        archive.member_comment_at(0, None).unwrap_err().kind(),
+        member_comments(&archive).unwrap_err().kind(),
         ErrorKind::PasswordRequired
     );
     assert_eq!(
-        archive.member_comment_at(0, Some(b"secret")).unwrap(),
-        Some(b"private note".to_vec())
+        member_comments(&archive.with(|options| options.password(b"secret"))).unwrap(),
+        [Some(b"private note".to_vec())]
     );
     builder.set_file_comment(b"file", Some(vec![])).unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     assert_eq!(
-        archive.member_comment_at(0, Some(b"secret")).unwrap(),
-        Some(vec![])
+        member_comments(&archive.with(|options| options.password(b"secret"))).unwrap(),
+        [Some(vec![])]
     );
     builder.set_file_comment(b"file", None).unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert_eq!(archive.member_comments(None).unwrap(), vec![None]);
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    assert_eq!(member_comments(&archive).unwrap(), vec![None]);
 }
 
 #[test]
@@ -206,37 +212,36 @@ fn preflight_accepts_attached_comments_but_rejects_duplicates_and_read_checks_in
     builder
         .set_file_comment(b"file", Some(b"file note".to_vec()))
         .unwrap();
-    let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(archive.rewrite_issues().is_empty());
+    let bytes = builder.to_bytes().unwrap();
+    let archive = Archive::open(bytes.clone()).unwrap();
+    assert!(archive.rewrite_preservation_issues().is_empty());
     assert_eq!(
-        archive.member_comments(None).unwrap(),
+        member_comments(&archive).unwrap(),
         [Some(b"directory".to_vec()), Some(b"file note".to_vec())]
     );
-    let ParsedFile::Rar50Plus(a) = &mut archive else {
-        unreachable!()
-    };
-    let at = a
-        .blocks
-        .iter()
-        .rposition(|b| matches!(b, rars::rar50::Block::Service(_)))
-        .unwrap();
-    let original = a.blocks[at].clone();
-    if let rars::rar50::Block::Service(file) = &mut a.blocks[at] {
-        file.hash = None;
-        file.data_crc32 = Some(0);
-    }
+    let services = archive.as_rar50().unwrap().services();
+    let comment = services.last().unwrap().block.clone();
+
+    let mut damaged = bytes.clone();
+    damaged[comment.data_range.start] ^= 1;
+    let damaged = Archive::open(damaged).unwrap();
     assert_eq!(
-        archive.member_comment_at(1, None).unwrap_err().kind(),
+        damaged
+            .member_comment(&damaged.members().unwrap()[1])
+            .unwrap_err()
+            .kind(),
         ErrorKind::ChecksumMismatch
     );
-    let ParsedFile::Rar50Plus(a) = &mut archive else {
-        unreachable!()
-    };
-    a.blocks[at] = original.clone();
-    a.blocks.insert(at, original);
-    assert!(!archive.rewrite_issues().is_empty());
-    assert!(archive.member_comments(None).is_err());
-    assert!(archive.member_comment_at(1, None).is_err());
+
+    let mut doubled = bytes;
+    let copy = doubled[comment.offset..comment.data_range.end].to_vec();
+    doubled.splice(comment.offset..comment.offset, copy);
+    let doubled = Archive::open(doubled).unwrap();
+    assert!(!doubled.rewrite_preservation_issues().is_empty());
+    assert!(member_comments(&doubled).is_err());
+    assert!(doubled
+        .member_comment(&doubled.members().unwrap()[1])
+        .is_err());
 }
 
 #[test]
@@ -253,47 +258,37 @@ fn legacy_archive_comment_encryption_is_independent_of_member_passwords() {
             .add_bytes(b"plain".to_vec(), b"public".to_vec(), None, None)
             .unwrap();
         builder.set_entry_encryption(b"plain", None, None).unwrap();
-        let source = ArchiveReader::read_owned_with_options(
+        let source = Archive::open_with_options(
             builder.to_bytes().unwrap(),
-            rars::ArchiveReadOptions::with_password(password),
+            rars::ReadOptions::new().password(password),
         )
         .unwrap();
-        assert_eq!(
-            source.comment(Some(password)).unwrap(),
-            Some(b"private comment".to_vec())
-        );
-        assert!(!source.members().next().unwrap().meta.is_encrypted);
-        assert!(source.rewrite_issues().is_empty());
-        let mut editor = source
-            .kept_settings(Some(password))
+        assert_eq!(source.comment().unwrap(), Some(b"private comment".to_vec()));
+        assert!(!source.members().unwrap()[0].meta.is_encrypted);
+        assert!(source.rewrite_preservation_issues().is_empty());
+        let mut editor = kept_settings(&source)
             .unwrap()
-            .comment(source.comment(Some(password)).unwrap());
+            .comment(source.comment().unwrap());
         editor
             .add_bytes(b"renamed".to_vec(), b"public".to_vec(), None, None)
             .unwrap();
         editor.set_entry_encryption(b"renamed", None, None).unwrap();
-        let output = ArchiveReader::read_owned_with_options(
+        let output = Archive::open_with_options(
             editor.to_bytes().unwrap(),
-            rars::ArchiveReadOptions::with_password(password),
+            rars::ReadOptions::new().password(password),
         )
         .unwrap();
-        assert_eq!(
-            output.comment(Some(password)).unwrap(),
-            Some(b"private comment".to_vec())
-        );
-        assert!(output.comment(None).is_err());
-        assert!(!output.members().next().unwrap().meta.is_encrypted);
-        if let ParsedFile::Rar15To40(archive) = output {
-            assert_eq!(archive.main.has_encrypted_headers(), encrypted_headers);
-            assert!(archive
-                .new_subs()
-                .find(|sub| sub.file.name != b"RARS")
-                .unwrap()
-                .file
-                .is_encrypted());
-        } else {
-            panic!("legacy output expected");
-        }
+        assert_eq!(output.comment().unwrap(), Some(b"private comment".to_vec()));
+        assert!(output.with(|_| ReadOptions::new()).comment().is_err());
+        assert!(!output.members().unwrap()[0].meta.is_encrypted);
+        let archive = output.as_rar15_40().unwrap();
+        assert_eq!(archive.main.has_encrypted_headers(), encrypted_headers);
+        assert!(archive
+            .new_subs()
+            .find(|sub| sub.file.name != b"RARS")
+            .unwrap()
+            .file
+            .is_encrypted());
     }
 }
 
@@ -316,24 +311,26 @@ fn member_comment_reads_apply_output_limits_and_cancellation() {
         builder
             .set_file_comment(b"file", Some(b"member note".to_vec()))
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let member = &archive.members().unwrap()[0];
         for limit in [
-            ArchiveReadOptions::new().with_max_member_output_bytes(11),
-            ArchiveReadOptions::new().with_max_total_output_bytes(11),
+            ReadOptions::new().max_member_output_bytes(11),
+            ReadOptions::new().max_total_output_bytes(11),
         ] {
             assert_eq!(
-                archive.member_comment_at_with_options(0, limit).unwrap(),
+                archive.with(|_| limit).member_comment(member).unwrap(),
                 Some(b"member note".to_vec()),
                 "{version:?}"
             );
         }
         for limit in [
-            ArchiveReadOptions::new().with_max_member_output_bytes(10),
-            ArchiveReadOptions::new().with_max_total_output_bytes(10),
+            ReadOptions::new().max_member_output_bytes(10),
+            ReadOptions::new().max_total_output_bytes(10),
         ] {
             assert_eq!(
                 archive
-                    .member_comment_at_with_options(0, limit)
+                    .with(|_| limit)
+                    .member_comment(member)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::ResourceLimit,
@@ -344,10 +341,8 @@ fn member_comment_reads_apply_output_limits_and_cancellation() {
         token.cancel();
         assert_eq!(
             archive
-                .member_comment_at_with_options(
-                    0,
-                    ArchiveReadOptions::new().with_cancellation(&token)
-                )
+                .with(|options| options.cancellation(&token))
+                .member_comment(member)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Cancelled,
@@ -390,29 +385,25 @@ fn encrypted_headers_encrypt_member_comments() {
             let check = |bytes: Vec<u8>| {
                 assert!(!contains_comment(&bytes), "{version:?}");
                 assert_eq!(
-                    ArchiveReader::read(&bytes).unwrap_err().kind(),
+                    Archive::open(bytes.clone()).unwrap_err().kind(),
                     ErrorKind::PasswordRequired
                 );
-                let archive = ArchiveReader::read_owned_with_options(
-                    bytes,
-                    ArchiveReadOptions::with_password(b"secret"),
-                )
-                .unwrap();
-                assert_eq!(archive.member_comment_encryption(), [true, true]);
+                let archive =
+                    Archive::open_with_options(bytes, ReadOptions::new().password(b"secret"))
+                        .unwrap();
+                assert_eq!(comment_encryption(&archive), [true, true]);
                 assert_eq!(
-                    archive.member_comments(secret).unwrap(),
+                    member_comments(&archive).unwrap(),
                     [Some(COMMENT.to_vec()), Some(COMMENT.to_vec())]
                 );
                 assert_eq!(
-                    archive.members().nth(1).unwrap().meta.is_encrypted,
+                    archive.members().unwrap()[1].meta.is_encrypted,
                     data_password.is_some()
                 );
                 archive
             };
             let archive = check(bytes);
-            let rewrite = archive
-                .rewrite(Some(b"secret"), rars::RewriteMode::Recompress)
-                .unwrap();
+            let rewrite = archive.rewrite(rars::RewriteMode::Recompress).unwrap();
             check(rewrite.to_bytes().unwrap());
         }
     }

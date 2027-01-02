@@ -865,12 +865,19 @@ mod tests {
         builder
             .add_bytes(b"a".to_vec(), b"x".to_vec(), None, None)
             .unwrap();
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let options = crate::ArchiveReadOptions::new().with_threads(1);
-        archive
-            .extract_to_parallel_buffered_with_options(options, |_| {
+        let archive = crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
+        let options = crate::ArchiveReadOptions {
+            threads: Some(1),
+            ..Default::default()
+        };
+        crate::Archive::open(crate::Input::opened(archive.clone()))
+            .unwrap()
+            .with(|options| options.threads(1))
+            .extract_to(|_: &crate::ArchiveMember| {
                 assert_eq!(ThreadCap::current(), Some(1));
-                Ok(Box::new(std::io::sink()))
+                Ok(crate::ExtractionDecision::Extract(
+                    Box::new(std::io::sink()),
+                ))
             })
             .unwrap();
         archive

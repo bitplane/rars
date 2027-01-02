@@ -1,6 +1,6 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReader, ArchiveVersion, Builder};
+use rars::{Archive, ArchiveVersion, Builder};
 use std::path::{Path, PathBuf};
 
 /// A stand-in for an SFX module: it only has to put the archive at an offset.
@@ -41,14 +41,10 @@ fn write_set(
 }
 
 fn assert_found_by_name(paths: &[PathBuf]) {
-    let archive = ArchiveReader::read_path(&paths[0]).unwrap();
+    let archive = Archive::open(&paths[0]).unwrap();
     assert!(archive.sfx_offset() > 0);
     for (index, path) in paths.iter().enumerate() {
-        assert_eq!(
-            archive.volume_path(&paths[0], index).as_ref(),
-            Some(path),
-            "{index}"
-        );
+        assert_eq!(archive.volume_path(index).as_ref(), Some(path), "{index}");
     }
 }
 

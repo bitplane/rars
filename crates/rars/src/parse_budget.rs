@@ -118,11 +118,11 @@ mod tests {
 
     #[test]
     fn cumulative_admission_is_inclusive_and_refusal_does_not_charge() {
-        let mut b = ParseBudget::new(
-            ArchiveReadOptions::new()
-                .with_max_header_count(2)
-                .with_max_header_bytes(10),
-        );
+        let mut b = ParseBudget::new(ArchiveReadOptions {
+            max_header_count: Some(2),
+            max_header_bytes: Some(10),
+            ..Default::default()
+        });
         b.admit(4, 0).unwrap();
         let e = b.admit(7, 4).unwrap_err();
         assert!(matches!(
@@ -152,11 +152,11 @@ mod tests {
 
     #[test]
     fn overflow_cannot_bypass_limits() {
-        let mut b = ParseBudget::new(
-            ArchiveReadOptions::new()
-                .with_max_header_count(u64::MAX)
-                .with_max_header_bytes(u64::MAX),
-        );
+        let mut b = ParseBudget::new(ArchiveReadOptions {
+            max_header_count: Some(u64::MAX),
+            max_header_bytes: Some(u64::MAX),
+            ..Default::default()
+        });
         b.bytes = u64::MAX - 1;
         b.count = u64::MAX - 1;
         assert!(matches!(

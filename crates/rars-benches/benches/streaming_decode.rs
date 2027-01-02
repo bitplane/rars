@@ -1,8 +1,6 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rars::rar50::{ArchiveEntry, FilterPolicy, Rar50Writer, WriterOptions};
-use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, ParsedFile,
-};
+use rars::{Archive, ArchiveVersion, EntrySource, FeatureSet, ReadOptions};
 use std::{cell::OnceCell, hint::black_box, sync::Arc, time::Duration};
 
 const MEMBER_SIZE: usize = 2 * 1024 * 1024;
@@ -32,7 +30,7 @@ fn mixed_payload() -> Vec<u8> {
     data
 }
 
-fn fixture(name: &str, data: Vec<u8>) -> ParsedFile {
+fn fixture(name: &str, data: Vec<u8>) -> Archive<'static> {
     let source = EntrySource::from_bytes(Arc::<[u8]>::from(data.clone()));
     let bytes = Rar50Writer::new(
         WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
@@ -47,16 +45,14 @@ fn fixture(name: &str, data: Vec<u8>) -> ParsedFile {
         bytes.len(),
         rars::crc32::crc32(&bytes)
     );
-    let archive = ArchiveReader::read_owned(bytes).expect("benchmark archive should parse");
-    assert_eq!(archive.read_member_at(0, None).unwrap().unwrap(), data);
+    let archive = Archive::open(bytes).expect("benchmark archive should parse");
+    let member = &archive.members().unwrap()[0];
+    assert_eq!(archive.read(member).unwrap(), data);
     assert_eq!(
         archive
-            .read_member_at_with_options(
-                0,
-                ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
-            )
-            .expect("benchmark archive should stream and verify its checksum")
-            .unwrap(),
+            .with(|options| options.max_rar50_buffered_member_bytes(0))
+            .read(member)
+            .expect("benchmark archive should stream and verify its checksum"),
         data
     );
     archive
@@ -79,9 +75,9 @@ fn decode(c: &mut Criterion, streaming: bool) {
         "rar50_buffered_decode"
     });
     let options = if streaming {
-        ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0)
+        ReadOptions::new().max_rar50_buffered_member_bytes(0)
     } else {
-        ArchiveReadOptions::new()
+        ReadOptions::new()
     };
     group.throughput(Throughput::Bytes(MEMBER_SIZE as u64));
     for name in ["period_3", "period_64", "period_4096", "mixed_text"] {
@@ -94,12 +90,13 @@ fn decode(c: &mut Criterion, streaming: bool) {
         group.bench_function(BenchmarkId::from_parameter(name), |b| {
             let archive = archive.get_or_init(|| {
                 let archive = fixture(name, payload(name));
-                archive.test_with_options(options).unwrap();
+                let archive = archive.with(|_| options.clone());
+                archive.test().unwrap();
                 archive
             });
             b.iter(|| {
                 black_box(archive)
-                    .test_with_options(options)
+                    .test()
                     .expect("decode should preserve integrity");
             });
         });

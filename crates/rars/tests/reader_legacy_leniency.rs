@@ -5,13 +5,14 @@
 
 use crate::data;
 use crate::fixtures;
+use crate::reading;
 use crate::sinks;
 use data::lcg;
 use fixtures::fixture;
 use sinks::SyncCapture;
 
 use rars::crc32::crc32;
-use rars::{ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile, TruncatedBlock};
+use rars::{Archive, ArchiveVersion, Builder, Error, TruncatedBlock};
 use std::sync::{Arc, Mutex};
 
 fn members() -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -34,17 +35,17 @@ fn build(builder: Builder) -> Vec<u8> {
 }
 
 /// Tests every member, then extracts each one by name.
-fn verified(archive: &ParsedFile) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    archive.test(None)?;
+fn verified(archive: &Archive<'static>) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    archive.test()?;
     let entries = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&entries);
-    archive.extract_to(None, move |meta| {
+    archive.extract_to(reading::writers(move |meta| {
         let data = Arc::new(Mutex::new(Vec::new()));
         sink.lock()
             .unwrap()
             .push((meta.name.clone(), Arc::clone(&data)));
         Ok(Box::new(SyncCapture(data)))
-    })?;
+    }))?;
     let entries = entries.lock().unwrap();
     Ok(entries
         .iter()
@@ -89,7 +90,7 @@ fn pad_legacy_member(bytes: &mut Vec<u8>, pos: usize, padding: &[u8]) {
 #[test]
 fn rar29_lz_members_may_end_in_whole_zero_bytes() {
     let bytes = std::fs::read(fixture("rar15_40/zero_padding/rar29.rar")).unwrap();
-    let archive = ArchiveReader::read(&bytes).unwrap();
+    let archive = Archive::open(bytes.clone()).unwrap();
     let entries = verified(&archive).unwrap();
     let mut first = (0..=255u8).collect::<Vec<_>>().repeat(6);
     first.extend_from_slice(&b"RAR 2.9 member without an end-of-block code\n".repeat(4));
@@ -103,14 +104,12 @@ fn rar29_lz_members_may_end_in_whole_zero_bytes() {
     );
 
     // A set bit in the padding is more stream, not padding.
-    let rars::ParsedFile::Rar15To40(parsed) = &archive else {
-        panic!("RAR 2.9 archive");
-    };
+    let parsed = archive.as_rar15_40().unwrap();
     let last_padding_byte = parsed.files().next().unwrap().packed_range.end - 1;
     let mut damaged = bytes.clone();
     damaged[last_padding_byte] = 0x01;
-    let archive = ArchiveReader::read(&damaged).unwrap();
-    let error = archive.test(None).unwrap_err();
+    let archive = Archive::open(damaged.clone()).unwrap();
+    let error = archive.test().unwrap_err();
     assert_eq!(
         *error.root_cause(),
         Error::Codec(rars::codec::Error::InvalidData(
@@ -138,7 +137,7 @@ fn rar15_and_rar20_members_may_end_in_whole_zero_bytes() {
             for (index, &pos) in files.iter().enumerate().rev() {
                 pad_legacy_member(&mut bytes, pos, &vec![0; 1 + 15 * index]);
             }
-            let archive = ArchiveReader::read(&bytes).unwrap();
+            let archive = Archive::open(bytes.clone()).unwrap();
             assert_eq!(
                 verified(&archive).unwrap(),
                 members(),
@@ -209,16 +208,16 @@ fn malformed_optional_old_blocks_are_skipped_with_a_warning() {
             let context = format!("{version:?} {name}");
             let mut bytes = whole.clone();
             bytes.splice(at..at, block);
-            let archive = ArchiveReader::read(&bytes).expect(&context);
-            let skipped = archive.skipped_blocks();
+            let archive = Archive::open(bytes.clone()).expect(&context);
+            let skipped = archive.skipped_blocks().unwrap();
             assert_eq!(skipped.len(), 1, "{context}");
-            assert_eq!(skipped[0].offset, at as u64, "{context}");
-            assert_eq!(skipped[0].reason, reason, "{context}");
-            assert_eq!(archive.truncation(), None, "{context}");
+            assert_eq!(skipped[0].1.offset, at as u64, "{context}");
+            assert_eq!(skipped[0].1.reason, reason, "{context}");
+            assert_eq!(archive.truncation().unwrap(), None, "{context}");
             assert_eq!(verified(&archive).unwrap(), members(), "{context}");
         }
-        let archive = ArchiveReader::read(&whole).unwrap();
-        assert!(archive.skipped_blocks().is_empty());
+        let archive = Archive::open(whole.clone()).unwrap();
+        assert!(archive.skipped_blocks().unwrap().is_empty());
     }
 }
 
@@ -228,9 +227,7 @@ fn a_cut_after_every_member_says_whether_it_can_have_lost_one() {
         .archive_metadata(None, false, true)
         .unwrap();
     let with_qo = build(builder);
-    let rars::ParsedFile::Rar50Plus(whole) = ArchiveReader::read(&with_qo).unwrap() else {
-        panic!("RAR 5 archive");
-    };
+    let whole = rars::rar50::Archive::parse(&with_qo).unwrap();
     let qo = whole
         .services()
         .find(|service| service.name == b"QO")
@@ -259,15 +256,15 @@ fn a_cut_after_every_member_says_whether_it_can_have_lost_one() {
     ];
     for (cut, block, started, complete) in cases {
         let context = format!("cut at {cut} of {}", with_qo.len());
-        let archive = ArchiveReader::read(&with_qo[..cut]).expect(&context);
-        let truncation = archive.truncation().expect(&context);
+        let archive = Archive::open(with_qo[..cut].to_vec()).expect(&context);
+        let (_, truncation) = archive.truncation().unwrap().expect(&context);
         assert_eq!(truncation.block, block, "{context}");
         assert_eq!(truncation.started, started, "{context}");
         assert_eq!(truncation.members_complete, complete, "{context}");
         assert_eq!(verified(&archive).unwrap(), members(), "{context}");
     }
     // The locator says the quick-open block comes later, so a member may be missing.
-    assert!(ArchiveReader::read(&with_qo[..last_member]).is_err());
+    assert!(Archive::open(with_qo[..last_member].to_vec()).is_err());
 
     // A volume's end block says whether another volume follows.
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
@@ -281,15 +278,15 @@ fn a_cut_after_every_member_says_whether_it_can_have_lost_one() {
         assert!(volumes.len() > 1, "{version:?}");
         let last = volumes.last().unwrap();
         let cut = &last[..last.len() - 1];
-        let archive = ArchiveReader::read(cut).unwrap();
-        let truncation = archive.truncation().expect("cut volume");
+        let archive = Archive::open(cut.to_vec()).unwrap();
+        let (_, truncation) = archive.truncation().unwrap().expect("cut volume");
         assert_eq!(truncation.block, TruncatedBlock::End, "{version:?}");
         assert!(!truncation.members_complete, "{version:?}");
 
         // The same cut in a lone archive can't have lost a member.
         let lone = build(Builder::new(version).store(true));
-        let archive = ArchiveReader::read(&lone[..lone.len() - 1]).unwrap();
-        let truncation = archive.truncation().expect("cut archive");
+        let archive = Archive::open(lone[..lone.len() - 1].to_vec()).unwrap();
+        let (_, truncation) = archive.truncation().unwrap().expect("cut archive");
         assert_eq!(truncation.block, TruncatedBlock::End, "{version:?}");
         assert!(truncation.members_complete, "{version:?}");
     }

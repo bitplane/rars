@@ -2,7 +2,8 @@
 //! strings, a damaged Unicode name falls back to the legacy one, and an
 //! encrypted member with nothing in it needs no password.
 
-use rars::{filename::LegacyNameEncoding, ArchiveReader};
+use crate::reading;
+use rars::{filename::LegacyNameEncoding, Archive};
 
 #[cfg(feature = "encryption")]
 const FHD_PASSWORD: u16 = 0x0004;
@@ -65,13 +66,15 @@ fn rar29(members: &[Member<'_>]) -> Vec<u8> {
 /// Each member's name and extracted data, in archive order.
 type Extracted = Vec<(Vec<u8>, Vec<u8>)>;
 
-fn extract(archive: &rars::ParsedFile, password: Option<&[u8]>) -> rars::Result<Extracted> {
+fn extract(archive: &Archive<'_>, password: Option<&[u8]>) -> rars::Result<Extracted> {
     let outputs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let sink = outputs.clone();
-    archive.extract_to(password, move |meta| {
-        sink.borrow_mut().push((meta.name.clone(), Vec::new()));
-        Ok(Box::new(Output(sink.clone())))
-    })?;
+    archive
+        .with(|_| reading::password(password))
+        .extract_to(reading::writers(move |meta| {
+            sink.borrow_mut().push((meta.name.clone(), Vec::new()));
+            Ok(Box::new(Output(sink.clone())))
+        }))?;
     Ok(outputs.take())
 }
 
@@ -95,12 +98,17 @@ impl std::io::Write for Output {
 
 #[test]
 fn legacy_names_end_at_their_first_nul_and_keep_control_bytes() {
-    let archive = ArchiveReader::read_owned(rar29(&[
+    let archive = Archive::open(rar29(&[
         stored(b"nul\0tail.txt", 0, b"one"),
         stored(b"ctl\x12x.txt", 0, b"two"),
     ]))
     .unwrap();
-    let names: Vec<_> = archive.members().map(|m| m.meta.name.clone()).collect();
+    let names: Vec<_> = archive
+        .members()
+        .unwrap()
+        .iter()
+        .map(|m| m.meta.name.clone())
+        .collect();
     assert_eq!(names, [b"nul".to_vec(), b"ctl\x12x.txt".to_vec()]);
     assert_eq!(
         extract(&archive, None).unwrap(),
@@ -131,9 +139,8 @@ fn damaged_unicode_fields_name_the_member_by_its_legacy_name() {
         // Nothing after the high byte.
         (b"none\x81.txt\0\0", b"none\x81.txt", "noneü.txt"),
     ] {
-        let archive =
-            ArchiveReader::read_owned(rar29(&[stored(field, FHD_UNICODE, b"data")])).unwrap();
-        let member = archive.members().next().unwrap();
+        let archive = Archive::open(rar29(&[stored(field, FHD_UNICODE, b"data")])).unwrap();
+        let member = &archive.members().unwrap()[0];
         assert_eq!(member.meta.name, legacy, "{field:?}");
         // The legacy bytes are of unknown encoding, so a caller may pick one.
         assert!(!member.name_is_unicode(), "{field:?}");
@@ -162,9 +169,8 @@ fn well_formed_unicode_fields_still_name_the_member() {
         // Two full units under a Shift JIS legacy name of four bytes.
         (b"\x93\xfa\x96\x7b\0\0\xa0\xe5\x65\x2c\x67", "日本"),
     ] {
-        let archive =
-            ArchiveReader::read_owned(rar29(&[stored(field, FHD_UNICODE, b"data")])).unwrap();
-        let member = archive.members().next().unwrap();
+        let archive = Archive::open(rar29(&[stored(field, FHD_UNICODE, b"data")])).unwrap();
+        let member = &archive.members().unwrap()[0];
         assert_eq!(member.meta.name, name.as_bytes());
         assert!(member.name_is_unicode());
     }
@@ -172,15 +178,20 @@ fn well_formed_unicode_fields_still_name_the_member() {
 
 #[test]
 fn a_member_with_no_name_is_listed_and_its_data_still_read() {
-    let archive = ArchiveReader::read_owned(rar29(&[
+    let archive = Archive::open(rar29(&[
         stored(b"\0hidden.txt", 0, b"one"),
         stored(b"", 0, b"two"),
         stored(b"last.txt", 0, b"three"),
     ]))
     .unwrap();
-    let names: Vec<_> = archive.members().map(|m| m.meta.name.clone()).collect();
+    let names: Vec<_> = archive
+        .members()
+        .unwrap()
+        .iter()
+        .map(|m| m.meta.name.clone())
+        .collect();
     assert_eq!(names, [Vec::new(), Vec::new(), b"last.txt".to_vec()]);
-    archive.test(None).unwrap();
+    archive.test().unwrap();
     // The caller decides what to do with no name; the data is still there.
     assert_eq!(
         extract(&archive, None).unwrap(),
@@ -206,8 +217,8 @@ fn an_encrypted_member_with_nothing_in_it_needs_no_password() {
         unp_ver: 20,
         method: 0x33,
     };
-    let archive = ArchiveReader::read_owned(rar29(&[empty])).unwrap();
-    archive.test(None).unwrap();
+    let archive = Archive::open(rar29(&[empty])).unwrap();
+    archive.test().unwrap();
     assert_eq!(
         extract(&archive, None).unwrap(),
         [(b"empty".to_vec(), Vec::new())]
@@ -223,9 +234,9 @@ fn an_encrypted_member_with_nothing_in_it_needs_no_password() {
         unp_ver: 20,
         method: 0x30,
     };
-    let archive = ArchiveReader::read_owned(rar29(&[claims_data])).unwrap();
+    let archive = Archive::open(rar29(&[claims_data])).unwrap();
     assert_eq!(
-        archive.test(None).unwrap_err().kind(),
+        archive.test().unwrap_err().kind(),
         rars::ErrorKind::PasswordRequired
     );
 }
@@ -249,9 +260,9 @@ fn written_encrypted_empty_members_test_without_a_password_before_rar5() {
                 builder
                     .add_bytes(b"member".to_vec(), data.to_vec(), None, None)
                     .unwrap();
-                ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+                Archive::open(builder.to_bytes().unwrap()).unwrap()
             };
-            let empty = archive(b"").test(None);
+            let empty = archive(b"").test();
             if format == ArchiveVersion::Rar50 {
                 // RAR 5 checks the password itself, as UnRAR does.
                 assert_eq!(
@@ -263,7 +274,7 @@ fn written_encrypted_empty_members_test_without_a_password_before_rar5() {
                 empty.unwrap_or_else(|e| panic!("{format:?} store={store}: {e}"));
             }
             assert_eq!(
-                archive(b"data").test(None).unwrap_err().kind(),
+                archive(b"data").test().unwrap_err().kind(),
                 rars::ErrorKind::PasswordRequired,
                 "{format:?} store={store}"
             );

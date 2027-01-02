@@ -9,7 +9,7 @@ use crate::scratch;
 
 use crate::family_writers::rar50::ArchiveExtras;
 use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
-use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+use rars::{Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 
 const KIB: usize = 1024;
 
@@ -86,7 +86,7 @@ fn a_ceiling_changes_how_many_jobs_run_and_not_the_archive() {
     for level in [1, 3, 5] {
         for solid in [false, true] {
             let expected = write(&entries, level, solid, 1, None);
-            ArchiveReader::read(&expected).unwrap().test(None).unwrap();
+            Archive::open(expected.clone()).unwrap().test().unwrap();
             for threads in [1, 4] {
                 assert!(
                     write(&entries, level, solid, threads, Some(1 << 30)) == expected,

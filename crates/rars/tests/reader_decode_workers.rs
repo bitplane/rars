@@ -1,10 +1,11 @@
 #![cfg(feature = "write")]
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
+use crate::reading;
 use crate::sinks;
 use sinks::Capture;
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
+use rars::{Archive, ArchiveVersion, Builder, ReadOptions};
 use std::{cell::RefCell, rc::Rc};
 
 fn member(len: usize, seed: u32) -> Vec<u8> {
@@ -39,12 +40,14 @@ fn solid_archive(members: &[Vec<u8>]) -> Vec<u8> {
 
 fn extract(archive: &[u8], workers: usize) -> (Vec<u8>, Option<String>) {
     let output = Rc::new(RefCell::new(Vec::new()));
-    let options = ArchiveReadOptions::new()
-        .with_max_rar50_buffered_member_bytes(0)
-        .with_rar50_decode_workers(workers);
-    let result = ArchiveReader::read_owned(archive.to_vec())
+    let options = ReadOptions::new()
+        .max_rar50_buffered_member_bytes(0)
+        .rar50_decode_workers(workers);
+    let result = Archive::open(archive.to_vec())
         .and_then(|archive| {
-            archive.extract_to_with_options(options, |_| Ok(Box::new(Capture(output.clone()))))
+            archive
+                .with(|_| options)
+                .extract_to(reading::writers(|_| Ok(Box::new(Capture(output.clone())))))
         })
         .err()
         .map(|error| error.to_string());

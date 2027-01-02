@@ -1,8 +1,9 @@
 #![cfg(feature = "write")]
 
+use crate::reading;
 use crate::scratch;
 
-use rars::{ArchiveFamily, ArchiveReader, ArchiveVersion, Builder};
+use rars::{Archive, ArchiveFamily, ArchiveVersion, Builder};
 
 const MODES: [Option<u32>; 4] = [None, Some(0o640), Some(0o100750), Some(0)];
 
@@ -48,18 +49,15 @@ fn builder_preserves_explicit_dos_attributes_in_all_writer_paths() {
                 outputs.extend(builder.volume_size(Some(4096)).build_volumes(None).unwrap());
             }
             for bytes in outputs {
-                let archive = ArchiveReader::read_owned(bytes).unwrap();
-                let members: Vec<_> = archive.members().collect();
+                let archive = Archive::open(bytes).unwrap();
+                let members = archive.members().unwrap();
                 assert_eq!(members.len(), flags.len());
                 for (member, attr) in members.iter().zip(flags) {
                     assert_eq!(member.meta.attr_source(), rars::AttrSource::Dos);
                     assert_eq!(member.meta.file_attr, attr, "{format}, store={store}");
                     assert!(!member.meta.is_directory);
                     assert_eq!(
-                        archive
-                            .read_member(&member.meta.name, None)
-                            .unwrap()
-                            .unwrap(),
+                        reading::read(&archive, &member.meta.name).unwrap().unwrap(),
                         b"DOS payload"
                     );
                 }
@@ -95,8 +93,8 @@ fn dos_attribute_field_width_is_not_truncated() {
     ] {
         let mut builder = builder(format, true);
         builder.set_dos_attributes(b"file1", attr).unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        assert_eq!(archive.members().nth(1).unwrap().meta.file_attr, attr);
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        assert_eq!(archive.members().unwrap()[1].meta.file_attr, attr);
     }
 }
 
@@ -104,10 +102,8 @@ fn dos_attribute_field_width_is_not_truncated() {
 fn member_attribute_source_uses_family_specific_host_rules() {
     use rars::AttrSource::{Dos, Unix, Unknown};
 
-    let archive =
-        ArchiveReader::read_owned(builder(ArchiveVersion::Rar50, true).to_bytes().unwrap())
-            .unwrap();
-    let mut meta = archive.members().next().unwrap().meta;
+    let archive = Archive::open(builder(ArchiveVersion::Rar50, true).to_bytes().unwrap()).unwrap();
+    let mut meta = archive.members().unwrap()[0].meta.clone();
     for (family, host, expected) in [
         (ArchiveFamily::Rar13, None, Dos),
         (ArchiveFamily::Rar15To40, Some(0), Dos),
@@ -146,8 +142,8 @@ fn builder(format: ArchiveVersion, store: bool) -> Builder {
 }
 
 fn check_metadata(bytes: Vec<u8>, format: ArchiveVersion) {
-    let archive = ArchiveReader::read_owned(bytes).unwrap();
-    let members: Vec<_> = archive.members().collect();
+    let archive = Archive::open(bytes).unwrap();
+    let members = archive.members().unwrap();
     assert_eq!(members.len(), MODES.len());
     for (member, mode) in members.iter().zip(MODES) {
         // RAR 1.5 deliberately converts Unix metadata to DOS for compatibility.
@@ -170,10 +166,7 @@ fn check_metadata(bytes: Vec<u8>, format: ArchiveVersion) {
         assert_eq!(member.meta.host_os, Some(host));
         assert_eq!(member.meta.file_attr, attr);
         assert_eq!(
-            archive
-                .read_member(&member.meta.name, None)
-                .unwrap()
-                .unwrap(),
+            reading::read(&archive, &member.meta.name).unwrap().unwrap(),
             b"payload".repeat(64)
         );
     }

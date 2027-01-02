@@ -1,3 +1,4 @@
+use super::tests::extract_serially;
 use super::*;
 use crate::rar50::{
     ArchiveEntry, Block, FileHash, FilterPolicy, Rar50Writer, WriterOptions, HFL_SPLIT_AFTER,
@@ -342,31 +343,40 @@ fn ordinary_streaming_admission_and_source_open_precede_malformed_hash() {
         let mut opened = 0;
         let limit = data.len() as u64 - 1;
         for options in [
-            crate::ArchiveReadOptions::new().with_max_member_output_bytes(limit),
-            crate::ArchiveReadOptions::new().with_max_total_output_bytes(limit),
+            crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(0),
+                max_member_output_bytes: Some(limit),
+                ..Default::default()
+            },
+            crate::ArchiveReadOptions {
+                rar50_buffered_decode_limit: Some(0),
+                max_total_output_bytes: Some(limit),
+                ..Default::default()
+            },
         ] {
-            let error = archive
-                .extract_to(options.with_max_rar50_buffered_member_bytes(0), |_| {
-                    opened += 1;
-                    Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-                })
-                .unwrap_err();
+            let error = extract_serially(&archive, options, |_| {
+                opened += 1;
+                Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+            })
+            .unwrap_err();
             assert_eq!(error.kind(), crate::ErrorKind::ResourceLimit);
         }
         assert_eq!(opened, 0);
         let file = archive.files().next().unwrap();
         if !stored {
-            let error = archive
-                .extract_to(
-                    crate::ArchiveReadOptions::new()
-                        .with_max_rar50_buffered_member_bytes(0)
-                        .with_max_rar50_dictionary_bytes(0),
-                    |_| {
-                        opened += 1;
-                        Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-                    },
-                )
-                .unwrap_err();
+            let error = extract_serially(
+                &archive,
+                crate::ArchiveReadOptions {
+                    rar50_buffered_decode_limit: Some(0),
+                    rar50_dictionary_size_limit: Some(0),
+                    ..Default::default()
+                },
+                |_| {
+                    opened += 1;
+                    Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+                },
+            )
+            .unwrap_err();
             assert_eq!(error.kind(), crate::ErrorKind::ResourceLimit);
             assert_eq!(opened, 0);
         }

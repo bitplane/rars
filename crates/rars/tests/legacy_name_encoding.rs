@@ -1,8 +1,9 @@
 #![cfg(feature = "write")]
 
+use crate::reading;
 use rars::{
     filename::{decoded_name, LegacyNameEncoding},
-    ArchiveReader, ArchiveVersion, Builder, Error,
+    Archive, ArchiveVersion, Builder, Error,
 };
 
 #[cfg(feature = "cjk-names")]
@@ -44,8 +45,8 @@ fn cjk_code_pages_decode_legacy_names_in_listing_and_extraction() {
             builder
                 .add_bytes(raw.to_vec(), b"data".to_vec(), None, None)
                 .unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            let member = archive.members().next().unwrap();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+            let member = &archive.members().unwrap()[0];
             assert!(!member.name_is_unicode());
             assert_eq!(member.meta.name, raw.as_ref());
             assert_eq!(
@@ -55,7 +56,7 @@ fn cjk_code_pages_decode_legacy_names_in_listing_and_extraction() {
 
             let mut extracted = Vec::new();
             archive
-                .extract_to(None, |meta| {
+                .extract_to(reading::writers(|meta| {
                     assert!(!meta.name_is_unicode);
                     assert_eq!(meta.name, raw.as_ref());
                     extracted.push(
@@ -63,7 +64,7 @@ fn cjk_code_pages_decode_legacy_names_in_listing_and_extraction() {
                             .into_owned(),
                     );
                     Ok(Box::new(std::io::sink()))
-                })
+                }))
                 .unwrap();
             assert_eq!(extracted, [name.as_bytes()]);
         }
@@ -78,8 +79,8 @@ fn malformed_cjk_names_fail_like_undefined_single_byte_names() {
     builder
         .add_bytes(name.to_vec(), b"data".to_vec(), None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let member = archive.members().next().unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    let member = &archive.members().unwrap()[0];
     let single_byte = member
         .decoded_name(Some(LegacyNameEncoding::Windows1252))
         .unwrap_err();
@@ -199,8 +200,8 @@ fn legacy_views_and_callbacks_preserve_original_identity() {
         builder
             .add_bytes(b"caf\x82.txt".to_vec(), b"data".to_vec(), None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let member = archive.members().next().unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let member = &archive.members().unwrap()[0];
         assert!(!member.name_is_unicode());
         assert_eq!(
             member
@@ -211,11 +212,11 @@ fn legacy_views_and_callbacks_preserve_original_identity() {
         );
         assert_eq!(member.meta.name, b"caf\x82.txt");
         archive
-            .extract_to(None, |meta| {
+            .extract_to(reading::writers(|meta| {
                 assert!(!meta.name_is_unicode);
                 assert_eq!(meta.name, b"caf\x82.txt");
                 Ok(Box::new(std::io::sink()))
-            })
+            }))
             .unwrap();
     }
 }
@@ -245,8 +246,8 @@ fn unicode_names_take_precedence_in_metadata_and_extraction() {
                 .set_legacy_unicode_name("café.txt".as_bytes(), wire)
                 .unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let member = archive.members().next().unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let member = &archive.members().unwrap()[0];
         assert!(member.name_is_unicode());
         assert_eq!(
             member
@@ -256,10 +257,10 @@ fn unicode_names_take_precedence_in_metadata_and_extraction() {
             "café.txt".as_bytes()
         );
         archive
-            .extract_to(None, |meta| {
+            .extract_to(reading::writers(|meta| {
                 assert!(meta.name_is_unicode);
                 Ok(Box::new(std::io::sink()))
-            })
+            }))
             .unwrap();
     }
 }
@@ -275,8 +276,8 @@ fn rar3_direct_utf8_unicode_name_round_trips_without_a_separator() {
         .set_legacy_unicode_name(name, name.to_vec())
         .unwrap();
 
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let member = archive.members().next().unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    let member = &archive.members().unwrap()[0];
     assert_eq!(member.meta.name, name);
     assert!(member.name_is_unicode());
     assert_eq!(member.decoded_name(None).unwrap().as_ref(), name);
@@ -314,8 +315,8 @@ fn legacy_unicode_metadata_is_validated_and_renamed_with_its_member() {
         .set_legacy_unicode_name(b"old.txt", wire.clone())
         .unwrap();
     builder.rename(b"old.txt", b"new.txt".to_vec()).unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let member = archive.members().next().unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    let member = &archive.members().unwrap()[0];
     assert_eq!(member.meta.name, b"new.txt");
     assert!(member.name_is_unicode());
 
@@ -343,27 +344,23 @@ fn split_legacy_names_keep_their_encoding_classification() {
     builder
         .add_bytes(b"caf\x82.txt".to_vec(), vec![42; 4096], None, None)
         .unwrap();
-    let archives: Vec<_> = builder
-        .build_volumes(None)
-        .unwrap()
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect();
-    rars::extract_volumes_to(&archives, None, |meta| {
-        assert!(!meta.name_is_unicode);
-        assert_eq!(
-            decoded_name(
-                &meta.name,
-                meta.name_is_unicode,
-                Some(LegacyNameEncoding::Cp850)
-            )
-            .unwrap()
-            .as_ref(),
-            "café.txt".as_bytes()
-        );
-        Ok(Box::new(std::io::sink()))
-    })
-    .unwrap();
+    let archive = Archive::open(builder.build_volumes(None).unwrap()).unwrap();
+    archive
+        .extract_to(reading::writers(|meta| {
+            assert!(!meta.name_is_unicode);
+            assert_eq!(
+                decoded_name(
+                    &meta.name,
+                    meta.name_is_unicode,
+                    Some(LegacyNameEncoding::Cp850)
+                )
+                .unwrap()
+                .as_ref(),
+                "café.txt".as_bytes()
+            );
+            Ok(Box::new(std::io::sink()))
+        }))
+        .unwrap();
 }
 
 #[test]
@@ -413,11 +410,13 @@ fn detects_legacy_page_names_in_archives_and_volume_sets() {
                     .add_bytes(raw.into_owned(), vec![42; 128], None, None)
                     .unwrap();
             }
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
             let encoding = archive.detect_legacy_name_encoding();
             assert_eq!(encoding, Some(expected), "{format:?} {book}");
             let listed: Vec<_> = archive
-                .member_refs()
+                .members()
+                .unwrap()
+                .iter()
                 .map(|member| {
                     assert!(!member.name_is_unicode());
                     String::from_utf8(member.decoded_name(encoding).unwrap().into_owned()).unwrap()
@@ -426,27 +425,19 @@ fn detects_legacy_page_names_in_archives_and_volume_sets() {
             assert_eq!(listed, names);
             let mut extracted = Vec::new();
             archive
-                .extract_to(None, |meta| {
+                .extract_to(reading::writers(|meta| {
                     let bytes =
                         decoded_name(&meta.name, meta.name_is_unicode, encoding)?.into_owned();
                     extracted.push(String::from_utf8(bytes).unwrap());
                     Ok(Box::new(std::io::sink()))
-                })
+                }))
                 .unwrap();
             assert_eq!(extracted, names);
 
-            let archives: Vec<_> = builder
-                .volume_size(Some(512))
-                .build_volumes(None)
-                .unwrap()
-                .into_iter()
-                .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-                .collect();
-            assert!(archives.len() > 1);
-            assert_eq!(
-                rars::detect_volume_legacy_name_encoding(&archives),
-                encoding
-            );
+            let volumes = builder.volume_size(Some(512)).build_volumes(None).unwrap();
+            assert!(volumes.len() > 1);
+            let set = Archive::open(volumes).unwrap();
+            assert_eq!(set.detect_legacy_name_encoding(), encoding);
         }
     }
 }
@@ -459,12 +450,14 @@ fn ascii_only_names_need_no_detected_encoding() {
             .add_bytes(name.to_vec(), vec![], None, None)
             .unwrap();
     }
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     let encoding = archive.detect_legacy_name_encoding();
     assert_eq!(encoding, None);
     assert_eq!(
         archive
-            .member_refs()
+            .members()
+            .unwrap()
+            .iter()
             .map(|member| member.decoded_name(encoding).unwrap())
             .collect::<Vec<_>>(),
         [b"page01.jpg".as_slice(), b"page02.jpg".as_slice()]
@@ -487,6 +480,6 @@ fn detection_rejects_a_guess_with_undefined_bytes() {
             .add_bytes(name.to_vec(), vec![], None, None)
             .unwrap();
     }
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     assert_eq!(archive.detect_legacy_name_encoding(), None);
 }

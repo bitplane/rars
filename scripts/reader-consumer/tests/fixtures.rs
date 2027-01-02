@@ -1,8 +1,16 @@
-use rars::{crc32::crc32, ArchiveReader};
+use rars::{crc32::crc32, Archive, ArchiveMember, ExtractionDecision};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
+
+fn collecting(outputs: &mut Vec<Rc<RefCell<Vec<u8>>>>) -> impl rars::MemberSink + '_ {
+    |_: &ArchiveMember| {
+        let output = Rc::new(RefCell::new(Vec::new()));
+        outputs.push(output.clone());
+        Ok(ExtractionDecision::Extract(Box::new(Collect(output))))
+    }
+}
 
 struct Collect(Rc<RefCell<Vec<u8>>>);
 
@@ -26,20 +34,22 @@ fn fixture(name: &str) -> Vec<u8> {
     .unwrap()
 }
 
-fn decode(name: &str) -> Vec<Vec<u8>> {
-    decode_with_options(name, rars::ArchiveReadOptions::default())
+#[cfg(not(any(feature = "full", feature = "encryption")))]
+fn with_password(password: Option<&[u8]>) -> rars::ReadOptions<'_> {
+    match password {
+        Some(password) => rars::ReadOptions::new().password(password),
+        None => rars::ReadOptions::new(),
+    }
 }
 
-fn decode_with_options(name: &str, options: rars::ArchiveReadOptions<'_>) -> Vec<Vec<u8>> {
-    let archive = ArchiveReader::read_with_options(&fixture(name), options).unwrap();
+fn decode(name: &str) -> Vec<Vec<u8>> {
+    decode_with_options(name, rars::ReadOptions::new())
+}
+
+fn decode_with_options(name: &str, options: rars::ReadOptions<'_>) -> Vec<Vec<u8>> {
+    let archive = Archive::open_with_options(fixture(name), options).unwrap();
     let mut outputs = Vec::new();
-    archive
-        .extract_to_with_options(options, |_| {
-            let output = Rc::new(RefCell::new(Vec::new()));
-            outputs.push(output.clone());
-            Ok(Box::new(Collect(output)))
-        })
-        .unwrap();
+    archive.extract_to(collecting(&mut outputs)).unwrap();
     outputs
         .into_iter()
         .map(|output| Rc::try_unwrap(output).unwrap().into_inner())
@@ -48,13 +58,13 @@ fn decode_with_options(name: &str, options: rars::ArchiveReadOptions<'_>) -> Vec
 
 #[test]
 fn comments_decode_without_archive_writers() {
-    let archive = ArchiveReader::read(&fixture("rar13/COMMENT.RAR")).unwrap();
+    let archive = Archive::open(fixture("rar13/COMMENT.RAR")).unwrap();
     assert_eq!(
-        archive.comment(None).unwrap().unwrap(),
+        archive.comment().unwrap().unwrap(),
         b"This is the archive comment.\r\n"
     );
-    let archive = ArchiveReader::read(&fixture("rar50/with_comment.rar")).unwrap();
-    assert_eq!(archive.comment(None).unwrap().unwrap().len(), 30);
+    let archive = Archive::open(fixture("rar50/with_comment.rar")).unwrap();
+    assert_eq!(archive.comment().unwrap().unwrap().len(), 30);
 }
 
 #[test]
@@ -77,10 +87,14 @@ fn disk_scratch_preserves_filtered_contents_without_writer_resources() {
         "rar50/filter_delta.rar",
         "rar50/filter_arm.rar",
     ] {
-        let options = rars::ArchiveReadOptions::default()
-            .with_max_rar50_buffered_member_bytes(0)
-            .with_rar50_scratch(&policy);
-        assert_eq!(decode_with_options(name, options), decode(name), "{name}");
+        let options = rars::ReadOptions::new()
+            .max_rar50_buffered_member_bytes(0)
+            .rar50_scratch(policy.clone());
+        assert_eq!(
+            decode_with_options(name, options.clone()),
+            decode(name),
+            "{name}"
+        );
         assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
     }
 }
@@ -143,17 +157,10 @@ fn legacy_and_modern_split_members_keep_volume_history() {
             .collect(),
     ];
     for (index, names) in sets.into_iter().enumerate() {
-        let volumes: Vec<_> = names
-            .iter()
-            .map(|name| ArchiveReader::read(&fixture(name)).unwrap())
-            .collect();
+        let volumes: Vec<_> = names.iter().map(|name| fixture(name)).collect();
+        let archive = Archive::open(volumes).unwrap();
         let mut outputs = Vec::new();
-        rars::extract_volumes_to(&volumes, None, |_| {
-            let output = Rc::new(RefCell::new(Vec::new()));
-            outputs.push(output.clone());
-            Ok(Box::new(Collect(output)))
-        })
-        .unwrap();
+        archive.extract_to(collecting(&mut outputs)).unwrap();
         if index == 0 {
             assert_eq!(outputs.len(), 1);
             assert_eq!(outputs[0].borrow().len(), 65_536);
@@ -168,30 +175,24 @@ fn legacy_and_modern_split_members_keep_volume_history() {
 }
 
 #[test]
-fn reader_controls_refuse_output_before_opening_a_sink() {
-    let archive = ArchiveReader::read(&fixture("rar13/README.RAR")).unwrap();
-    let options = rars::ArchiveReadOptions::default().with_max_member_output_bytes(0);
-    let mut opened = 0;
-    assert!(archive
-        .extract_to_with_options(options, |_| {
-            opened += 1;
-            Ok(Box::new(io::sink()))
-        })
-        .is_err());
-    assert_eq!(opened, 0);
+fn reader_controls_refuse_a_member_before_writing_any_of_it() {
+    let archive = Archive::open(fixture("rar13/README.RAR")).unwrap();
+    let archive = archive.with(|options| options.max_member_output_bytes(0));
+    let mut outputs = Vec::new();
+    let error = archive.extract_to(collecting(&mut outputs)).unwrap_err();
+    assert_eq!(error.kind(), rars::ErrorKind::ResourceLimit);
+    assert!(outputs.iter().all(|output| output.borrow().is_empty()));
 
     let cancellation = rars::ReadCancellation::new();
     cancellation.cancel();
-    let options = rars::ArchiveReadOptions::default().with_cancellation(&cancellation);
-    assert!(ArchiveReader::read_with_options(&fixture("rar13/README.RAR"), options).is_err());
+    let options = rars::ReadOptions::new().cancellation(&cancellation);
+    assert!(Archive::open_with_options(fixture("rar13/README.RAR"), options).is_err());
 }
 
 #[test]
 fn recovery_record_metadata_remains_readable() {
-    let archive = ArchiveReader::read(&fixture("rar50/with_recovery.rar")).unwrap();
-    let rars::ParsedFile::Rar50Plus(archive) = archive else {
-        panic!("RAR5 fixture family");
-    };
+    let archive = Archive::open(fixture("rar50/with_recovery.rar")).unwrap();
+    let archive = archive.as_rar50().expect("RAR5 fixture family");
     assert!(archive
         .services()
         .any(|service| service.recovery_record().unwrap().is_some()));
@@ -213,32 +214,35 @@ fn recovery_checksums_do_not_require_repair_algorithms() {
 #[cfg(not(any(feature = "full", feature = "recovery")))]
 #[test]
 fn unavailable_recovery_returns_a_typed_error_without_output() {
-    let archive = ArchiveReader::read(&fixture("rar50/with_recovery.rar")).unwrap();
-    let mut output = Vec::new();
-    let error = archive.repair_recovery_to(&mut output).unwrap_err();
-    assert_eq!(
-        error.root_cause(),
-        &rars::Error::FeatureDisabled {
-            feature: "recovery"
-        }
-    );
-    assert_eq!(error.kind(), rars::ErrorKind::UnsupportedFeature);
-    assert_eq!(error.to_string(), "Cargo feature recovery is disabled");
-    assert!(output.is_empty());
-
-    let archive = ArchiveReader::read(&fixture("rar15_40/rar250_protect_head_rr1.rar")).unwrap();
-    assert_eq!(
-        archive.repair_recovery().unwrap_err().root_cause(),
-        &rars::Error::FeatureDisabled {
-            feature: "recovery"
-        }
-    );
+    for name in [
+        "rar50/with_recovery.rar",
+        "rar15_40/rar250_protect_head_rr1.rar",
+    ] {
+        let error = rars::repair(fixture(name)).unwrap_err();
+        assert_eq!(
+            error.root_cause(),
+            &rars::Error::FeatureDisabled {
+                feature: "recovery"
+            },
+            "{name}"
+        );
+        assert_eq!(error.kind(), rars::ErrorKind::UnsupportedFeature);
+        assert_eq!(error.to_string(), "Cargo feature recovery is disabled");
+    }
+    let mut repair = rars::VolumeRepair::new();
+    repair
+        .add(Some("set.part1.rar".as_ref()), b"data".to_vec())
+        .unwrap();
+    repair
+        .add(Some("set_2_1_1.rev".as_ref()), b"data".to_vec())
+        .unwrap();
     let mut called = false;
-    let error = rars::rar15_40::repair_rev3_volumes_to(&[], 1, &[], |_, _| {
-        called = true;
-        Ok(())
-    })
-    .unwrap_err();
+    let error = repair
+        .repair_to(|_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
     assert!(!called);
     assert_eq!(error.kind(), rars::ErrorKind::UnsupportedFeature);
 }
@@ -295,8 +299,7 @@ fn enabled_recovery_preserves_healthy_legacy_and_modern_archives() {
         "golden/stored_recovery_1.rar",
     ] {
         let input = fixture(name);
-        let archive = ArchiveReader::read(&input).unwrap();
-        let repaired = archive.repair_recovery_with_report(None).unwrap();
+        let repaired = rars::repair(input.clone()).unwrap();
         assert!(!repaired.report.changed, "{name}");
         assert_eq!(repaired.data, input, "{name}");
     }
@@ -312,16 +315,14 @@ fn encrypted_metadata_is_visible_and_payloads_refuse_without_crypto() {
         "rar50/password_aes.rar",
     ] {
         for password in [None, Some(&b"password"[..])] {
-            let archive = ArchiveReader::read_with_options(
-                &fixture(name),
-                rars::ArchiveReadOptions::with_optional_password(password),
-            )
-            .unwrap();
-            let index = archive
-                .members()
-                .position(|member| member.meta.is_encrypted)
+            let archive =
+                Archive::open_with_options(fixture(name), with_password(password)).unwrap();
+            let members = archive.members().unwrap();
+            let member = members
+                .iter()
+                .find(|member| member.meta.is_encrypted)
                 .unwrap();
-            let error = archive.read_member_at(index, password).unwrap_err();
+            let error = archive.read(member).unwrap_err();
             assert_eq!(
                 error.root_cause(),
                 &rars::Error::FeatureDisabled {
@@ -341,11 +342,8 @@ fn encrypted_headers_refuse_without_crypto_with_or_without_a_password() {
         "rar50/header_encrypted.rar",
     ] {
         for password in [None, Some(&b"password"[..])] {
-            let error = ArchiveReader::read_with_options(
-                &fixture(name),
-                rars::ArchiveReadOptions::with_optional_password(password),
-            )
-            .unwrap_err();
+            let error =
+                Archive::open_with_options(fixture(name), with_password(password)).unwrap_err();
             assert_eq!(
                 error.root_cause(),
                 &rars::Error::FeatureDisabled {
@@ -360,13 +358,13 @@ fn encrypted_headers_refuse_without_crypto_with_or_without_a_password() {
 #[cfg(any(feature = "full", feature = "encryption"))]
 #[test]
 fn independent_crypto_reader_decodes_historical_and_modern_archives() {
-    let options = rars::ArchiveReadOptions::with_password(b"password");
+    let options = rars::ReadOptions::new().password(b"password");
     assert_eq!(
-        decode_with_options("rar13/README_password=password.rar", options),
+        decode_with_options("rar13/README_password=password.rar", options.clone()),
         decode("rar13/README.RAR")
     );
     assert_eq!(
-        decode_with_options("rar15_40/rar154/readme_154_password.rar", options),
+        decode_with_options("rar15_40/rar154/readme_154_password.rar", options.clone()),
         decode("rar15_40/rar154/readme_154_normal.rar")
     );
     for name in [
@@ -374,13 +372,13 @@ fn independent_crypto_reader_decodes_historical_and_modern_archives() {
         "rar15_40/encrypted/header_rar300_password.rar",
         "rar15_40/encrypted/header_rar420_password.rar",
     ] {
-        let output = decode_with_options(name, options);
+        let output = decode_with_options(name, options.clone());
         assert_eq!(output.len(), 1);
         assert_eq!(crc32(&output[0]), 0xa538_535e, "{name}");
     }
     for name in ["rar50/password_aes.rar", "rar50/header_encrypted.rar"] {
         assert_eq!(
-            decode_with_options(name, options),
+            decode_with_options(name, options.clone()),
             [b"Hello, RAR 5.0 fixture world.\n".to_vec()],
             "{name}"
         );
@@ -465,10 +463,14 @@ fn independent_writer_round_trips_plaintext_in_every_generation() {
             .add_bytes(b"file".to_vec(), contents.to_vec(), None, None)
             .unwrap();
         let bytes = builder.to_bytes().unwrap();
-        let archive = ArchiveReader::read(&bytes).unwrap();
+        let archive = Archive::open(bytes.clone()).unwrap();
         let output = Rc::new(RefCell::new(Vec::new()));
         archive
-            .extract_to(None, |_| Ok(Box::new(Collect(output.clone()))))
+            .extract_to(|_: &ArchiveMember| {
+                Ok(ExtractionDecision::Extract(Box::new(Collect(
+                    output.clone(),
+                ))))
+            })
             .unwrap();
         assert_eq!(&*output.borrow(), contents, "{version:?}");
     }
@@ -481,15 +483,9 @@ fn buffered_extraction_matches_sequential_with_or_without_rayon() {
         "rar15_40/rar300/solid_simple_rar300.rar",
     ] {
         let expected = decode(name);
-        let archive = ArchiveReader::read(&fixture(name)).unwrap();
+        let archive = Archive::open(fixture(name)).unwrap();
         let mut outputs = Vec::new();
-        archive
-            .extract_to_parallel_buffered(None, |_| {
-                let output = Rc::new(RefCell::new(Vec::new()));
-                outputs.push(output.clone());
-                Ok(Box::new(Collect(output)))
-            })
-            .unwrap();
+        archive.extract_to(collecting(&mut outputs)).unwrap();
         let actual: Vec<_> = outputs
             .into_iter()
             .map(|output| Rc::try_unwrap(output).unwrap().into_inner())
@@ -522,11 +518,15 @@ fn independent_encrypted_writer_round_trips_payloads_and_headers() {
                 .add_bytes(b"secret".to_vec(), contents.to_vec(), None, None)
                 .unwrap();
             let bytes = builder.to_bytes().unwrap();
-            let options = rars::ArchiveReadOptions::with_password(b"password");
-            let archive = ArchiveReader::read_with_options(&bytes, options).unwrap();
+            let options = rars::ReadOptions::new().password(b"password");
+            let archive = Archive::open_with_options(bytes.clone(), options).unwrap();
             let output = Rc::new(RefCell::new(Vec::new()));
             archive
-                .extract_to_with_options(options, |_| Ok(Box::new(Collect(output.clone()))))
+                .extract_to(|_: &ArchiveMember| {
+                    Ok(ExtractionDecision::Extract(Box::new(Collect(
+                        output.clone(),
+                    ))))
+                })
                 .unwrap();
             assert_eq!(
                 &*output.borrow(),
@@ -549,13 +549,11 @@ fn independent_recovery_writer_repairs_damaged_plaintext() {
         .unwrap();
     let bytes = builder.to_bytes().unwrap();
     let archive =
-        rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
-            .unwrap();
+        rars::rar50::Archive::parse_with_options(&bytes, rars::ReadOptions::new()).unwrap();
     let range = archive.files().next().unwrap().block.data_range.clone();
     let mut damaged = bytes.clone();
     damaged[range.start..range.start + 32].fill(0xa5);
-    let archive = ArchiveReader::read(&damaged).unwrap();
-    let repaired = archive.repair_recovery_with_report(None).unwrap();
+    let repaired = rars::repair(damaged.clone()).unwrap();
     assert!(repaired.report.changed);
     assert_eq!(repaired.data, bytes);
 }

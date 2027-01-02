@@ -1741,7 +1741,8 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
         }
     }
     if layout.unsettled {
-        let archive = crate::rar50::Archive::parse_with_options(&repaired, read_options)?;
+        let archive =
+            crate::rar50::Archive::parse_shared(repaired.as_slice().into(), read_options)?;
         crate::rar50::check_unsettled(&archive)?;
     }
     let report = crate::RecoveryRepairReport {

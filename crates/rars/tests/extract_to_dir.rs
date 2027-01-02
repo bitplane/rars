@@ -1,12 +1,14 @@
 #![cfg(feature = "write")]
-//! `ParsedFile::extract_to_dir` and `extract_volumes_to_dir` against the
+//! `Archive::extract_all` against the
 //! expectations the Python binding's `extractall` tests hold it to.
 
+#[cfg(unix)]
+use rars::ArchiveMemberDetail;
 #[cfg(windows)]
 use rars::MarkOfTheWeb;
 use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ExtractDirOptions,
-    ExtractionErrorAction, OverwritePolicy, ParsedFile, SymlinkPolicy, Timestamp,
+    Archive, ArchiveVersion, Builder, ErrorKind, ExtractOptions, ExtractionErrorAction,
+    OverwritePolicy, ReadOptions, SymlinkPolicy, Timestamp,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -21,8 +23,8 @@ use vint::read_vint;
 const DIR_TIME: i64 = 1_600_000_000;
 const FILE_TIME: i64 = 1_650_000_000;
 
-fn read(bytes: Vec<u8>) -> ParsedFile {
-    ArchiveReader::read_owned(bytes).unwrap()
+fn read(bytes: Vec<u8>) -> Archive<'static> {
+    Archive::open(bytes).unwrap()
 }
 
 fn time(seconds: i64) -> Option<Timestamp> {
@@ -34,9 +36,11 @@ fn modified(path: &Path) -> SystemTime {
 }
 
 /// The time the archive records for `name`, as extraction should restore it.
-fn stored_time(archive: &ParsedFile, name: &[u8]) -> SystemTime {
+fn stored_time(archive: &Archive<'_>, name: &[u8]) -> SystemTime {
     let member = archive
         .members()
+        .unwrap()
+        .iter()
         .find(|member| member.meta.name == name)
         .unwrap();
     SystemTime::try_from(member.meta.modification_time().unwrap()).unwrap()
@@ -186,10 +190,9 @@ fn mixed_archive_extracts_as_extractall_does() {
     let archive = read(mixed_rar5());
     let seen = Mutex::new(Vec::new());
     let handler = recorded(&seen);
-    let options = ExtractDirOptions::new()
-        .with_read_options(ArchiveReadOptions::new().with_member_error_handler(&handler));
+    let options = ReadOptions::new().on_member_error(&handler);
 
-    let extracted = archive.extract_to_dir(&out, &options).unwrap();
+    let extracted = archive.with(|_| options).extract_all(&out).unwrap();
 
     // The member climbing out lands inside under what is left of its name; nothing escapes.
     assert_eq!(*seen.lock().unwrap(), vec![]);
@@ -283,7 +286,7 @@ fn hostile_member_names_are_rewritten_inside_as_unrar_does() {
         let out = case.join("out");
         fs::create_dir_all(&out).unwrap();
 
-        let extracted = archive.extract_to_dir(&out, &ExtractDirOptions::default());
+        let extracted = archive.extract_all(&out);
 
         let label = String::from_utf8_lossy(name);
         match expected {
@@ -294,7 +297,7 @@ fn hostile_member_names_are_rewritten_inside_as_unrar_does() {
                 assert_eq!(fs::read(&expected).unwrap(), b"owned\n", "{label}");
             }
             None => {
-                let error = extracted.unwrap_err();
+                let error = extracted.unwrap_err().error;
                 assert_eq!(error.kind(), ErrorKind::UnsafePath, "{label}: {error}");
                 assert_eq!(tree(&out), BTreeSet::new(), "{label}");
             }
@@ -333,9 +336,7 @@ fn names_windows_cannot_create_are_renamed_there_and_kept_elsewhere() {
         let out = root.join(index.to_string());
         fs::create_dir_all(&out).unwrap();
 
-        let extracted = archive
-            .extract_to_dir(&out, &ExtractDirOptions::default())
-            .unwrap();
+        let extracted = archive.extract_all(&out).unwrap();
 
         let expected = out.join(if cfg!(windows) { windows } else { name });
         assert_eq!(extracted.paths, std::slice::from_ref(&expected), "{name}");
@@ -362,9 +363,7 @@ fn a_member_whose_name_rewrites_to_nothing_is_passed_over() {
     ));
     let out = root.join("out");
 
-    let extracted = archive
-        .extract_to_dir(&out, &ExtractDirOptions::default())
-        .unwrap();
+    let extracted = archive.extract_all(&out).unwrap();
 
     assert_eq!(extracted.paths, [out.join("after.txt")]);
     assert_eq!(tree(&root), paths(&["out", "out/after.txt"]));
@@ -391,15 +390,18 @@ fn symlinks_already_in_the_directory_are_not_followed() {
         .add_bytes(b"member.txt".to_vec(), b"owned".to_vec(), None, None)
         .unwrap();
     let through_file = read(builder.to_bytes().unwrap());
-    let overwrite = ExtractDirOptions::new().with_overwrite(OverwritePolicy::Always);
+    let overwrite = ExtractOptions::new().overwrite(OverwritePolicy::Always);
 
-    let error = through_dir.extract_to_dir(&out, &overwrite).unwrap_err();
+    let error = through_dir
+        .extract_all_with_options(&out, overwrite)
+        .unwrap_err()
+        .error;
     assert_eq!(error.kind(), ErrorKind::UnsafePath);
-    let error = through_file
-        .extract_to_dir(&out, &ExtractDirOptions::new())
-        .unwrap_err();
+    let error = through_file.extract_all(&out).unwrap_err().error;
     assert_eq!(error.kind(), ErrorKind::UnsafePath);
-    through_file.extract_to_dir(&out, &overwrite).unwrap();
+    through_file
+        .extract_all_with_options(&out, overwrite)
+        .unwrap();
     let member = out.join("member.txt");
     assert!(!fs::symlink_metadata(&member).unwrap().is_symlink());
     assert_eq!(fs::read(&member).unwrap(), b"owned");
@@ -433,9 +435,7 @@ fn file_and_directory_times_are_restored() {
         let archive = read(builder.to_bytes().unwrap());
         let out = root.join(format.to_string());
 
-        archive
-            .extract_to_dir(&out, &ExtractDirOptions::default())
-            .unwrap();
+        archive.extract_all(&out).unwrap();
 
         assert_eq!(modified(&out.join("dir")), stored_time(&archive, b"dir"));
         assert_eq!(
@@ -460,7 +460,7 @@ fn rar5_times_keep_their_fraction() {
         .unwrap();
 
     read(builder.to_bytes().unwrap())
-        .extract_to_dir(&root, &ExtractDirOptions::default())
+        .extract_all(&root)
         .unwrap();
 
     assert_eq!(
@@ -481,10 +481,10 @@ fn times_are_left_alone_when_asked() {
             None,
         )
         .unwrap();
-    let options = ExtractDirOptions::new().with_restore_times(false);
+    let options = ExtractOptions::new().restore_times(false);
 
     read(builder.to_bytes().unwrap())
-        .extract_to_dir(&root, &options)
+        .extract_all_with_options(&root, options)
         .unwrap();
 
     assert!(
@@ -508,11 +508,12 @@ fn legacy_names_decode_with_the_read_options_encoding() {
             .unwrap();
         let archive = read(builder.to_bytes().unwrap());
         let out = root.join(format.to_string());
-        let mut read_options = ArchiveReadOptions::new();
-        read_options.legacy_name_encoding = Some(rars::filename::LegacyNameEncoding::Cp850);
-        let options = ExtractDirOptions::new().with_read_options(read_options);
+        let mut read_options = ReadOptions::new();
+        read_options =
+            read_options.legacy_name_encoding(Some(rars::filename::LegacyNameEncoding::Cp850));
+        let options = read_options;
 
-        archive.extract_to_dir(&out, &options).unwrap();
+        archive.with(|_| options).extract_all(&out).unwrap();
 
         assert_eq!(fs::read(out.join("café.txt")).unwrap(), b"payload");
     }
@@ -525,14 +526,13 @@ fn modern_unicode_names_are_not_reinterpreted() {
     builder
         .add_bytes("café.txt".as_bytes().to_vec(), b"x".to_vec(), None, None)
         .unwrap();
-    let mut read_options = ArchiveReadOptions::new();
-    read_options.legacy_name_encoding = Some(rars::filename::LegacyNameEncoding::Cp850);
+    let mut read_options = ReadOptions::new();
+    read_options =
+        read_options.legacy_name_encoding(Some(rars::filename::LegacyNameEncoding::Cp850));
 
     read(builder.to_bytes().unwrap())
-        .extract_to_dir(
-            &root,
-            &ExtractDirOptions::new().with_read_options(read_options),
-        )
+        .with(|_| read_options.clone())
+        .extract_all(&root)
         .unwrap();
 
     assert_eq!(fs::read(root.join("café.txt")).unwrap(), b"x");
@@ -557,9 +557,7 @@ fn legacy_names_keep_their_bytes_by_default() {
     fs::remove_file(root.join(name)).unwrap();
     let out = root.join("out");
 
-    read(builder.to_bytes().unwrap())
-        .extract_to_dir(&out, &ExtractDirOptions::default())
-        .unwrap();
+    read(builder.to_bytes().unwrap()).extract_all(&out).unwrap();
 
     assert_eq!(fs::read(out.join(name)).unwrap(), b"payload");
 }
@@ -590,9 +588,7 @@ fn marked_rar5_names_go_back_to_their_bytes_for_any_host() {
         }
         let out = root.join(format!("{mode:?}"));
 
-        read(builder.to_bytes().unwrap())
-            .extract_to_dir(&out, &ExtractDirOptions::default())
-            .unwrap();
+        read(builder.to_bytes().unwrap()).extract_all(&out).unwrap();
 
         let written = [names[0], b"d\x90", names[1], backslash];
         let expected = written
@@ -625,7 +621,7 @@ fn legacy_symlinks_follow_the_same_rules() {
     }
 
     let extracted = read(builder.to_bytes().unwrap())
-        .extract_to_dir(&root, &ExtractDirOptions::default())
+        .extract_all(&root)
         .unwrap();
 
     assert_eq!(fs::read(root.join("a/sym.txt")).unwrap(), b"target");
@@ -655,17 +651,15 @@ fn overwrite_policies() {
     let archive = read(builder.to_bytes().unwrap());
     fs::write(root.join("file.txt"), b"old").unwrap();
 
-    let error = archive
-        .extract_to_dir(&root, &ExtractDirOptions::default())
-        .unwrap_err();
+    let error = archive.extract_all(&root).unwrap_err().error;
     assert_eq!(error.kind(), ErrorKind::Io);
     assert!(error.to_string().contains("already exists"), "{error}");
     assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"old");
 
     let renamed = archive
-        .extract_to_dir(
+        .extract_all_with_options(
             &root,
-            &ExtractDirOptions::new().with_overwrite(OverwritePolicy::Rename),
+            ExtractOptions::new().overwrite(OverwritePolicy::Rename),
         )
         .unwrap();
     assert_eq!(renamed.paths, [root.join("file(1).txt")]);
@@ -673,9 +667,9 @@ fn overwrite_policies() {
     assert_eq!(fs::read(root.join("file(1).txt")).unwrap(), b"new");
 
     archive
-        .extract_to_dir(
+        .extract_all_with_options(
             &root,
-            &ExtractDirOptions::new().with_overwrite(OverwritePolicy::Always),
+            ExtractOptions::new().overwrite(OverwritePolicy::Always),
         )
         .unwrap();
     assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"new");
@@ -712,11 +706,11 @@ fn a_member_the_handler_goes_past_leaves_no_file() {
     let root = scratch::case("extract-to-dir-member-errors");
     let seen = Mutex::new(Vec::new());
     let handler = recorded(&seen);
-    let options = ExtractDirOptions::new()
-        .with_read_options(ArchiveReadOptions::new().with_member_error_handler(&handler));
+    let options = ReadOptions::new().on_member_error(&handler);
 
     let extracted = read(with_a_corrupt_member())
-        .extract_to_dir(&root, &options)
+        .with(|_| options)
+        .extract_all(&root)
         .unwrap();
 
     assert_eq!(seen.lock().unwrap().len(), 1);
@@ -742,12 +736,13 @@ fn a_member_that_fails_verification_leaves_nothing_at_any_thread_count() {
         let with_a_corrupt_member = || corrupt_member_in(format);
         let root = root.join(format.to_string());
         let out = root.join(threads.to_string());
-        let options = ExtractDirOptions::new()
-            .with_read_options(ArchiveReadOptions::new().with_threads(threads));
+        let options = ReadOptions::new().threads(threads);
 
         let error = read(with_a_corrupt_member())
-            .extract_to_dir(&out, &options)
-            .unwrap_err();
+            .with(|_| options)
+            .extract_all(&out)
+            .unwrap_err()
+            .error;
 
         assert_eq!(
             error.kind(),
@@ -759,14 +754,13 @@ fn a_member_that_fails_verification_leaves_nothing_at_any_thread_count() {
         let seen = Mutex::new(Vec::new());
         let handler = recorded(&seen);
         let out = root.join(format!("{threads}-handled"));
-        let options = ExtractDirOptions::new().with_read_options(
-            ArchiveReadOptions::new()
-                .with_threads(threads)
-                .with_member_error_handler(&handler),
-        );
+        let options = ReadOptions::new()
+            .threads(threads)
+            .on_member_error(&handler);
 
         read(with_a_corrupt_member())
-            .extract_to_dir(&out, &options)
+            .with(|_| options)
+            .extract_all(&out)
             .unwrap();
 
         assert_eq!(
@@ -782,17 +776,11 @@ fn salvage_keeps_what_a_failed_member_delivered() {
     let root = scratch::case("extract-to-dir-salvage");
     let seen = Mutex::new(Vec::new());
     let handler = recorded(&seen);
-    let read_options = ArchiveReadOptions::new()
-        .with_salvage(true)
-        .with_member_error_handler(&handler);
-    let archive =
-        ArchiveReader::read_owned_with_options(with_a_corrupt_member(), read_options).unwrap();
+    let read_options = ReadOptions::new().salvage(true).on_member_error(&handler);
+    let archive = Archive::open_with_options(with_a_corrupt_member(), read_options).unwrap();
 
     archive
-        .extract_to_dir(
-            &root,
-            &ExtractDirOptions::new().with_read_options(read_options),
-        )
+        .extract_all_with_options(&root, ExtractOptions::new().keep_broken(true))
         .unwrap();
 
     assert_eq!(seen.lock().unwrap().len(), 1);
@@ -816,35 +804,25 @@ fn volume_sets_extract_with_names_and_times() {
         builder
             .add_bytes(stored.to_vec(), payload.clone(), time(FILE_TIME), None)
             .unwrap();
-        let volumes: Vec<_> = builder
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(read)
-            .collect();
+        let volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
-        let mut read_options = ArchiveReadOptions::new();
-        read_options.legacy_name_encoding = Some(rars::filename::LegacyNameEncoding::Cp850);
+        let mut read_options = ReadOptions::new();
+        read_options =
+            read_options.legacy_name_encoding(Some(rars::filename::LegacyNameEncoding::Cp850));
         let out = root.join(format.to_string());
 
-        let extracted = rars::extract_volumes_to_dir(
-            &volumes,
-            &out,
-            &ExtractDirOptions::new().with_read_options(read_options),
-        )
-        .unwrap();
+        let archive = Archive::open_with_options(volumes, read_options).unwrap();
+        let extracted = archive.extract_all(&out).unwrap();
 
         assert_eq!(extracted.paths, [out.join(name)]);
         assert_eq!(fs::read(out.join(name)).unwrap(), payload);
-        assert_eq!(modified(&out.join(name)), stored_time(&volumes[0], stored));
+        assert_eq!(modified(&out.join(name)), stored_time(&archive, stored));
     }
 }
 
 #[test]
 fn an_empty_volume_set_is_refused() {
-    let root = scratch::case("extract-to-dir-no-volumes");
-    let error =
-        rars::extract_volumes_to_dir(&[], &*root, &ExtractDirOptions::default()).unwrap_err();
+    let error = Archive::open(Vec::<Vec<u8>>::new()).unwrap_err();
     assert!(matches!(error, rars::Error::InvalidHeader(_)), "{error}");
 }
 
@@ -899,10 +877,9 @@ fn unix_modes_are_restored_at_any_thread_count() {
     let archive = read(unix_modes_rar5());
     for threads in [1, 2, 8] {
         let out = root.join(threads.to_string());
-        let options = ExtractDirOptions::new()
-            .with_read_options(ArchiveReadOptions::new().with_threads(threads));
+        let options = ReadOptions::new().threads(threads);
 
-        archive.extract_to_dir(&out, &options).unwrap();
+        archive.with(|_| options).extract_all(&out).unwrap();
 
         for (name, mode) in [
             ("600", 0o600),
@@ -947,9 +924,7 @@ fn dos_read_only_files_become_0444_and_others_keep_the_defaults() {
         .unwrap();
     let out = root.join("out");
 
-    read(builder.to_bytes().unwrap())
-        .extract_to_dir(&out, &ExtractDirOptions::new())
-        .unwrap();
+    read(builder.to_bytes().unwrap()).extract_all(&out).unwrap();
 
     assert_eq!(mode_of(&out.join("dir/readonly")), 0o444);
     assert_eq!(mode_of(&out.join("dir/plain")), file_default);
@@ -980,9 +955,7 @@ fn a_unix_value_without_file_type_bits_is_applied() {
     set_host(&mut archive, b"untyped", 3, 0o600);
     let out = root.join("out");
 
-    read(archive)
-        .extract_to_dir(&out, &ExtractDirOptions::new())
-        .unwrap();
+    read(archive).extract_all(&out).unwrap();
 
     assert_eq!(mode_of(&out.join("untyped")), 0o600);
 }
@@ -993,10 +966,10 @@ fn modes_are_left_alone_when_asked() {
     let root = scratch::case("extract-to-dir-no-modes");
     let (file_default, dir_default) = default_modes(&root);
     let out = root.join("out");
-    let options = ExtractDirOptions::new().with_restore_modes(false);
+    let options = ExtractOptions::new().restore_modes(false);
 
     read(unix_modes_rar5())
-        .extract_to_dir(&out, &options)
+        .extract_all_with_options(&out, options)
         .unwrap();
 
     for name in ["600", "755", "750", "777", "400", "private/604"] {
@@ -1030,34 +1003,30 @@ fn copies_of_a_file_at_rar5(mode: u32) -> Vec<u8> {
             )
             .unwrap();
     }
-    let ParsedFile::Rar50Plus(mut rar5) = read(builder.to_bytes().unwrap()) else {
-        unreachable!()
-    };
-    for block in &mut rar5.blocks {
-        if let rars::rar50::Block::File(file) = block {
-            if let Some(redirection) = file.redirection.as_mut() {
-                // Hard link 4, file copy 5.
-                redirection.redirection_type = if file.name == b"hard" { 4 } else { 5 };
-                file.attributes = u64::from(0o100000 | mode);
-                file.unpacked_size = payload.len() as u64;
-            }
-        }
-    }
-    let mutated = ParsedFile::Rar50Plus(rar5);
+    let archive = read(builder.to_bytes().unwrap());
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
-    for member in mutated.members() {
-        if member.meta.name == b"locked" {
-            builder
-                .add_bytes(
-                    b"locked".to_vec(),
-                    payload.clone(),
-                    None,
-                    Some(0o100000 | mode),
-                )
-                .unwrap();
-        } else {
-            builder.add_archive_redirection(&member).unwrap();
-        }
+    builder
+        .add_bytes(
+            b"locked".to_vec(),
+            payload.clone(),
+            None,
+            Some(0o100000 | mode),
+        )
+        .unwrap();
+    for member in &archive.members().unwrap()[1..] {
+        let mut member = member.clone();
+        let ArchiveMemberDetail::Rar50Plus {
+            redirection: Some(redirection),
+            ..
+        } = &mut member.detail
+        else {
+            unreachable!("a link")
+        };
+        // Hard link 4, file copy 5.
+        redirection.redirection_type = if member.meta.name == b"hard" { 4 } else { 5 };
+        member.meta.file_attr = u64::from(0o100000 | mode);
+        member.meta.unpacked_size = payload.len() as u64;
+        builder.add_archive_redirection(&member).unwrap();
     }
     builder.to_bytes().unwrap()
 }
@@ -1071,7 +1040,7 @@ fn files_later_members_copy_keep_their_modes_even_unreadable_ones() {
         let out = root.join(format!("{mode:o}"));
 
         read(copies_of_a_file_at_rar5(mode))
-            .extract_to_dir(&out, &ExtractDirOptions::new())
+            .extract_all(&out)
             .unwrap();
 
         for name in ["locked", "hard", "copy"] {
@@ -1104,10 +1073,10 @@ fn rar5_links_from(host: u64, links: &[(&str, u64, &str)]) -> Vec<u8> {
     builder
         .add_unix_symlink(b"x".to_vec(), b"x".to_vec(), false, None, None)
         .unwrap();
-    let ParsedFile::Rar50Plus(rar5) = read(builder.to_bytes().unwrap()) else {
-        unreachable!()
-    };
-    let symlink = rar5
+    let archive = read(builder.to_bytes().unwrap());
+    let symlink = archive
+        .as_rar50()
+        .unwrap()
         .blocks
         .iter()
         .find_map(|block| match block {
@@ -1226,9 +1195,7 @@ fn windows_host_link_targets_are_windows_paths() {
     let bytes = rar5_links_from(0, &links);
 
     let out = root.join("inside");
-    let extracted = read(bytes.clone())
-        .extract_to_dir(&out, &ExtractDirOptions::new())
-        .unwrap();
+    let extracted = read(bytes.clone()).extract_all(&out).unwrap();
     assert_eq!(tree(&out), paths(&["d", "f", "inside"]));
     assert_eq!(
         fs::read_link(out.join("inside")).unwrap().as_os_str(),
@@ -1244,10 +1211,7 @@ fn windows_host_link_targets_are_windows_paths() {
 
     let out = root.join("all");
     read(bytes)
-        .extract_to_dir(
-            &out,
-            &ExtractDirOptions::new().with_symlinks(SymlinkPolicy::All),
-        )
+        .extract_all_with_options(&out, ExtractOptions::new().symlinks(SymlinkPolicy::All))
         .unwrap();
     // Windows reads an absolute target without its `\\?\` prefix; elsewhere
     // `\??\` is dropped.
@@ -1279,10 +1243,7 @@ fn unix_host_link_targets_are_written_with_backslashes() {
     let bytes = rar5_links_from(1, &[("inside", SYMLINK, "d/x"), ("up", SYMLINK, "../x")]);
     let out = root.join("all");
     read(bytes)
-        .extract_to_dir(
-            &out,
-            &ExtractDirOptions::new().with_symlinks(SymlinkPolicy::All),
-        )
+        .extract_all_with_options(&out, ExtractOptions::new().symlinks(SymlinkPolicy::All))
         .unwrap();
     assert_eq!(
         fs::read_link(out.join("inside")).unwrap().as_os_str(),
@@ -1367,13 +1328,11 @@ fn mark_of_the_web_propagates_the_zone_to_extracted_files() {
     let urls: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/in.rar\r\nHostUrl=https://example.com/in.rar\r\n";
     write_zone(&archive_path, urls);
 
-    let archive = ArchiveReader::read_path(&archive_path).unwrap();
+    let archive = Archive::open(&archive_path).unwrap();
 
     // The default carries only the zone, so the URLs stay private.
     let out = root.join("zone");
-    archive
-        .extract_to_dir(&out, &ExtractDirOptions::default())
-        .unwrap();
+    archive.extract_all(&out).unwrap();
     for file in ["tool.exe", "readme.txt", "data/note.txt"] {
         assert_eq!(
             read_zone(&out.join(file)).as_deref(),
@@ -1393,9 +1352,9 @@ fn mark_of_the_web_propagates_the_zone_to_extracted_files() {
     // `Everything` carries the stream the archive had, URLs and all.
     let out = root.join("everything");
     archive
-        .extract_to_dir(
+        .extract_all_with_options(
             &out,
-            &ExtractDirOptions::new().with_motw(MarkOfTheWeb::Everything),
+            ExtractOptions::new().mark_of_the_web(MarkOfTheWeb::Everything),
         )
         .unwrap();
     assert_eq!(read_zone(&out.join("tool.exe")).as_deref(), Some(urls));
@@ -1403,7 +1362,10 @@ fn mark_of_the_web_propagates_the_zone_to_extracted_files() {
     // `Off` leaves extracted files unmarked, however the archive came in.
     let out = root.join("off");
     archive
-        .extract_to_dir(&out, &ExtractDirOptions::new().with_motw(MarkOfTheWeb::Off))
+        .extract_all_with_options(
+            &out,
+            ExtractOptions::new().mark_of_the_web(MarkOfTheWeb::Off),
+        )
         .unwrap();
     assert_eq!(read_zone(&out.join("tool.exe")), None);
 }
@@ -1445,9 +1407,9 @@ fn mark_of_the_web_is_on_the_files_a_failed_run_keeps() {
     write_zone(&archive_path, b"[ZoneTransfer]\r\nZoneId=3\r\n");
 
     let out = root.join("out");
-    ArchiveReader::read_path(&archive_path)
+    Archive::open(&archive_path)
         .unwrap()
-        .extract_to_dir(&out, &ExtractDirOptions::default())
+        .extract_all(&out)
         .unwrap_err();
     assert_eq!(
         read_zone(&out.join("tool.exe")).as_deref(),
@@ -1476,7 +1438,7 @@ fn skipped_symlinks_are_left_out_and_hard_links_kept() {
         let out = root.join(skip.to_string());
 
         let extracted = read(bytes.clone())
-            .extract_to_dir(&out, &ExtractDirOptions::new().with_symlinks(policy(skip)))
+            .extract_all_with_options(&out, ExtractOptions::new().symlinks(policy(skip)))
             .unwrap();
 
         let mut expected = vec!["d", "f", "hl"];
@@ -1508,7 +1470,7 @@ fn skipped_symlinks_leave_out_legacy_symlinks() {
         let out = root.join(skip.to_string());
 
         let extracted = read(bytes.clone())
-            .extract_to_dir(&out, &ExtractDirOptions::new().with_symlinks(policy(skip)))
+            .extract_all_with_options(&out, ExtractOptions::new().symlinks(policy(skip)))
             .unwrap();
 
         let mut expected = vec!["f", "after"];
@@ -1532,12 +1494,14 @@ fn links_to_a_skipped_symlink_fail_as_their_own_members() {
     ]);
     let seen = Mutex::new(Vec::new());
     let handler = recorded(&seen);
-    let options = ExtractDirOptions::new()
-        .with_symlinks(SymlinkPolicy::Skip)
-        .with_read_options(ArchiveReadOptions::new().with_member_error_handler(&handler));
+    let options = ExtractOptions::new().symlinks(SymlinkPolicy::Skip);
+    let read_options = ReadOptions::new().on_member_error(&handler);
     let out = root.join("handled");
 
-    read(bytes.clone()).extract_to_dir(&out, &options).unwrap();
+    read(bytes.clone())
+        .with(|_| read_options)
+        .extract_all_with_options(&out, options)
+        .unwrap();
 
     assert_eq!(
         *seen.lock().unwrap(),
@@ -1550,11 +1514,12 @@ fn links_to_a_skipped_symlink_fail_as_their_own_members() {
     assert_eq!(fs::read(out.join("f")).unwrap(), b"payload");
 
     let error = read(bytes)
-        .extract_to_dir(
+        .extract_all_with_options(
             root.join("unhandled"),
-            &ExtractDirOptions::new().with_symlinks(SymlinkPolicy::Skip),
+            ExtractOptions::new().symlinks(SymlinkPolicy::Skip),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
     assert!(
         error.to_string().contains("symbolic link left out"),
@@ -1589,9 +1554,8 @@ fn solid_and_non_solid_trees_extract_alike_at_any_thread_count() {
         let archive = read(builder.to_bytes().unwrap());
         for threads in [1, 2, 8] {
             let out = root.join(format!("solid-{solid}-threads-{threads}"));
-            let options = ExtractDirOptions::new()
-                .with_read_options(ArchiveReadOptions::new().with_threads(threads));
-            archive.extract_to_dir(&out, &options).unwrap();
+            let options = ReadOptions::new().threads(threads);
+            archive.with(|_| options).extract_all(&out).unwrap();
             for n in 0..40 {
                 let path = out.join(format!("d{}/f{n}.txt", n % 4));
                 assert_eq!(
@@ -1629,9 +1593,8 @@ fn legacy_symlinks_between_files_extract_alike_at_any_thread_count() {
     let archive = read(builder.to_bytes().unwrap());
     for threads in [1, 2, 8] {
         let out = root.join(threads.to_string());
-        let options = ExtractDirOptions::new()
-            .with_read_options(ArchiveReadOptions::new().with_threads(threads));
-        let extracted = archive.extract_to_dir(&out, &options).unwrap();
+        let options = ReadOptions::new().threads(threads);
+        let extracted = archive.with(|_| options).extract_all(&out).unwrap();
         assert!(extracted.skipped_links.is_empty(), "threads={threads}");
         for n in 0..12u8 {
             assert_eq!(
@@ -1663,17 +1626,16 @@ fn legacy_refused_outputs_match_at_any_thread_count() {
     }
     let archive = read(builder.to_bytes().unwrap());
     for threads in [1, 2, 8] {
-        let read_options = ArchiveReadOptions::new().with_threads(threads);
+        let read_options = ReadOptions::new().threads(threads);
 
         let out = root.join(format!("always-{threads}"));
         fs::create_dir_all(&out).unwrap();
         fs::write(out.join("taken"), b"old").unwrap();
         archive
-            .extract_to_dir(
+            .with(|_| read_options.clone())
+            .extract_all_with_options(
                 &out,
-                &ExtractDirOptions::new()
-                    .with_read_options(read_options)
-                    .with_overwrite(OverwritePolicy::Always),
+                ExtractOptions::new().overwrite(OverwritePolicy::Always),
             )
             .unwrap();
         assert_eq!(
@@ -1691,11 +1653,10 @@ fn legacy_refused_outputs_match_at_any_thread_count() {
         fs::create_dir_all(&out).unwrap();
         fs::write(out.join("taken"), b"old").unwrap();
         let renamed = archive
-            .extract_to_dir(
+            .with(|_| read_options.clone())
+            .extract_all_with_options(
                 &out,
-                &ExtractDirOptions::new()
-                    .with_read_options(read_options)
-                    .with_overwrite(OverwritePolicy::Rename),
+                ExtractOptions::new().overwrite(OverwritePolicy::Rename),
             )
             .map(|extracted| extracted.paths)
             .unwrap();
@@ -1714,11 +1675,10 @@ fn legacy_refused_outputs_match_at_any_thread_count() {
         fs::create_dir_all(&out).unwrap();
         fs::write(out.join("taken"), b"old").unwrap();
         let error = archive
-            .extract_to_dir(
-                &out,
-                &ExtractDirOptions::new().with_read_options(read_options),
-            )
-            .unwrap_err();
+            .with(|_| read_options.clone())
+            .extract_all(&out)
+            .unwrap_err()
+            .error;
         assert!(error.to_string().contains("already exists"), "{error}");
         assert_eq!(
             fs::read(out.join("taken")).unwrap(),
@@ -1734,9 +1694,9 @@ const REFUSED: [u8; 300] = [b'n'; 300];
 
 /// The members a handler that carries on is given, and what was extracted.
 fn extract_past_failures(
-    volumes: &[ParsedFile],
+    archive: &Archive<'_>,
     out: &Path,
-    read: ArchiveReadOptions<'_>,
+    read: ReadOptions<'_>,
 ) -> (Vec<Vec<u8>>, rars::Result<Vec<PathBuf>>) {
     let given = Mutex::new(Vec::new());
     let handler = |member: &rars::ArchiveMember, error: &rars::Error| {
@@ -1746,12 +1706,14 @@ fn extract_past_failures(
         given.lock().unwrap().push(member.meta.name.clone());
         Ok(ExtractionErrorAction::Continue)
     };
-    let options =
-        ExtractDirOptions::new().with_read_options(read.with_member_error_handler(&handler));
-    let extracted = rars::extract_volumes_to_dir(volumes, out, &options);
+    let extracted = archive
+        .with(|_| read.on_member_error(&handler))
+        .extract_all(out);
     (
         given.into_inner().unwrap(),
-        extracted.map(|extracted| extracted.paths),
+        extracted
+            .map(|extracted| extracted.paths)
+            .map_err(rars::Error::from),
     )
 }
 
@@ -1785,11 +1747,10 @@ fn a_name_the_file_system_refuses_costs_only_its_own_member() {
         let archive = read(builder.to_bytes().unwrap());
         for threads in [1, 2, 8] {
             let case = format!("{version}-solid-{solid}-threads-{threads}");
-            let options = ArchiveReadOptions::new().with_threads(threads);
+            let options = ReadOptions::new().threads(threads);
 
             let out = root.join(&case);
-            let (given, extracted) =
-                extract_past_failures(std::slice::from_ref(&archive), &out, options);
+            let (given, extracted) = extract_past_failures(&archive, &out, options.clone());
             assert_eq!(given, [&REFUSED[..], &below, &empty], "{case}");
             let kept = [(0, "0"), (2, "2"), (5, "5")];
             assert_eq!(
@@ -1804,13 +1765,15 @@ fn a_name_the_file_system_refuses_costs_only_its_own_member() {
 
             let abort = |_: &rars::ArchiveMember, _: &rars::Error| Ok(ExtractionErrorAction::Abort);
             for (ending, options) in [
-                ("aborted", options.with_member_error_handler(&abort)),
+                ("aborted", options.clone().on_member_error(&abort)),
                 ("unhandled", options),
             ] {
                 let out = root.join(format!("{case}-{ending}"));
                 let error = archive
-                    .extract_to_dir(&out, &ExtractDirOptions::new().with_read_options(options))
-                    .unwrap_err();
+                    .with(|_| options.clone())
+                    .extract_all(&out)
+                    .unwrap_err()
+                    .error;
                 assert_eq!(error.kind(), ErrorKind::Io, "{case} {ending}");
                 assert_eq!(error.entry_context().unwrap().0, REFUSED, "{case} {ending}");
                 assert_eq!(tree(&out), paths(&["0"]), "{case} {ending}");
@@ -1834,17 +1797,13 @@ fn a_refused_name_costs_only_its_own_member_of_a_volume_set() {
                 .add_bytes(name.to_vec(), content(seed), None, None)
                 .unwrap();
         }
-        let volumes: Vec<_> = builder
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(read)
-            .collect();
+        let volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 3);
+        let archive = Archive::open(volumes).unwrap();
         for threads in [1, 2, 8] {
             let out = root.join(format!("{version}-threads-{threads}"));
-            let options = ArchiveReadOptions::new().with_threads(threads);
-            let (given, extracted) = extract_past_failures(&volumes, &out, options);
+            let options = ReadOptions::new().threads(threads);
+            let (given, extracted) = extract_past_failures(&archive, &out, options);
             assert_eq!(given, [REFUSED], "{version} threads={threads}");
             assert_eq!(extracted.unwrap(), [out.join("first"), out.join("last")]);
             assert_eq!(fs::read(out.join("first")).unwrap(), content(1));
@@ -1867,7 +1826,7 @@ fn a_link_or_directory_whose_name_is_refused_fails_alone() {
     let directory = read(builder.to_bytes().unwrap());
     for (case, archive) in [("link", links), ("directory", directory)] {
         let out = root.join(case);
-        let (given, extracted) = extract_past_failures(&[archive], &out, ArchiveReadOptions::new());
+        let (given, extracted) = extract_past_failures(&archive, &out, ReadOptions::new());
         assert_eq!(given, [REFUSED], "{case}");
         assert!(extracted.unwrap().contains(&out.join("kept")), "{case}");
     }
@@ -1885,7 +1844,7 @@ fn an_existing_file_still_ends_the_call_past_a_refused_name() {
             .unwrap();
     }
     let archive = read(builder.to_bytes().unwrap());
-    let (given, extracted) = extract_past_failures(&[archive], &root, ArchiveReadOptions::new());
+    let (given, extracted) = extract_past_failures(&archive, &root, ReadOptions::new());
     assert_eq!(given, [REFUSED]);
     assert!(extracted
         .unwrap_err()

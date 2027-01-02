@@ -3,6 +3,7 @@
 //! file cut short through a member or its header.
 
 use crate::fixtures::fixture;
+use crate::reading;
 use crate::scratch;
 use crate::sinks;
 use crate::vint;
@@ -12,8 +13,8 @@ use vint::read_vint;
 use crate::family_writers::rar15_40::{write_compressed_archive, FileEntry, WriterOptions};
 use rars::rar15_40::Rar29Method;
 use rars::{
-    ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
-    ExtractionErrorAction, FeatureSet, ParsedFile, TruncatedBlock,
+    Archive, ArchiveMember, ArchiveVersion, Builder, Error, ExtractionErrorAction,
+    ExtractionOutcome, FeatureSet, MemberOutcome, ReadOptions, ReadProgressEvent, TruncatedBlock,
 };
 #[cfg(feature = "encryption")]
 use rars::{ErrorKind, HeaderDamageKind};
@@ -64,23 +65,19 @@ fn build(version: ArchiveVersion, solid: bool) -> Vec<u8> {
 }
 
 /// Each member's packed data in the file.
-fn data_ranges(archive: &ParsedFile) -> Vec<Range<usize>> {
-    match archive {
-        ParsedFile::Rar13(archive) => archive
-            .entries
-            .iter()
-            .map(|entry| entry.packed_range.clone())
-            .collect(),
-        ParsedFile::Rar15To40(archive) => archive
+fn data_ranges(archive: &Archive<'_>) -> Vec<Range<usize>> {
+    if let Some(archive) = archive.as_rar13() {
+        let entries = archive.entries.iter();
+        return entries.map(|entry| entry.packed_range.clone()).collect();
+    }
+    if let Some(archive) = archive.as_rar15_40() {
+        return archive
             .files()
             .map(|file| file.packed_range.clone())
-            .collect(),
-        ParsedFile::Rar50Plus(archive) => archive
-            .files()
-            .map(|file| file.block.data_range.clone())
-            .collect(),
-        _ => unreachable!("every family is listed"),
+            .collect();
     }
+    let files = archive.as_rar50().unwrap().files();
+    files.map(|file| file.block.data_range.clone()).collect()
 }
 
 /// Records the members a handler is called for, and carries on past them.
@@ -100,12 +97,11 @@ impl Failures {
 
 /// Extracts every member as the CLI does, returning each output by name.
 fn extract(
-    archive: &ParsedFile,
-    options: ArchiveReadOptions<'_>,
+    archive: &Archive<'_>,
+    options: ReadOptions<'_>,
 ) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let outputs = Mutex::new(Vec::new());
-    archive.extract_with_links(
-        options,
+    archive.with(|_| options).extract_to(reading::with_links(
         |meta| {
             let buffer = Arc::new(Mutex::new(Vec::new()));
             outputs
@@ -115,7 +111,7 @@ fn extract(
             Ok(Box::new(SyncCapture(buffer)) as Box<dyn Write>)
         },
         |_, _| Ok(()),
-    )?;
+    ))?;
     Ok(outputs
         .into_inner()
         .unwrap()
@@ -124,14 +120,22 @@ fn extract(
         .collect())
 }
 
-/// Tests every member as the CLI does, returning the names called back.
-fn test(archive: &ParsedFile, options: ArchiveReadOptions<'_>) -> rars::Result<Vec<Vec<u8>>> {
-    let mut tested = Vec::new();
-    archive.test_with_options_and_callback(options, |meta| {
-        tested.push(meta.name.clone());
-        Ok(())
-    })?;
-    Ok(tested)
+fn test(archive: &Archive<'_>, options: ReadOptions<'_>) -> rars::Result<Vec<Vec<u8>>> {
+    let tested = Mutex::new(Vec::new());
+    let progress = |event: ReadProgressEvent<'_>| {
+        if let ReadProgressEvent::MemberFinished {
+            index,
+            name,
+            outcome: MemberOutcome::Verified,
+        } = event
+        {
+            tested.lock().unwrap().push((index, name.to_vec()));
+        }
+    };
+    archive.with(|_| options.progress(&progress)).test()?;
+    let mut tested = tested.into_inner().unwrap();
+    tested.sort_unstable();
+    Ok(tested.into_iter().map(|(_, name)| name).collect())
 }
 
 #[test]
@@ -141,21 +145,21 @@ fn a_damaged_member_is_reported_and_the_others_still_read() {
         for solid in [false, true] {
             let case = format!("{version:?} solid={solid}");
             let mut bytes = build(version, solid);
-            let archive = ArchiveReader::read(&bytes).unwrap();
+            let archive = Archive::open(bytes.clone()).unwrap();
             let damaged = data_ranges(&archive)[2].clone();
             bytes[damaged.start + damaged.len() / 2] ^= 0x55;
-            let archive = ArchiveReader::read_owned(bytes).unwrap();
+            let archive = Archive::open(bytes).unwrap();
 
             // By default the first failure is the result.
-            let error = extract(&archive, ArchiveReadOptions::new()).unwrap_err();
+            let error = extract(&archive, ReadOptions::new()).unwrap_err();
             assert_eq!(error.entry_context().unwrap().0, b"m2.txt", "{case}");
-            assert!(archive.test(None).is_err(), "{case}");
+            assert!(archive.test().is_err(), "{case}");
 
             for read in ["test", "extract"] {
                 let failures = Failures::default();
                 let handler =
                     |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-                let options = ArchiveReadOptions::new().with_member_error_handler(&handler);
+                let options = ReadOptions::new().on_member_error(&handler);
                 let outputs = if read == "test" {
                     test(&archive, options)
                         .unwrap()
@@ -206,29 +210,37 @@ fn check_cut_through_member_two(case: &str, bytes: &[u8], header: usize, dir: &s
     let path = dir.join("cut.rar");
     std::fs::write(&path, bytes).unwrap();
     // By default a cut member is still an error.
-    let error = ArchiveReader::read(bytes).unwrap_err();
+    let error = Archive::open(bytes.to_vec()).unwrap_err();
     assert_eq!(error.root_cause(), &Error::TooShort, "{case}");
-    assert!(ArchiveReader::read_path(&path).is_err(), "{case}");
+    assert!(Archive::open(&path).is_err(), "{case}");
 
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-    let options = ArchiveReadOptions::new().with_member_error_handler(&handler);
+    let options = ReadOptions::new().on_member_error(&handler);
     for archive in [
-        ArchiveReader::read_with_options(bytes, options).unwrap(),
-        ArchiveReader::read_path_with_options(&path, options).unwrap(),
+        Archive::open_with_options(bytes.to_vec(), options.clone()).unwrap(),
+        Archive::open_with_options(&path, options.clone()).unwrap(),
     ] {
-        let truncation = archive.truncation().unwrap_or_else(|| panic!("{case}"));
+        let (_, truncation) = archive
+            .truncation()
+            .unwrap()
+            .unwrap_or_else(|| panic!("{case}"));
         assert!(
             matches!(&truncation.block, TruncatedBlock::Member(name) if name.is_empty() || name == b"m2.txt"),
             "{case}: {truncation:?}"
         );
         assert_eq!(truncation.offset, header as u64, "{case}");
         assert!(truncation.started, "{case}");
-        let names: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+        let names: Vec<_> = archive
+            .members()
+            .unwrap()
+            .iter()
+            .map(|member| member.meta.name.clone())
+            .collect();
         assert_eq!(names, [b"m0.txt".to_vec(), b"m1.txt".to_vec()], "{case}");
-        let outputs = extract(&archive, options).unwrap();
+        let outputs = extract(&archive, options.clone()).unwrap();
         assert_eq!(outputs, expected[..2], "{case}");
-        assert_eq!(test(&archive, options).unwrap(), names, "{case}");
+        assert_eq!(test(&archive, options.clone()).unwrap(), names, "{case}");
     }
     assert!(failures.names().is_empty(), "{case}");
 }
@@ -239,7 +251,7 @@ fn a_file_cut_through_a_member_reads_the_members_before_it() {
     for version in VERSIONS {
         for solid in [false, true] {
             let bytes = build(version, solid);
-            let archive = ArchiveReader::read(&bytes).unwrap();
+            let archive = Archive::open(bytes.clone()).unwrap();
             let ranges = data_ranges(&archive);
             // Nothing sits between one member's data and the next header.
             let header = ranges[1].end;
@@ -277,41 +289,39 @@ fn build_header_encrypted(version: ArchiveVersion) -> Vec<u8> {
 /// encrypted headers.
 #[cfg(feature = "encryption")]
 fn encrypted_header_starts(bytes: &[u8]) -> Vec<usize> {
-    let options = ArchiveReadOptions::with_password(b"password");
-    match ArchiveReader::read_with_options(bytes, options).unwrap() {
-        ParsedFile::Rar15To40(archive) => archive
-            .blocks
-            .iter()
+    let options = ReadOptions::new().password(b"password");
+    let archive = Archive::open_with_options(bytes.to_vec(), options).unwrap();
+    if let Some(archive) = archive.as_rar15_40() {
+        let blocks = archive.blocks.iter();
+        return blocks
             .filter_map(|block| match block {
                 rars::rar15_40::Block::File(file) => Some(file.block.offset),
                 rars::rar15_40::Block::End(end) => Some(end.block.offset),
                 _ => None,
             })
-            .collect(),
-        ParsedFile::Rar50Plus(archive) => archive
-            .blocks
-            .iter()
-            .filter_map(|block| match block {
-                rars::rar50::Block::File(file) => Some(file.block.offset),
-                rars::rar50::Block::End(end) => Some(end.block.offset),
-                _ => None,
-            })
-            .collect(),
-        _ => unreachable!("a RAR 2.9-5 archive"),
+            .collect();
     }
+    let blocks = archive.as_rar50().unwrap().blocks.iter();
+    blocks
+        .filter_map(|block| match block {
+            rars::rar50::Block::File(file) => Some(file.block.offset),
+            rars::rar50::Block::End(end) => Some(end.block.offset),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Reads `bytes` from memory and from a file.
 #[cfg(feature = "encryption")]
-fn read_both(
+fn read_both<'a>(
     bytes: &[u8],
     path: &std::path::Path,
-    options: ArchiveReadOptions<'_>,
-) -> [rars::Result<ParsedFile>; 2] {
+    options: ReadOptions<'a>,
+) -> [rars::Result<Archive<'a>>; 2] {
     std::fs::write(path, bytes).unwrap();
     [
-        ArchiveReader::read_with_options(bytes, options),
-        ArchiveReader::read_path_with_options(path, options),
+        Archive::open_with_options(bytes.to_vec(), options.clone()),
+        Archive::open_with_options(path, options),
     ]
 }
 
@@ -329,24 +339,31 @@ fn an_archive_cut_in_its_encrypted_end_block_reads_every_member() {
     for name in HEADER_ENCRYPTED {
         let bytes = std::fs::read(crate::fixtures::fixture(name)).unwrap();
         let end = *encrypted_header_starts(&bytes).last().unwrap();
-        let right = ArchiveReadOptions::with_password(b"password");
-        let whole = ArchiveReader::read_with_options(&bytes, right).unwrap();
-        let expected = extract(&whole, right).unwrap();
+        let right = ReadOptions::new().password(b"password");
+        let whole = Archive::open_with_options(bytes.clone(), right.clone()).unwrap();
+        let expected = extract(&whole, right.clone()).unwrap();
         assert_eq!(expected.len(), 1, "{name}");
         for cut in end + 1..bytes.len() {
             let case = format!("{name} cut at {cut} of {}", bytes.len());
-            for archive in read_both(&bytes[..cut], &path, right) {
+            for archive in read_both(&bytes[..cut], &path, right.clone()) {
                 let archive = archive.unwrap_or_else(|error| panic!("{case}: {error}"));
-                let truncation = archive.truncation().unwrap_or_else(|| panic!("{case}"));
+                let (_, truncation) = archive
+                    .truncation()
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{case}"));
                 assert_eq!(truncation.block, TruncatedBlock::Unknown, "{case}");
                 assert_eq!(truncation.offset, end as u64, "{case}");
                 assert!(truncation.started, "{case}");
                 assert!(!truncation.members_complete, "{case}");
-                assert_eq!(extract(&archive, right).unwrap(), expected, "{case}");
+                assert_eq!(
+                    extract(&archive, right.clone()).unwrap(),
+                    expected,
+                    "{case}"
+                );
             }
             let salvage = cut % 2 == 0;
-            let wrong = ArchiveReadOptions::with_password(b"wrong").with_salvage(salvage);
-            let error = ArchiveReader::read_with_options(&bytes[..cut], wrong).expect_err(&case);
+            let wrong = ReadOptions::new().password(b"wrong").salvage(salvage);
+            let error = Archive::open_with_options(bytes[..cut].to_vec(), wrong).expect_err(&case);
             assert_eq!(error.kind(), ErrorKind::BadPassword, "{case}: {error}");
         }
     }
@@ -368,11 +385,14 @@ fn an_archive_cut_in_an_encrypted_file_header_reads_the_members_before_it() {
             let cut = &bytes[..header + left];
             let failures = Failures::default();
             let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-            let strict = ArchiveReadOptions::with_password(b"password");
-            let lenient = strict.with_member_error_handler(&handler);
-            for archive in read_both(cut, &path, lenient) {
+            let strict = ReadOptions::new().password(b"password");
+            let lenient = strict.clone().on_member_error(&handler);
+            for archive in read_both(cut, &path, lenient.clone()) {
                 let archive = archive.unwrap_or_else(|error| panic!("{case}: {error}"));
-                let truncation = archive.truncation().unwrap_or_else(|| panic!("{case}"));
+                let (_, truncation) = archive
+                    .truncation()
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{case}"));
                 let block = if left < readable {
                     TruncatedBlock::Unknown
                 } else {
@@ -380,15 +400,23 @@ fn an_archive_cut_in_an_encrypted_file_header_reads_the_members_before_it() {
                 };
                 assert_eq!(truncation.block, block, "{case}");
                 assert_eq!(truncation.offset, header as u64, "{case}");
-                assert_eq!(extract(&archive, lenient).unwrap(), expected[..1], "{case}");
+                assert_eq!(
+                    extract(&archive, lenient.clone()).unwrap(),
+                    expected[..1],
+                    "{case}"
+                );
             }
             // As for a plaintext header, a member known to be lost is an
             // error unless there is a handler.
-            for archive in read_both(cut, &path, strict) {
+            for archive in read_both(cut, &path, strict.clone()) {
                 match archive {
                     Ok(archive) => {
                         assert!(left < readable, "{case}");
-                        assert_eq!(extract(&archive, strict).unwrap(), expected[..1], "{case}");
+                        assert_eq!(
+                            extract(&archive, strict.clone()).unwrap(),
+                            expected[..1],
+                            "{case}"
+                        );
                     }
                     Err(error) => {
                         assert!(left >= readable, "{case}");
@@ -396,7 +424,7 @@ fn an_archive_cut_in_an_encrypted_file_header_reads_the_members_before_it() {
                     }
                 }
             }
-            for result in read_both(cut, &path, ArchiveReadOptions::with_password(b"wrong")) {
+            for result in read_both(cut, &path, ReadOptions::new().password(b"wrong")) {
                 let error = result.expect_err(&case);
                 assert_eq!(error.kind(), ErrorKind::BadPassword, "{case}: {error}");
             }
@@ -414,8 +442,8 @@ fn an_archive_cut_in_its_first_encrypted_header_does_not_open() {
     let path = dir.join("cut.rar");
     for name in HEADER_ENCRYPTED {
         let bytes = std::fs::read(crate::fixtures::fixture(name)).unwrap();
-        let options = ArchiveReadOptions::with_password(b"password");
-        let archive = ArchiveReader::read_with_options(&bytes, options).unwrap();
+        let options = ReadOptions::new().password(b"password");
+        let archive = Archive::open_with_options(bytes.clone(), options).unwrap();
         // RAR 1.5-4 encrypts from the first file header on, RAR 5 from the
         // main header, which follows a 46-byte signature and salt.
         let (first, end) = if name.starts_with("rar50") {
@@ -432,14 +460,14 @@ fn an_archive_cut_in_its_first_encrypted_header_does_not_open() {
             let cut = first + left;
             let case = format!("{name} cut at {cut}");
             for password in [&b"password"[..], b"wrong"] {
-                let options = ArchiveReadOptions::with_password(password);
-                for options in [options, options.with_salvage(true)] {
+                for salvage in [false, true] {
+                    let options = ReadOptions::new().password(password).salvage(salvage);
                     for result in read_both(&bytes[..cut], &path, options) {
-                        assert!(result.is_err(), "{case} salvage={}", options.salvage);
+                        assert!(result.is_err(), "{case} salvage={salvage}");
                     }
                 }
             }
-            let error = ArchiveReader::read(&bytes[..cut]).unwrap_err();
+            let error = Archive::open(bytes[..cut].to_vec()).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::PasswordRequired, "{case}");
         }
     }
@@ -454,31 +482,38 @@ fn salvage_keeps_the_members_before_a_damaged_encrypted_header() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let whole = build_header_encrypted(version);
         let header = encrypted_header_starts(&whole)[2];
-        let options = ArchiveReadOptions::with_password(b"password");
+        let options = ReadOptions::new().password(b"password");
         // In the salt or IV, the first cipher block and the second.
         for at in [0, 20, 34] {
             let case = format!("{version:?} damaged at {at}");
             let mut bytes = whole.clone();
             bytes[header + at] ^= 0x10;
-            for archive in read_both(&bytes, &path, options.with_salvage(true)) {
+            for archive in read_both(&bytes, &path, options.clone().salvage(true)) {
                 let archive = archive.unwrap_or_else(|error| panic!("{case}: {error}"));
-                let damage = archive.header_damage();
+                let damage = archive.header_damage().unwrap();
                 // Damage in the first block makes the size and type random,
                 // which now and then look like a header the file cuts short.
-                let cut = archive.truncation().is_some_and(|cut| cut.started);
+                let cut = archive
+                    .truncation()
+                    .unwrap()
+                    .is_some_and(|(_, cut)| cut.started);
                 assert!(damage.len() == 1 || (at < 32 && cut), "{case}: {damage:?}");
-                if let Some(damage) = damage.first() {
+                if let Some((_, damage)) = damage.first() {
                     assert_eq!(damage.offset, header as u64, "{case}");
                     assert!(
                         matches!(damage.kind, HeaderDamageKind::Unreadable { .. }),
                         "{case}: {damage:?}"
                     );
                 }
-                let salvage = options.with_salvage(true);
-                assert_eq!(extract(&archive, salvage).unwrap(), expected[..2], "{case}");
+                let salvage = options.clone().salvage(true);
+                assert_eq!(
+                    extract(&archive, salvage.clone()).unwrap(),
+                    expected[..2],
+                    "{case}"
+                );
             }
             if at >= 32 {
-                for result in read_both(&bytes, &path, options) {
+                for result in read_both(&bytes, &path, options.clone()) {
                     let error = result.expect_err(&case);
                     assert_eq!(error.kind(), ErrorKind::ChecksumMismatch, "{case}: {error}");
                 }
@@ -486,7 +521,7 @@ fn salvage_keeps_the_members_before_a_damaged_encrypted_header() {
             for result in read_both(
                 &bytes,
                 &path,
-                ArchiveReadOptions::with_password(b"wrong").with_salvage(true),
+                ReadOptions::new().password(b"wrong").salvage(true),
             ) {
                 let error = result.expect_err(&case);
                 assert_eq!(error.kind(), ErrorKind::BadPassword, "{case}: {error}");
@@ -531,15 +566,12 @@ fn build_rar29(method: Rar29Method) -> Vec<u8> {
 /// Moves member `index`'s declared unpacked size by `delta` and reseals its
 /// header.
 fn shift_declared_size(bytes: &mut [u8], index: usize, delta: i64) {
-    let archive = match ArchiveReader::read(bytes).unwrap() {
-        ParsedFile::Rar15To40(archive) => archive,
-        ParsedFile::Rar50Plus(archive) => {
-            let file = archive.files().nth(index).unwrap();
-            return shift_rar50_declared_size(bytes, &file.block, delta);
-        }
-        _ => unreachable!("a RAR 1.5-5 archive"),
-    };
-    let file = archive.files().nth(index).unwrap();
+    let archive = Archive::open(bytes.to_vec()).unwrap();
+    if let Some(archive) = archive.as_rar50() {
+        let file = archive.files().nth(index).unwrap();
+        return shift_rar50_declared_size(bytes, &file.block, delta);
+    }
+    let file = archive.as_rar15_40().unwrap().files().nth(index).unwrap();
     let header = file.block.offset..file.block.offset + usize::from(file.block.head_size);
     let size = u32::try_from(file.unp_size as i64 + delta).unwrap();
     bytes[header.start + 11..header.start + 15].copy_from_slice(&size.to_le_bytes());
@@ -577,9 +609,7 @@ fn reseal_rar50(bytes: &mut [u8], block: &rars::rar50::BlockHeader) {
 /// leaves its data intact.
 fn spoil_split_crc(volumes: &mut [Vec<u8>], name: &[u8]) {
     let last = volumes.iter_mut().rev().find_map(|bytes| {
-        let ParsedFile::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
-            unreachable!("a RAR 5 volume");
-        };
+        let archive = rars::rar50::Archive::parse(bytes).unwrap();
         let file = archive.files().find(|file| file.name == name)?.clone();
         assert!(file.is_split_before(), "{name:?} is not split");
         Some((bytes, file))
@@ -608,17 +638,14 @@ fn a_failed_split_member_leaves_its_history_to_the_solid_members_after_it() {
     }
     let mut volumes = volumes.build_volumes(None).unwrap();
     spoil_split_crc(&mut volumes, b"m1.txt");
-    let volumes: Vec<ParsedFile> = volumes
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect();
+    let set = Archive::open(volumes).unwrap();
     for (case, limit) in [("buffered", 1 << 20), ("streamed", 100)] {
         let failures = Failures::default();
         let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-        let options = ArchiveReadOptions::new()
-            .with_max_rar50_buffered_member_bytes(limit)
-            .with_member_error_handler(&handler);
-        rars::test_volumes_with_options(&volumes, options).unwrap();
+        let options = ReadOptions::new()
+            .max_rar50_buffered_member_bytes(limit)
+            .on_member_error(&handler);
+        set.with(|_| options).test().unwrap();
         assert_eq!(failures.names(), [b"m1.txt"], "{case}");
     }
 }
@@ -630,7 +657,7 @@ fn a_failed_split_member_leaves_its_history_to_the_solid_members_after_it() {
 /// way every other member is read whole.
 fn check_shifted_member_two(
     case: &str,
-    archive: &ParsedFile,
+    archive: &Archive<'_>,
     expected: &[(Vec<u8>, Vec<u8>)],
     delta: i64,
 ) {
@@ -638,12 +665,15 @@ fn check_shifted_member_two(
     for read in ["test", "extract"] {
         let failures = Failures::default();
         let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-        let options = ArchiveReadOptions::new().with_member_error_handler(&handler);
+        let options = ReadOptions::new().on_member_error(&handler);
         if read == "test" {
             let tested = test(archive, options).unwrap();
-            for (name, _) in expected {
-                assert!(tested.contains(name), "{case} {read}: {name:?} missing");
-            }
+            let whole = expected.iter().map(|(name, _)| name);
+            let whole: Vec<_> = whole
+                .filter(|name| !failed.contains(&name.as_slice()))
+                .cloned()
+                .collect();
+            assert_eq!(tested, whole, "{case} {read}");
         } else {
             let outputs = extract(archive, options).unwrap();
             for (name, data) in expected {
@@ -676,7 +706,7 @@ fn a_solid_rar29_member_that_ends_away_from_its_declared_size_leaves_the_next_in
         for delta in [-1, -len * 3 / 4, 1, len / 2] {
             let mut bytes = whole.clone();
             shift_declared_size(&mut bytes, 2, delta);
-            let archive = ArchiveReader::read_owned(bytes).unwrap();
+            let archive = Archive::open(bytes).unwrap();
             let case = format!("{method:?} declared size {delta:+}");
             check_shifted_member_two(&case, &archive, &expected, delta);
         }
@@ -700,7 +730,7 @@ fn a_solid_member_whose_declared_size_is_wrong_leaves_the_rest_readable() {
         for delta in [-len / 2, -10, -1, 1, 10, len / 2] {
             let mut bytes = whole.clone();
             shift_declared_size(&mut bytes, 2, delta);
-            let archive = ArchiveReader::read_owned(bytes).unwrap();
+            let archive = Archive::open(bytes).unwrap();
             let case = format!("{version:?} declared size {delta:+}");
             check_shifted_member_two(&case, &archive, &expected, delta);
         }
@@ -713,11 +743,11 @@ fn a_solid_member_whose_declared_size_is_wrong_leaves_the_rest_readable() {
 fn rar20_padding_is_not_decoded_for_a_declared_size_that_is_too_large() {
     for name in ["AUDIO.RAR", "AUTOREJ.RAR", "BIGLZ.RAR", "SOLID.RAR"] {
         let bytes = std::fs::read(fixture(format!("rar15_40/rar250/{name}"))).unwrap();
-        let options = ArchiveReadOptions::new();
-        let expected = extract(&ArchiveReader::read(&bytes).unwrap(), options).unwrap();
+        let options = ReadOptions::new();
+        let expected = extract(&Archive::open(bytes.clone()).unwrap(), options.clone()).unwrap();
         let mut shifted = bytes;
         shift_declared_size(&mut shifted, 0, 100);
-        let outputs = extract(&ArchiveReader::read(&shifted).unwrap(), options).unwrap();
+        let outputs = extract(&Archive::open(shifted.clone()).unwrap(), options.clone()).unwrap();
         assert!(outputs == expected, "{name}");
     }
 }
@@ -727,14 +757,15 @@ fn rar20_padding_is_not_decoded_for_a_declared_size_that_is_too_large() {
 #[test]
 fn rar154_members_read_whole_when_they_declare_too_large_a_size() {
     let bytes = std::fs::read(fixture("rar15_40/rar154/doc_154_best.rar")).unwrap();
-    let options = ArchiveReadOptions::new();
-    let expected = extract(&ArchiveReader::read(&bytes).unwrap(), options).unwrap();
+    let options = ReadOptions::new();
+    let expected = extract(&Archive::open(bytes.clone()).unwrap(), options.clone()).unwrap();
     assert_eq!(expected.len(), 17);
     for index in 0..expected.len() {
         for delta in [1, 100] {
             let mut shifted = bytes.clone();
             shift_declared_size(&mut shifted, index, delta);
-            let outputs = extract(&ArchiveReader::read(&shifted).unwrap(), options).unwrap();
+            let outputs =
+                extract(&Archive::open(shifted.clone()).unwrap(), options.clone()).unwrap();
             assert!(outputs == expected, "member {index} {delta:+}");
         }
     }
@@ -759,12 +790,13 @@ fn an_encrypted_rar20_member_whose_declared_size_is_wrong_leaves_the_rest_readab
         for salvage in [false, true] {
             let mut bytes = whole.clone();
             shift_declared_size(&mut bytes, 2, delta);
-            let archive = ArchiveReader::read_owned(bytes).unwrap();
+            let archive = Archive::open(bytes).unwrap();
             let failures = Failures::default();
             let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-            let options = ArchiveReadOptions::with_password(b"password")
-                .with_salvage(salvage)
-                .with_member_error_handler(&handler);
+            let options = ReadOptions::new()
+                .password(b"password")
+                .salvage(salvage)
+                .on_member_error(&handler);
             let outputs = extract(&archive, options).unwrap();
             let failed: &[&[u8]] = if delta < 0 { &[b"m2.txt"] } else { &[] };
             assert_eq!(failures.names(), failed, "{delta:+} salvage={salvage}");
@@ -798,7 +830,7 @@ fn strict_sizes_report_a_member_whose_stream_ends_before_its_declared_size() {
         for solid in [false, true] {
             let mut bytes = build(version, solid);
             shift_declared_size(&mut bytes, 2, 10);
-            let archive = ArchiveReader::read_owned(bytes).unwrap();
+            let archive = Archive::open(bytes).unwrap();
             let case = format!("{version:?} solid={solid}");
             for strict in [false, true] {
                 let errors = Mutex::new(Vec::new());
@@ -810,9 +842,9 @@ fn strict_sizes_report_a_member_whose_stream_ends_before_its_declared_size() {
                         .push((member.meta.name.clone(), error));
                     Ok(ExtractionErrorAction::Continue)
                 };
-                let options = ArchiveReadOptions::new()
-                    .with_strict_member_sizes(strict)
-                    .with_member_error_handler(&handler);
+                let options = ReadOptions::new()
+                    .strict_member_sizes(strict)
+                    .on_member_error(&handler);
                 let tested = test(&archive, options).unwrap();
                 let errors = errors.into_inner().unwrap();
                 if strict {
@@ -831,7 +863,7 @@ fn strict_sizes_report_a_member_whose_stream_ends_before_its_declared_size() {
                     assert!(tested.contains(name), "{case} strict={strict}: {name:?}");
                 }
             }
-            let outputs = extract(&archive, ArchiveReadOptions::new()).unwrap();
+            let outputs = extract(&archive, ReadOptions::new()).unwrap();
             assert_eq!(outputs, expected, "{case}");
         }
     }
@@ -839,9 +871,7 @@ fn strict_sizes_report_a_member_whose_stream_ends_before_its_declared_size() {
 
 /// Takes the CRC32 field out of RAR 5 member `index`'s header.
 fn strip_rar50_crc(bytes: &mut Vec<u8>, index: usize) {
-    let ParsedFile::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
-        unreachable!("a RAR 5 archive");
-    };
+    let archive = rars::rar50::Archive::parse(bytes).unwrap();
     let file = archive.files().nth(index).unwrap();
     let block = &file.block;
     let crc = file.data_crc32.unwrap().to_le_bytes();
@@ -886,21 +916,18 @@ fn a_split_member_that_ends_before_its_declared_size_is_weighed_as_a_whole_one_i
                     strip_rar50_crc(bytes, 0);
                 }
             }
-            let volumes: Vec<ParsedFile> = volumes
-                .into_iter()
-                .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-                .collect();
+            let set = Archive::open(volumes).unwrap();
             for (strict, limit) in [(false, 1 << 20), (false, 100), (true, 1 << 20), (true, 100)] {
                 let case = format!("{version:?} checksum={checksum} strict={strict} limit={limit}");
                 let output = Arc::new(Mutex::new(Vec::new()));
-                let options = ArchiveReadOptions::new()
-                    .with_strict_member_sizes(strict)
-                    .with_max_rar50_buffered_member_bytes(limit);
-                let result = rars::extract_volumes_to_with_options(&volumes, options, |_| {
-                    Ok(Box::new(SyncCapture(output.clone())) as Box<dyn Write>)
-                });
+                let options = ReadOptions::new()
+                    .strict_member_sizes(strict)
+                    .max_rar50_buffered_member_bytes(limit);
+                let result = set.with(|_| options).extract_to(reading::writers(|_| {
+                    Ok(Box::new(SyncCapture(output.clone())))
+                }));
                 match (checksum, strict) {
-                    (true, false) => result.unwrap(),
+                    (true, false) => assert_eq!(result.unwrap(), ExtractionOutcome::Complete),
                     (true, true) => assert_eq!(
                         result.unwrap_err().root_cause(),
                         &Error::MemberEndedEarly {
@@ -932,13 +959,13 @@ fn short_in_one_archive(data: &[u8]) -> Error {
     let mut bytes = builder.to_bytes().unwrap();
     shift_declared_size(&mut bytes, 0, 10);
     strip_rar50_crc(&mut bytes, 0);
-    let archive = ArchiveReader::read_owned(bytes).unwrap();
-    archive.test(None).unwrap_err().root_cause().clone()
+    let archive = Archive::open(bytes).unwrap();
+    archive.test().unwrap_err().root_cause().clone()
 }
 
 /// Six stored RAR 5 members, every other one encrypted with `other`.
 #[cfg(feature = "encryption")]
-fn two_passwords(volume_size: Option<usize>) -> Vec<ParsedFile> {
+fn two_passwords(volume_size: Option<usize>) -> Vec<Vec<u8>> {
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
         .password(Some(b"mine".to_vec()))
@@ -954,14 +981,10 @@ fn two_passwords(volume_size: Option<usize>) -> Vec<ParsedFile> {
                 .unwrap();
         }
     }
-    let volumes = match volume_size {
+    match volume_size {
         Some(_) => builder.build_volumes(None).unwrap(),
         None => vec![builder.to_bytes().unwrap()],
-    };
-    volumes
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect()
+    }
 }
 
 /// Issue #1193: the members a password doesn't open go to the handler, and
@@ -974,6 +997,7 @@ fn members_with_another_password_are_reported_one_by_one() {
         ("set", two_passwords(Some(1500))),
     ] {
         assert_eq!(volumes.len() > 1, case == "set", "{case}");
+        let archive = Archive::open(volumes).unwrap();
         for threads in [1, 2, 8] {
             for (password, failed, error) in [
                 (b"mine", [0, 2, 4].as_slice(), Error::WrongMemberPassword),
@@ -992,13 +1016,11 @@ fn members_with_another_password_are_reported_one_by_one() {
                         ExtractionErrorAction::Continue
                     })
                 };
-                let options = ArchiveReadOptions::with_password(password)
-                    .with_threads(threads)
-                    .with_member_error_handler(&handler);
-                let result = match volumes.as_slice() {
-                    [archive] => archive.test_with_options(options),
-                    volumes => rars::test_volumes_with_options(volumes, options),
-                };
+                let options = ReadOptions::new()
+                    .password(password)
+                    .threads(threads)
+                    .on_member_error(&handler);
+                let result = archive.with(|_| options).test();
                 assert_eq!(result.is_ok(), failed.len() > 1, "{case}");
                 let expected: Vec<_> = failed
                     .iter()
@@ -1052,15 +1074,9 @@ fn damaged_encrypted(builder: Builder, damaged: usize, volumes: bool) -> Vec<Vec
 fn a_damaged_encrypted_legacy_member_is_passed_over_once_the_password_is_proven() {
     use ArchiveVersion::{Rar14, Rar20, Rar29};
     let run = |parts: &[Vec<u8>], password: &[u8], threads: usize| {
-        let read = ArchiveReadOptions::with_password(password);
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| {
-                // The headers may be encrypted, with the password the members have.
-                let right = ArchiveReadOptions::with_password(b"right");
-                ArchiveReader::read_owned_with_options(part.clone(), right).unwrap()
-            })
-            .collect();
+        // The headers may be encrypted, with the password the members have.
+        let right = ReadOptions::new().password(b"right");
+        let archive = Archive::open_with_options(parts, right).unwrap();
         let failures = Mutex::new(Vec::new());
         let handler = |member: &ArchiveMember, error: &Error| {
             assert_eq!(
@@ -1077,13 +1093,11 @@ fn a_damaged_encrypted_legacy_member_is_passed_over_once_the_password_is_proven(
                 ExtractionErrorAction::Continue
             })
         };
-        let options = read
-            .with_threads(threads)
-            .with_member_error_handler(&handler);
-        let result = match archives.as_slice() {
-            [archive] => archive.test_with_options(options),
-            archives => rars::test_volumes_with_options(archives, options),
-        };
+        let options = ReadOptions::new()
+            .password(password)
+            .threads(threads)
+            .on_member_error(&handler);
+        let result = archive.with(|_| options).test();
         (result, failures.into_inner().unwrap())
     };
     let named = |name: &str, error: Error| (name.to_string(), error);

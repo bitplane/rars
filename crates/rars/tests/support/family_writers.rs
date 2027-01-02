@@ -328,8 +328,7 @@ pub mod rar15_40 {
     /// Edits the header of the file `name`, keeping its checksum right.
     fn edit_file_header(archive: &mut [u8], name: &[u8], edit: impl FnOnce(&mut [u8])) {
         let parsed =
-            rars::rar15_40::Archive::parse_with_options(archive, rars::ArchiveReadOptions::new())
-                .unwrap();
+            rars::rar15_40::Archive::parse_with_options(archive, rars::ReadOptions::new()).unwrap();
         let file = parsed.files().find(|file| file.name == name).unwrap();
         let header = &mut archive[file.block.offset..];
         let size = usize::from(u16::from_le_bytes([header[5], header[6]]));

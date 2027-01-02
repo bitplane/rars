@@ -1,7 +1,6 @@
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
-use rars::rar50::{repair_inline_recovery_bytes, Archive};
 use rars::recovery::rar3::reconstruct_data_volumes;
-use rars::{ArchiveVersion, Builder, WriterResources};
+use rars::{Archive, ArchiveVersion, Builder, WriterResources};
 use std::{hint::black_box, time::Duration};
 
 const SIZE: usize = 64 * 1024 * 1024;
@@ -59,8 +58,10 @@ fn bench_recovery_record(c: &mut Criterion) {
     builder
         .write_to(&mut archive, &resources, None)
         .expect("benchmark archive writing should succeed");
-    let header = Archive::parse_with_options(&archive, rars::ArchiveReadOptions::default())
+    let header = Archive::open(archive.clone())
         .expect("benchmark archive should parse")
+        .as_rar50()
+        .unwrap()
         .files()
         .next()
         .expect("benchmark archive should hold the member")
@@ -75,9 +76,9 @@ fn bench_recovery_record(c: &mut Criterion) {
         group.bench_function(name, |b| {
             b.iter(|| {
                 pool.install(|| {
-                    let repaired = repair_inline_recovery_bytes(black_box(&damaged))
+                    let repaired = rars::repair(black_box(damaged.clone()))
                         .expect("benchmark archive should repair");
-                    assert_eq!(repaired, archive);
+                    assert_eq!(repaired.data, archive);
                 });
             });
         });

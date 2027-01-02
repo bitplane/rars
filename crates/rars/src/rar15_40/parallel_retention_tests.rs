@@ -1,14 +1,7 @@
-#![cfg(feature = "write")]
-#![cfg(all(
-    feature = "parallel",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-
-use crate::sinks;
-use sinks::SyncCapture;
-
-use rars::{rar15_40, ArchiveReadOptions, ArchiveVersion, Builder, Error};
-use std::io::{self};
+use super::*;
+use crate::sinks::SyncCapture;
+use crate::{ArchiveVersion, Builder};
+use std::io;
 use std::sync::{Arc, Mutex};
 
 const VERSIONS: [ArchiveVersion; 5] = [
@@ -19,7 +12,7 @@ const VERSIONS: [ArchiveVersion; 5] = [
     ArchiveVersion::Rar40,
 ];
 
-fn archive(version: ArchiveVersion, stored: bool) -> rar15_40::Archive {
+fn archive(version: ArchiveVersion, stored: bool) -> Archive {
     let mut builder = Builder::new(version).store(stored);
     for index in 0..5 {
         builder
@@ -31,15 +24,23 @@ fn archive(version: ArchiveVersion, stored: bool) -> rar15_40::Archive {
             )
             .unwrap();
     }
-    rar15_40::Archive::parse_owned(builder.to_bytes().unwrap()).unwrap()
+    Archive::parse_owned(builder.to_bytes().unwrap()).unwrap()
 }
 
-fn corrupt_member(archive: &mut rar15_40::Archive, index: usize) {
+fn extract(
+    archive: &Archive,
+    mut open: impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+) -> Result<()> {
+    let options = crate::ArchiveReadOptions::new();
+    member_batches::parallel(archive, options, &mut open, Links::Skip, false, None)
+}
+
+fn corrupt_member(archive: &mut Archive, index: usize) {
     let file = archive
         .blocks
         .iter_mut()
         .filter_map(|block| match block {
-            rar15_40::Block::File(file) => Some(file),
+            Block::File(file) => Some(file),
             _ => None,
         })
         .nth(index)
@@ -60,15 +61,14 @@ fn publishes_one_worker_window_before_a_later_decode_failure() {
                     let mut archive = archive(version, stored);
                     corrupt_member(&mut archive, workers);
                     let mut opened = Vec::new();
-                    let error = archive
-                        .extract_to_parallel_buffered(ArchiveReadOptions::new(), |meta| {
-                            opened.push(meta.name.clone());
-                            Ok(Box::new(io::sink()))
-                        })
-                        .unwrap_err();
+                    let error = extract(&archive, |meta| {
+                        opened.push(meta.name.clone());
+                        Ok(Box::new(io::sink()))
+                    })
+                    .unwrap_err();
                     assert!(matches!(
                         error.root_cause(),
-                        Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+                        Error::ChecksumMismatch(crate::ChecksumDetail::Crc32 { .. })
                     ));
                     assert_eq!(
                         opened,
@@ -94,12 +94,11 @@ fn preserves_order_and_content_across_windows_including_empty_members() {
                 let archive = archive(version, stored);
                 let mut opened = Vec::new();
                 let data = Arc::new(Mutex::new(Vec::new()));
-                archive
-                    .extract_to_parallel_buffered(ArchiveReadOptions::new(), |meta| {
-                        opened.push(meta.name.clone());
-                        Ok(Box::new(SyncCapture(data.clone())))
-                    })
-                    .unwrap();
+                extract(&archive, |meta| {
+                    opened.push(meta.name.clone());
+                    Ok(Box::new(SyncCapture(data.clone())))
+                })
+                .unwrap();
                 assert_eq!(opened, [b"0", b"1", b"2", b"3", b"4"]);
                 assert_eq!(
                     *data.lock().unwrap(),
@@ -123,12 +122,11 @@ fn publication_failure_stops_before_a_later_batch_is_decoded() {
             let mut archive = archive(version, true);
             corrupt_member(&mut archive, 2);
             let mut opened = 0;
-            let error = archive
-                .extract_to_parallel_buffered(ArchiveReadOptions::new(), |_| {
-                    opened += 1;
-                    Err(io::Error::other("destination unavailable").into())
-                })
-                .unwrap_err();
+            let error = extract(&archive, |_| {
+                opened += 1;
+                Err(io::Error::other("destination unavailable").into())
+            })
+            .unwrap_err();
             assert!(matches!(error.root_cause(), Error::Io(_)));
             assert_eq!(opened, 1);
         }

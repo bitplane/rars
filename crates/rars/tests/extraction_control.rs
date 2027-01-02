@@ -1,13 +1,15 @@
 #![cfg(feature = "write")]
 
 use crate::data;
+use crate::reading;
+use crate::scratch;
 use crate::sinks;
 use data::xorshift;
 use sinks::Capture;
 
 use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
-    ExtractionDecision as Decision, ExtractionOutcome as Outcome, ParsedFile,
+    Archive, ArchiveMember, ArchiveVersion, Builder, Error, ExtractionDecision as Decision,
+    ExtractionOutcome as Outcome, Input, MemberSink, ReadOptions,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{cell::RefCell, io, io::Write, rc::Rc};
@@ -23,7 +25,7 @@ const VERSIONS: [ArchiveVersion; 8] = [
     ArchiveVersion::Rar70,
 ];
 
-fn archive(version: ArchiveVersion, solid: bool, encrypted: bool) -> ParsedFile {
+fn archive_bytes(version: ArchiveVersion, solid: bool, encrypted: bool) -> Vec<u8> {
     let mut builder = Builder::new(version)
         .solid(solid)
         .password(encrypted.then(|| b"secret".to_vec()));
@@ -32,7 +34,42 @@ fn archive(version: ArchiveVersion, solid: bool, encrypted: bool) -> ParsedFile 
             .add_bytes(name.to_vec(), vec![42; len], None, None)
             .unwrap();
     }
-    ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+    builder.to_bytes().unwrap()
+}
+
+fn archive(version: ArchiveVersion, solid: bool, encrypted: bool) -> Archive<'static> {
+    Archive::open(archive_bytes(version, solid, encrypted)).unwrap()
+}
+
+fn reseal_legacy_header(bytes: &mut [u8], block: &rars::rar15_40::BlockHeader) {
+    let header = block.offset..block.offset + usize::from(block.head_size);
+    let crc = rars::crc32::crc32(&bytes[header.start + 2..header.end]) as u16;
+    bytes[header.start..header.start + 2].copy_from_slice(&crc.to_le_bytes());
+}
+
+pub(crate) fn spoil_checksum(bytes: &mut [u8], name: &[u8]) {
+    let archive = Archive::open(bytes.to_vec()).unwrap();
+    if let Some(archive) = archive.as_rar13() {
+        let mut entries = archive.entries.iter();
+        let entry = entries.find(|entry| entry.name == name).unwrap();
+        let header = entry.packed_range.start - usize::from(entry.header.head_size);
+        bytes[header + 8] ^= 1;
+    } else if let Some(archive) = archive.as_rar15_40() {
+        let file = archive.files().find(|file| file.name == name).unwrap();
+        bytes[file.block.offset + 16] ^= 1;
+        reseal_legacy_header(bytes, &file.block);
+    } else {
+        let archive = archive.as_rar50().unwrap();
+        let file = archive.files().find(|file| file.name == name).unwrap();
+        let header = file.block.offset..file.block.data_range.start;
+        let crc = file.data_crc32.map(|crc| crc.to_le_bytes().to_vec());
+        let sum = crc.unwrap_or_else(|| file.hash.as_ref().unwrap().data.clone());
+        let fields = bytes[header.clone()].windows(sum.len());
+        let at = header.start + { fields }.rposition(|field| field == sum).unwrap();
+        bytes[at] ^= 1;
+        let crc = rars::crc32::crc32(&bytes[header.start + 4..header.end]);
+        bytes[header.start..header.start + 4].copy_from_slice(&crc.to_le_bytes());
+    }
 }
 
 #[test]
@@ -42,22 +79,22 @@ fn skip_precedes_limits_and_stop_precedes_later_members() {
         let output = Rc::new(RefCell::new(Vec::new()));
         let mut visited = Vec::new();
         let outcome = archive
-            .extract_with_control(
-                ArchiveReadOptions::new()
-                    .with_max_member_output_bytes(32)
-                    .with_max_total_output_bytes(32),
-                |member| {
-                    visited.push(member.meta.name.clone());
-                    Ok(match member.meta.name.as_slice() {
-                        b"first" => {
-                            assert_eq!(member.meta.unpacked_size, 4096);
-                            Decision::Skip
-                        }
-                        b"second" => Decision::Extract(Box::new(Capture(output.clone()))),
-                        _ => Decision::Stop,
-                    })
-                },
-            )
+            .with(|_| {
+                ReadOptions::new()
+                    .max_member_output_bytes(32)
+                    .max_total_output_bytes(32)
+            })
+            .extract_to(|member: &ArchiveMember| {
+                visited.push(member.meta.name.clone());
+                Ok(match member.meta.name.as_slice() {
+                    b"first" => {
+                        assert_eq!(member.meta.unpacked_size, 4096);
+                        Decision::Skip
+                    }
+                    b"second" => Decision::Extract(Box::new(Capture(output.clone()))),
+                    _ => Decision::Stop,
+                })
+            })
             .unwrap();
         assert_eq!(outcome, Outcome::Stopped);
         assert_eq!(*output.borrow(), vec![42; 32]);
@@ -68,7 +105,7 @@ fn skip_precedes_limits_and_stop_precedes_later_members() {
         let mut calls = 0;
         assert_eq!(
             archive
-                .extract_with_control(ArchiveReadOptions::new(), |_| {
+                .extract_to(|_: &ArchiveMember| {
                     calls += 1;
                     Ok(Decision::Stop)
                 })
@@ -85,10 +122,8 @@ fn member_handler_can_continue_after_a_member_output_limit() {
         let archive = archive(version, false, false);
 
         let error = archive
-            .extract_with_control(
-                ArchiveReadOptions::new().with_max_member_output_bytes(64),
-                |_| Ok(Decision::Extract(Box::new(io::sink()))),
-            )
+            .with(|_| ReadOptions::new().max_member_output_bytes(64))
+            .extract_to(|_: &ArchiveMember| Ok(Decision::Extract(Box::new(io::sink()))))
             .unwrap_err();
         assert!(
             matches!(
@@ -103,22 +138,8 @@ fn member_handler_can_continue_after_a_member_output_limit() {
             "{version:?}: {error}"
         );
 
-        let explicit_calls = AtomicUsize::new(0);
-        let error = archive
-            .extract_with_control_and_errors(
-                ArchiveReadOptions::new().with_max_member_output_bytes(64),
-                |_| Ok(Decision::Extract(Box::new(io::sink()))),
-                |_, _| {
-                    explicit_calls.fetch_add(1, Ordering::Relaxed);
-                    Ok(rars::ExtractionErrorAction::Continue)
-                },
-            )
-            .unwrap_err();
-        assert_eq!(error.kind(), rars::ErrorKind::ResourceLimit);
-        assert_eq!(explicit_calls.load(Ordering::Relaxed), 0);
-
         let handler_calls = AtomicUsize::new(0);
-        let handler = |member: &rars::ArchiveMember, error: &Error| {
+        let handler = |member: &ArchiveMember, error: &Error| {
             assert_eq!(member.meta.name, b"first");
             assert!(matches!(
                 error.root_cause(),
@@ -134,12 +155,14 @@ fn member_handler_can_continue_after_a_member_output_limit() {
         };
         let output = Rc::new(RefCell::new(Vec::new()));
         let outcome = archive
-            .extract_with_control(
-                ArchiveReadOptions::new()
-                    .with_max_member_output_bytes(64)
-                    .with_member_error_handler(&handler),
-                |_| Ok(Decision::Extract(Box::new(Capture(output.clone())))),
-            )
+            .with(|_| {
+                ReadOptions::new()
+                    .max_member_output_bytes(64)
+                    .on_member_error(&handler)
+            })
+            .extract_to(|_: &ArchiveMember| {
+                Ok(Decision::Extract(Box::new(Capture(output.clone()))))
+            })
             .unwrap();
         assert_eq!(outcome, Outcome::Complete);
         assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
@@ -152,7 +175,7 @@ fn volume_api_member_handler_can_continue_after_a_member_output_limit() {
     for version in [ArchiveVersion::Rar14, ArchiveVersion::Rar50] {
         let archive = archive(version, false, false);
         let handler_calls = AtomicUsize::new(0);
-        let handler = |member: &rars::ArchiveMember, error: &Error| {
+        let handler = |member: &ArchiveMember, error: &Error| {
             assert_eq!(member.meta.name, b"first");
             assert!(matches!(
                 error.root_cause(),
@@ -167,14 +190,16 @@ fn volume_api_member_handler_can_continue_after_a_member_output_limit() {
             Ok(rars::ExtractionErrorAction::Continue)
         };
         let output = Rc::new(RefCell::new(Vec::new()));
-        rars::extract_volumes_to_with_options(
-            std::slice::from_ref(&archive),
-            ArchiveReadOptions::new()
-                .with_max_member_output_bytes(64)
-                .with_member_error_handler(&handler),
-            |_| Ok(Box::new(Capture(output.clone()))),
-        )
-        .unwrap();
+        let none = std::iter::empty();
+        archive
+            .with(|_| {
+                ReadOptions::new()
+                    .max_member_output_bytes(64)
+                    .on_member_error(&handler)
+            })
+            .arriving(none)
+            .extract_to(reading::writers(|_| Ok(Box::new(Capture(output.clone())))))
+            .unwrap();
         assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
         assert_eq!(*output.borrow(), vec![42; 96]);
     }
@@ -184,7 +209,7 @@ fn volume_api_member_handler_can_continue_after_a_member_output_limit() {
 fn volume_api_member_handler_can_continue_after_a_dictionary_limit() {
     let archive = archive(ArchiveVersion::Rar50, false, false);
     let failed = std::sync::Mutex::new(Vec::new());
-    let handler = |member: &rars::ArchiveMember, error: &Error| {
+    let handler = |member: &ArchiveMember, error: &Error| {
         assert!(matches!(
             error.root_cause(),
             Error::LimitExceeded(rars::LimitDetail {
@@ -196,23 +221,21 @@ fn volume_api_member_handler_can_continue_after_a_dictionary_limit() {
         failed.lock().unwrap().push(member.meta.name.clone());
         Ok(rars::ExtractionErrorAction::Continue)
     };
-    let mut opened = 0;
-    rars::extract_volumes_to_with_options(
-        std::slice::from_ref(&archive),
-        ArchiveReadOptions::new()
-            .with_max_rar50_dictionary_bytes(0)
-            .with_member_error_handler(&handler),
-        |_| {
-            opened += 1;
-            Ok(Box::new(io::sink()))
-        },
-    )
-    .unwrap();
+    let output = Rc::new(RefCell::new(Vec::new()));
+    archive
+        .with(|_| {
+            ReadOptions::new()
+                .max_rar50_dictionary_bytes(0)
+                .on_member_error(&handler)
+        })
+        .arriving(std::iter::empty())
+        .extract_to(reading::writers(|_| Ok(Box::new(Capture(output.clone())))))
+        .unwrap();
     assert_eq!(
         *failed.lock().unwrap(),
         [b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
     );
-    assert_eq!(opened, 0);
+    assert!(output.borrow().is_empty());
 }
 
 #[test]
@@ -223,27 +246,21 @@ fn volume_api_split_member_limits_remain_terminal() {
     builder
         .add_bytes(b"split".to_vec(), vec![42; 4096], None, None)
         .unwrap();
-    let volumes: Vec<_> = builder
-        .build_volumes(None)
-        .unwrap()
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect();
+    let volumes = builder.build_volumes(None).unwrap();
     assert!(volumes.len() > 1);
 
     let handler_calls = AtomicUsize::new(0);
-    let handler = |_: &rars::ArchiveMember, _: &Error| {
+    let handler = |_: &ArchiveMember, _: &Error| {
         handler_calls.fetch_add(1, Ordering::Relaxed);
         Ok(rars::ExtractionErrorAction::Continue)
     };
-    let error = rars::extract_volumes_to_with_options(
-        &volumes,
-        ArchiveReadOptions::new()
-            .with_max_member_output_bytes(64)
-            .with_member_error_handler(&handler),
-        |_| Ok(Box::new(io::sink())),
-    )
-    .unwrap_err();
+    let options = ReadOptions::new()
+        .max_member_output_bytes(64)
+        .on_member_error(&handler);
+    let error = Archive::open_with_options(volumes, options)
+        .unwrap()
+        .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
+        .unwrap_err();
     assert!(matches!(
         error.root_cause(),
         Error::LimitExceeded(rars::LimitDetail {
@@ -258,7 +275,7 @@ fn volume_api_split_member_limits_remain_terminal() {
 
 /// `first`, then `split` across several volumes, then `after`, with the
 /// packed data in the second volume damaged.
-fn damaged_split_set(version: ArchiveVersion, solid: bool, store: bool) -> Vec<ParsedFile> {
+fn damaged_split_set(version: ArchiveVersion, solid: bool, store: bool) -> Vec<Vec<u8>> {
     let mut builder = Builder::new(version)
         .solid(solid)
         .store(store)
@@ -273,9 +290,6 @@ fn damaged_split_set(version: ArchiveVersion, solid: bool, store: bool) -> Vec<P
     let at = volumes[1].len() / 2;
     volumes[1][at] ^= 0xff;
     volumes
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect()
 }
 
 fn in_volume(error: &Error) -> Option<usize> {
@@ -289,18 +303,17 @@ fn in_volume(error: &Error) -> Option<usize> {
 /// Members written by an extraction, by name.
 type Written = Rc<RefCell<Vec<(Vec<u8>, Rc<RefCell<Vec<u8>>>)>>>;
 
-fn extract_set(
-    volumes: &[ParsedFile],
-    options: ArchiveReadOptions<'_>,
-) -> (rars::Result<()>, Written) {
+fn extract_set(volumes: &[Vec<u8>], options: ReadOptions<'_>) -> (rars::Result<()>, Written) {
     let written = Written::default();
-    let result = rars::extract_volumes_to_with_options(volumes, options, |meta| {
+    let archive = Archive::open_with_options(volumes, options).unwrap();
+    let result = archive.extract_to(reading::writers(|meta| {
         let output = Rc::new(RefCell::new(Vec::new()));
         written
             .borrow_mut()
             .push((meta.name.clone(), Rc::clone(&output)));
         Ok(Box::new(Capture(output)))
-    });
+    }));
+    let result = result.map(|outcome| assert_eq!(outcome, Outcome::Complete));
     (result, written)
 }
 
@@ -317,17 +330,15 @@ fn volume_api_member_handler_goes_past_a_damaged_split_member() {
             let volumes = damaged_split_set(version, solid, store);
 
             let failed = std::sync::Mutex::new(Vec::new());
-            let handler = |member: &rars::ArchiveMember, error: &Error| {
+            let handler = |member: &ArchiveMember, error: &Error| {
                 failed
                     .lock()
                     .unwrap()
                     .push((member.meta.name.clone(), error.clone()));
                 Ok(rars::ExtractionErrorAction::Continue)
             };
-            let (result, written) = extract_set(
-                &volumes,
-                ArchiveReadOptions::new().with_member_error_handler(&handler),
-            );
+            let (result, written) =
+                extract_set(&volumes, ReadOptions::new().on_member_error(&handler));
             result.unwrap_or_else(|error| panic!("{case}: {error}"));
             let failed = failed.into_inner().unwrap();
             assert_eq!(failed[0].0, b"split", "{case}");
@@ -346,7 +357,7 @@ fn volume_api_member_handler_goes_past_a_damaged_split_member() {
             }
 
             // Without a handler, the run ends at the split member.
-            let (result, written) = extract_set(&volumes, ArchiveReadOptions::new());
+            let (result, written) = extract_set(&volumes, ReadOptions::new());
             assert!(result.is_err(), "{case}");
             assert_eq!(written.borrow().len(), 2, "{case}");
         }
@@ -360,14 +371,11 @@ fn volume_api_a_missing_volume_still_ends_the_run() {
         // The set's last volume holds the end of `split` and all of `after`.
         volumes.pop();
         let handler_calls = AtomicUsize::new(0);
-        let handler = |_: &rars::ArchiveMember, _: &Error| {
+        let handler = |_: &ArchiveMember, _: &Error| {
             handler_calls.fetch_add(1, Ordering::Relaxed);
             Ok(rars::ExtractionErrorAction::Continue)
         };
-        let (result, written) = extract_set(
-            &volumes,
-            ArchiveReadOptions::new().with_member_error_handler(&handler),
-        );
+        let (result, written) = extract_set(&volumes, ReadOptions::new().on_member_error(&handler));
         assert!(result.is_err(), "{version:?}");
         assert_eq!(handler_calls.load(Ordering::Relaxed), 0, "{version:?}");
         assert_eq!(written.borrow().len(), 2, "{version:?}");
@@ -410,13 +418,6 @@ fn damaged_rar14_split_set(solid: bool, store: bool) -> Vec<Vec<u8>> {
     volumes
 }
 
-fn read_set(volumes: Vec<Vec<u8>>) -> Vec<ParsedFile> {
-    volumes
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect()
-}
-
 /// Issue #601: as for RAR 1.5 and later, a member error handler goes past
 /// a RAR 1.4 member split across volumes. Its fragments carry no checksum
 /// of their own packed data, so no volume is named.
@@ -424,20 +425,17 @@ fn read_set(volumes: Vec<Vec<u8>>) -> Vec<ParsedFile> {
 fn volume_api_member_handler_goes_past_a_damaged_rar14_split_member() {
     for (solid, store) in [(false, false), (true, false), (false, true)] {
         let case = format!("solid {solid}, stored {store}");
-        let volumes = read_set(damaged_rar14_split_set(solid, store));
+        let volumes = damaged_rar14_split_set(solid, store);
 
         let failed = std::sync::Mutex::new(Vec::new());
-        let handler = |member: &rars::ArchiveMember, error: &Error| {
+        let handler = |member: &ArchiveMember, error: &Error| {
             failed
                 .lock()
                 .unwrap()
                 .push((member.meta.name.clone(), error.clone()));
             Ok(rars::ExtractionErrorAction::Continue)
         };
-        let (result, written) = extract_set(
-            &volumes,
-            ArchiveReadOptions::new().with_member_error_handler(&handler),
-        );
+        let (result, written) = extract_set(&volumes, ReadOptions::new().on_member_error(&handler));
         result.unwrap_or_else(|error| panic!("{case}: {error}"));
         let failed = failed.into_inner().unwrap();
         assert_eq!(failed[0].0, b"split", "{case}");
@@ -455,7 +453,7 @@ fn volume_api_member_handler_goes_past_a_damaged_rar14_split_member() {
         }
 
         // Without a handler, the run ends at the split member.
-        let (result, written) = extract_set(&volumes, ArchiveReadOptions::new());
+        let (result, written) = extract_set(&volumes, ReadOptions::new());
         assert!(result.is_err(), "{case}");
         assert_eq!(written.borrow().len(), names.len() - 1, "{case}");
     }
@@ -467,16 +465,12 @@ fn volume_api_member_handler_goes_past_a_damaged_rar14_split_member() {
 fn volume_api_a_missing_rar14_volume_still_ends_the_run() {
     let mut volumes = damaged_rar14_split_set(false, false);
     volumes.pop();
-    let volumes = read_set(volumes);
     let handler_calls = AtomicUsize::new(0);
-    let handler = |_: &rars::ArchiveMember, _: &Error| {
+    let handler = |_: &ArchiveMember, _: &Error| {
         handler_calls.fetch_add(1, Ordering::Relaxed);
         Ok(rars::ExtractionErrorAction::Continue)
     };
-    let (result, written) = extract_set(
-        &volumes,
-        ArchiveReadOptions::new().with_member_error_handler(&handler),
-    );
+    let (result, written) = extract_set(&volumes, ReadOptions::new().on_member_error(&handler));
     assert!(result.is_err());
     assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
     assert_eq!(written.borrow().len(), 2);
@@ -485,19 +479,19 @@ fn volume_api_a_missing_rar14_volume_still_ends_the_run() {
 #[test]
 fn operation_wide_and_solid_member_limits_remain_terminal() {
     let handler_calls = AtomicUsize::new(0);
-    let handler = |_: &rars::ArchiveMember, _: &Error| {
+    let handler = |_: &ArchiveMember, _: &Error| {
         handler_calls.fetch_add(1, Ordering::Relaxed);
         Ok(rars::ExtractionErrorAction::Continue)
     };
 
     let independent = archive(ArchiveVersion::Rar50, false, false);
     let error = independent
-        .extract_with_control(
-            ArchiveReadOptions::new()
-                .with_max_total_output_bytes(64)
-                .with_member_error_handler(&handler),
-            |_| Ok(Decision::Extract(Box::new(io::sink()))),
-        )
+        .with(|_| {
+            ReadOptions::new()
+                .max_total_output_bytes(64)
+                .on_member_error(&handler)
+        })
+        .extract_to(|_: &ArchiveMember| Ok(Decision::Extract(Box::new(io::sink()))))
         .unwrap_err();
     assert!(matches!(
         error.root_cause(),
@@ -510,12 +504,12 @@ fn operation_wide_and_solid_member_limits_remain_terminal() {
 
     let solid_archive = archive(ArchiveVersion::Rar50, true, false);
     let error = solid_archive
-        .extract_with_control(
-            ArchiveReadOptions::new()
-                .with_max_member_output_bytes(64)
-                .with_member_error_handler(&handler),
-            |_| Ok(Decision::Extract(Box::new(io::sink()))),
-        )
+        .with(|_| {
+            ReadOptions::new()
+                .max_member_output_bytes(64)
+                .on_member_error(&handler)
+        })
+        .extract_to(|_: &ArchiveMember| Ok(Decision::Extract(Box::new(io::sink()))))
         .unwrap_err();
     assert!(matches!(
         error.root_cause(),
@@ -533,7 +527,7 @@ fn parallel_member_handler_can_continue_after_a_member_output_limit() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let archive = archive(version, false, false);
         let handler_calls = AtomicUsize::new(0);
-        let handler = |member: &rars::ArchiveMember, error: &Error| {
+        let handler = |member: &ArchiveMember, error: &Error| {
             assert_eq!(member.meta.name, b"first");
             assert!(matches!(
                 error.root_cause(),
@@ -545,36 +539,30 @@ fn parallel_member_handler_can_continue_after_a_member_output_limit() {
             handler_calls.fetch_add(1, Ordering::Relaxed);
             Ok(rars::ExtractionErrorAction::Continue)
         };
-        let mut opened = Vec::new();
-        archive
-            .extract_to_parallel_buffered_with_options(
-                ArchiveReadOptions::new()
-                    .with_threads(2)
-                    .with_max_member_output_bytes(64)
-                    .with_member_error_handler(&handler),
-                |member| {
-                    opened.push(member.name.clone());
-                    Ok(Box::new(io::sink()))
-                },
-            )
-            .unwrap();
+        let root = scratch::case("parallel-member-limit");
+        let options = ReadOptions::new().threads(2);
+        let limited = options
+            .clone()
+            .max_member_output_bytes(64)
+            .on_member_error(&handler);
+        let extracted = archive.with(|_| limited).extract_all(&*root).unwrap();
         assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(opened, [b"second".to_vec(), b"third".to_vec()]);
+        assert_eq!(extracted.paths, [root.join("second"), root.join("third")]);
 
         let terminal_handler_calls = AtomicUsize::new(0);
-        let terminal_handler = |_: &rars::ArchiveMember, _: &Error| {
+        let terminal_handler = |_: &ArchiveMember, _: &Error| {
             terminal_handler_calls.fetch_add(1, Ordering::Relaxed);
             Ok(rars::ExtractionErrorAction::Continue)
         };
+        let limited = options
+            .max_total_output_bytes(64)
+            .on_member_error(&terminal_handler);
+        let root = scratch::case("parallel-total-limit");
         let error = archive
-            .extract_to_parallel_buffered_with_options(
-                ArchiveReadOptions::new()
-                    .with_threads(2)
-                    .with_max_total_output_bytes(64)
-                    .with_member_error_handler(&terminal_handler),
-                |_| Ok(Box::new(io::sink())),
-            )
-            .unwrap_err();
+            .with(|_| limited)
+            .extract_all(&*root)
+            .unwrap_err()
+            .error;
         assert!(matches!(
             error.root_cause(),
             Error::LimitExceeded(rars::LimitDetail {
@@ -603,28 +591,42 @@ fn noisy_text(seed: u32, len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn noisy_archive(version: ArchiveVersion, members: &[(&str, usize)]) -> ParsedFile {
+fn noisy_archive(version: ArchiveVersion, members: &[(&str, usize)]) -> Archive<'static> {
     let mut builder = Builder::new(version);
     for (seed, (name, len)) in (1..).zip(members) {
         builder
             .add_bytes(name.as_bytes().to_vec(), noisy_text(seed, *len), None, None)
             .unwrap();
     }
-    ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+    Archive::open(builder.to_bytes().unwrap()).unwrap()
+}
+
+#[derive(Default)]
+struct Verified(Vec<String>);
+
+impl MemberSink for &mut Verified {
+    fn member(&mut self, _: &ArchiveMember) -> rars::Result<Decision> {
+        Ok(Decision::Extract(Box::new(io::sink())))
+    }
+
+    fn finished(&mut self, member: &ArchiveMember) -> rars::Result<()> {
+        self.0.push(member.meta.name_lossy());
+        Ok(())
+    }
 }
 
 /// Extracts under a reader workspace limit, with a handler that carries on if
 /// `carry_on`, and returns whether the call succeeded, the members the handler
 /// passed over and the members extracted. Streaming opens a member's writer
-/// before it can be refused, so an opened member counts only if it passed.
+/// before it can be refused, so a member counts only once it verified.
 fn extract_under_workspace_limit(
-    archive: &ParsedFile,
+    archive: &Archive<'static>,
     limit: u64,
     carry_on: bool,
     parallel: bool,
 ) -> (bool, Vec<String>, Vec<String>) {
     let failed = std::sync::Mutex::new(Vec::new());
-    let handler = |member: &rars::ArchiveMember, error: &Error| {
+    let handler = |member: &ArchiveMember, error: &Error| {
         assert!(
             matches!(
                 error.root_cause(),
@@ -639,28 +641,25 @@ fn extract_under_workspace_limit(
         failed.lock().unwrap().push(name);
         Ok(rars::ExtractionErrorAction::Continue)
     };
-    let mut options = ArchiveReadOptions::new().with_max_reader_workspace_bytes(limit);
+    let mut options = ReadOptions::new().max_reader_workspace_bytes(limit);
     if carry_on {
-        options = options.with_member_error_handler(&handler);
+        options = options.on_member_error(&handler);
     }
-    let mut written = Vec::new();
-    let open = |meta: &rars::ExtractedEntryMeta| -> rars::Result<Box<dyn Write>> {
-        written.push(String::from_utf8_lossy(&meta.name).into_owned());
-        Ok(Box::new(io::sink()))
-    };
-    let result = if parallel {
-        #[cfg(feature = "parallel")]
-        {
-            archive.extract_to_parallel_buffered_with_options(options.with_threads(4), open)
-        }
-        #[cfg(not(feature = "parallel"))]
-        unreachable!()
+    let (ok, written) = if parallel {
+        let root = scratch::case("workspace-limit");
+        let archive = archive.with(|_| options.threads(4));
+        let (ok, paths) = match archive.extract_all(&*root) {
+            Ok(extracted) => (true, extracted.paths),
+            Err(stopped) => (false, stopped.written),
+        };
+        let names = paths.iter().map(|path| path.strip_prefix(&*root).unwrap());
+        (ok, names.map(|name| name.display().to_string()).collect())
     } else {
-        archive.extract_to_with_options(options, open)
+        let mut verified = Verified::default();
+        let result = archive.with(|_| options).extract_to(&mut verified);
+        (result.is_ok(), verified.0)
     };
-    let failed = failed.into_inner().unwrap();
-    written.retain(|name| !failed.contains(name));
-    (result.is_ok(), failed, written)
+    (ok, failed.into_inner().unwrap(), written)
 }
 
 #[test]
@@ -715,7 +714,7 @@ fn encrypted_members_can_be_skipped_without_a_password() {
         let archive = archive(version, false, true);
         let mut calls = 0;
         let outcome = archive
-            .extract_with_control(ArchiveReadOptions::new(), |member| {
+            .extract_to(|member: &ArchiveMember| {
                 assert!(member.meta.is_encrypted);
                 calls += 1;
                 Ok(Decision::Skip)
@@ -731,14 +730,14 @@ fn solid_skipping_is_refused_but_discarding_preserves_history_and_accounting() {
     for version in VERSIONS {
         let archive = archive(version, true, false);
         let error = archive
-            .extract_with_control(ArchiveReadOptions::new(), |_| Ok(Decision::Skip))
+            .extract_to(|_: &ArchiveMember| Ok(Decision::Skip))
             .unwrap_err();
         assert!(matches!(error.root_cause(), Error::CannotSkipSolidMember));
         assert_eq!(error.entry_context().unwrap().0, b"first");
         let output = Rc::new(RefCell::new(Vec::new()));
         assert_eq!(
             archive
-                .extract_with_control(ArchiveReadOptions::new(), |member| {
+                .extract_to(|member: &ArchiveMember| {
                     Ok(Decision::Extract(if member.meta.name == b"first" {
                         Box::new(io::sink()) as Box<dyn Write>
                     } else {
@@ -750,10 +749,8 @@ fn solid_skipping_is_refused_but_discarding_preserves_history_and_accounting() {
         );
         assert_eq!(*output.borrow(), vec![42; 96]);
         let error = archive
-            .extract_with_control(
-                ArchiveReadOptions::new().with_max_total_output_bytes(4096),
-                |_| Ok(Decision::Extract(Box::new(io::sink()))),
-            )
+            .with(|_| ReadOptions::new().max_total_output_bytes(4096))
+            .extract_to(|_: &ArchiveMember| Ok(Decision::Extract(Box::new(io::sink()))))
             .unwrap_err();
         assert_eq!(error.kind(), rars::ErrorKind::ResourceLimit);
         assert_eq!(error.entry_context().unwrap().0, b"second");
@@ -765,26 +762,26 @@ fn callback_cancellation_and_errors_do_not_become_successful_stops() {
     let archive = archive(ArchiveVersion::Rar50, false, false);
     let token = rars::ReadCancellation::new();
     let member_error_calls = AtomicUsize::new(0);
-    let member_error_handler = |_: &rars::ArchiveMember, _: &Error| {
+    let member_error_handler = |_: &ArchiveMember, _: &Error| {
         member_error_calls.fetch_add(1, Ordering::Relaxed);
         Ok(rars::ExtractionErrorAction::Continue)
     };
     let error = archive
-        .extract_with_control(
-            ArchiveReadOptions::new()
-                .with_cancellation(&token)
-                .with_member_error_handler(&member_error_handler),
-            |_| {
-                token.cancel();
-                Ok(Decision::Stop)
-            },
-        )
+        .with(|_| {
+            ReadOptions::new()
+                .cancellation(&token)
+                .on_member_error(&member_error_handler)
+        })
+        .extract_to(|_: &ArchiveMember| {
+            token.cancel();
+            Ok(Decision::Stop)
+        })
         .unwrap_err();
     assert_eq!(error.kind(), rars::ErrorKind::Cancelled);
     assert_eq!(member_error_calls.load(Ordering::Relaxed), 0);
     let mut calls = 0;
     let error = archive
-        .extract_with_control(ArchiveReadOptions::new(), |_| {
+        .extract_to(|_: &ArchiveMember| {
             calls += 1;
             Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
         })
@@ -800,74 +797,53 @@ fn skipping_a_bad_checksum_continues_but_extracting_it_stops() {
         ArchiveVersion::Rar29,
         ArchiveVersion::Rar50,
     ] {
-        let mut archive = archive(version, false, false);
-        match &mut archive {
-            ParsedFile::Rar13(a) => a.entries[0].header.file_crc ^= 1,
-            ParsedFile::Rar15To40(a) => {
-                for block in &mut a.blocks {
-                    if let rars::rar15_40::Block::File(file) = block {
-                        if file.name == b"first" {
-                            file.file_crc ^= 1;
-                        }
-                    }
-                }
-            }
-            ParsedFile::Rar50Plus(a) => {
-                for block in &mut a.blocks {
-                    if let rars::rar50::Block::File(file) = block {
-                        if file.name == b"first" {
-                            file.hash = None;
-                            file.data_crc32 = Some(file.data_crc32.unwrap() ^ 1);
-                        }
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
+        let mut bytes = archive_bytes(version, false, false);
+        spoil_checksum(&mut bytes, b"first");
+        let archive = Archive::open(bytes).unwrap();
         let token = rars::ReadCancellation::new();
         let mut selected = 0;
-        let mut failures = 0;
+        let failures = AtomicUsize::new(0);
+        let handler = |_: &ArchiveMember, error: &Error| {
+            assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
+            failures.fetch_add(1, Ordering::Relaxed);
+            token.cancel();
+            Ok(rars::ExtractionErrorAction::Continue)
+        };
         let error = archive
-            .extract_with_control_and_errors(
-                ArchiveReadOptions::new().with_cancellation(&token),
-                |_| {
-                    selected += 1;
-                    Ok(Decision::Extract(Box::new(io::sink())))
-                },
-                |_, error| {
-                    assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
-                    failures += 1;
-                    token.cancel();
-                    Ok(rars::ExtractionErrorAction::Continue)
-                },
-            )
+            .with(|_| {
+                ReadOptions::new()
+                    .cancellation(&token)
+                    .on_member_error(&handler)
+            })
+            .extract_to(|_: &ArchiveMember| {
+                selected += 1;
+                Ok(Decision::Extract(Box::new(io::sink())))
+            })
             .unwrap_err();
         assert_eq!(error.kind(), rars::ErrorKind::Cancelled);
-        assert_eq!((selected, failures), (1, 1));
+        assert_eq!((selected, failures.load(Ordering::Relaxed)), (1, 1));
         let mut selected = 0;
-        let mut failures = 0;
+        let failures = AtomicUsize::new(0);
+        let handler = |member: &ArchiveMember, error: &Error| {
+            assert_eq!(member.meta.name, b"first");
+            assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
+            failures.fetch_add(1, Ordering::Relaxed);
+            Ok(rars::ExtractionErrorAction::Abort)
+        };
         let error = archive
-            .extract_with_control_and_errors(
-                ArchiveReadOptions::new(),
-                |_| {
-                    selected += 1;
-                    Ok(Decision::Extract(Box::new(io::sink())))
-                },
-                |member, error| {
-                    assert_eq!(member.meta.name, b"first");
-                    assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
-                    failures += 1;
-                    Ok(rars::ExtractionErrorAction::Abort)
-                },
-            )
+            .with(|_| ReadOptions::new().on_member_error(&handler))
+            .extract_to(|_: &ArchiveMember| {
+                selected += 1;
+                Ok(Decision::Extract(Box::new(io::sink())))
+            })
             .unwrap_err();
         assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
         assert_eq!(error.entry_context().unwrap().0, b"first");
-        assert_eq!((selected, failures), (1, 1));
+        assert_eq!((selected, failures.load(Ordering::Relaxed)), (1, 1));
         let output = Rc::new(RefCell::new(Vec::new()));
         assert_eq!(
             archive
-                .extract_with_control(ArchiveReadOptions::new(), |member| {
+                .extract_to(|member: &ArchiveMember| {
                     Ok(if member.meta.name == b"first" {
                         Decision::Skip
                     } else {
@@ -880,7 +856,7 @@ fn skipping_a_bad_checksum_continues_but_extracting_it_stops() {
         assert_eq!(*output.borrow(), vec![42; 96]);
         let mut calls = 0;
         let error = archive
-            .extract_with_control(ArchiveReadOptions::new(), |_| {
+            .extract_to(|_: &ArchiveMember| {
                 calls += 1;
                 Ok(Decision::Extract(Box::new(io::sink())))
             })
@@ -890,26 +866,27 @@ fn skipping_a_bad_checksum_continues_but_extracting_it_stops() {
 
         for limit in [4096, 4192] {
             let output = Rc::new(RefCell::new(Vec::new()));
-            let mut failures = 0;
-            let result = archive.extract_with_control_and_errors(
-                ArchiveReadOptions::new()
-                    .with_max_total_output_bytes(limit)
-                    .with_max_rar50_buffered_member_bytes(0),
-                |member| {
+            let failures = AtomicUsize::new(0);
+            let handler = |member: &ArchiveMember, error: &Error| {
+                assert_eq!(member.meta.name, b"first");
+                assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
+                failures.fetch_add(1, Ordering::Relaxed);
+                Ok(rars::ExtractionErrorAction::Continue)
+            };
+            let options = ReadOptions::new()
+                .max_total_output_bytes(limit)
+                .max_rar50_buffered_member_bytes(0)
+                .on_member_error(&handler);
+            let result = archive
+                .with(|_| options.clone())
+                .extract_to(|member: &ArchiveMember| {
                     Ok(Decision::Extract(if member.meta.name == b"first" {
                         Box::new(io::sink()) as Box<dyn Write>
                     } else {
                         Box::new(Capture(output.clone()))
                     }))
-                },
-                |member, error| {
-                    assert_eq!(member.meta.name, b"first");
-                    assert_eq!(error.kind(), rars::ErrorKind::ChecksumMismatch);
-                    failures += 1;
-                    Ok(rars::ExtractionErrorAction::Continue)
-                },
-            );
-            assert_eq!(failures, 1);
+                });
+            assert_eq!(failures.load(Ordering::Relaxed), 1);
             if limit == 4096 {
                 let error = result.unwrap_err();
                 assert_eq!(error.kind(), rars::ErrorKind::ResourceLimit);
@@ -924,7 +901,7 @@ fn skipping_a_bad_checksum_continues_but_extracting_it_stops() {
 }
 
 #[test]
-fn solid_failures_and_callback_errors_cannot_be_continued() {
+fn solid_failures_are_offered_but_callback_errors_cannot_be_continued() {
     struct Broken;
     impl Write for Broken {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -936,68 +913,60 @@ fn solid_failures_and_callback_errors_cannot_be_continued() {
     }
     for version in VERSIONS {
         let archive = archive(version, true, false);
-        let error = archive
-            .extract_with_control_and_errors(
-                ArchiveReadOptions::new(),
-                |_| Ok(Decision::Extract(Box::new(Broken))),
-                |_, _| panic!("solid failure must not offer recovery"),
-            )
-            .unwrap_err();
-        assert_eq!(error.kind(), rars::ErrorKind::Io);
+        for action in [
+            rars::ExtractionErrorAction::Abort,
+            rars::ExtractionErrorAction::Continue,
+        ] {
+            let failed = std::sync::Mutex::new(Vec::new());
+            let handler = |member: &ArchiveMember, error: &Error| {
+                // The members after it fail for want of its history.
+                if member.meta.name == b"first" {
+                    assert_eq!(error.kind(), rars::ErrorKind::Io);
+                }
+                failed.lock().unwrap().push(member.meta.name.clone());
+                Ok(action)
+            };
+            let result = archive
+                .with(|_| ReadOptions::new().on_member_error(&handler))
+                .extract_to(|_: &ArchiveMember| Ok(Decision::Extract(Box::new(Broken))));
+            let failed = failed.into_inner().unwrap();
+            if action == rars::ExtractionErrorAction::Abort {
+                assert_eq!(result.unwrap_err().kind(), rars::ErrorKind::Io);
+                assert_eq!(failed, [b"first"]);
+            } else {
+                assert_eq!(result.unwrap(), Outcome::Complete);
+                assert_eq!(failed, [&b"first"[..], b"second", b"third"]);
+            }
+        }
     }
     let archive = archive(ArchiveVersion::Rar50, false, false);
+    let handler = |_: &ArchiveMember, _: &Error| panic!("decision callback errors are fatal");
     let error = archive
-        .extract_with_control_and_errors(
-            ArchiveReadOptions::new(),
-            |_| Err(io::Error::other("callback failed").into()),
-            |_, _| panic!("decision callback errors are fatal"),
-        )
+        .with(|_| ReadOptions::new().on_member_error(&handler))
+        .extract_to(|_: &ArchiveMember| Err(io::Error::other("callback failed").into()))
         .unwrap_err();
     assert_eq!(error.kind(), rars::ErrorKind::Io);
 }
 
 #[test]
 fn split_members_never_offer_independent_error_recovery() {
-    // These flags are exposed in the parsed archive model. A split payload
-    // requires the multivolume reader, even if an error callback asks to continue.
+    // A split payload requires the multivolume reader, even if an error
+    // callback asks to continue.
     for flags in [0x0001, 0x0002, 0x0003] {
-        let mut archive = archive(ArchiveVersion::Rar29, false, false);
-        let ParsedFile::Rar15To40(legacy) = &mut archive else {
-            unreachable!()
-        };
-        let file = legacy
-            .blocks
-            .iter_mut()
-            .find_map(|block| match block {
-                rars::rar15_40::Block::File(file) => Some(file),
-                _ => None,
-            })
-            .unwrap();
-        file.block.flags |= flags;
-        let mut selected = 0;
-        let error = archive
-            .extract_with_control_and_errors(
-                ArchiveReadOptions::new(),
-                |_| {
-                    selected += 1;
-                    Ok(Decision::Extract(Box::new(io::sink())))
-                },
-                |_, _| panic!("split payloads cannot be recovered independently"),
-            )
-            .unwrap_err();
-        assert_eq!(error.kind(), rars::ErrorKind::InvalidArchive);
-        assert_eq!(selected, 1);
-
+        let mut bytes = archive_bytes(ArchiveVersion::Rar29, false, false);
+        let parsed = rars::rar15_40::Archive::parse(&bytes).unwrap();
+        let block = &parsed.files().next().unwrap().block;
+        bytes[block.offset + 3] |= flags;
+        reseal_legacy_header(&mut bytes, block);
+        let archive = Archive::open(bytes).unwrap();
         let handler_calls = AtomicUsize::new(0);
-        let handler = |_: &rars::ArchiveMember, _: &Error| {
+        let handler = |_: &ArchiveMember, _: &Error| {
             handler_calls.fetch_add(1, Ordering::Relaxed);
             Ok(rars::ExtractionErrorAction::Continue)
         };
         let error = archive
-            .extract_with_control(
-                ArchiveReadOptions::new().with_member_error_handler(&handler),
-                |_| Ok(Decision::Extract(Box::new(io::sink()))),
-            )
+            .with(|_| ReadOptions::new().on_member_error(&handler))
+            .extract_to(|_: &ArchiveMember| Ok(Decision::Extract(Box::new(io::sink()))))
             .unwrap_err();
         assert_eq!(error.kind(), rars::ErrorKind::InvalidArchive);
         assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
@@ -1010,7 +979,7 @@ fn selector_errors_preserve_existing_entry_context() {
         let archive = archive(version, false, false);
         let mut calls = 0;
         let error = archive
-            .extract_with_control(ArchiveReadOptions::new(), |_| {
+            .extract_to(|_: &ArchiveMember| {
                 calls += 1;
                 Err(Error::InvalidHeader("selection failed")
                     .at_entry(b"external entry".to_vec(), "external operation"))
@@ -1056,21 +1025,21 @@ fn skip_and_stop_do_not_read_payloads_from_a_caller_source() {
             .add_bytes(b"file".to_vec(), vec![42; 1024], None, None)
             .unwrap();
         let fail = Arc::new(AtomicBool::new(false));
-        let archive = ArchiveReader::read_reader(Source(
+        let archive = Archive::open(Input::reader(Source(
             Cursor::new(builder.to_bytes().unwrap()),
             fail.clone(),
-        ))
+        )))
         .unwrap();
         fail.store(true, Ordering::Relaxed);
         assert_eq!(
             archive
-                .extract_with_control(ArchiveReadOptions::new(), |_| Ok(Decision::Skip))
+                .extract_to(|_: &ArchiveMember| Ok(Decision::Skip))
                 .unwrap(),
             Outcome::Complete
         );
         assert_eq!(
             archive
-                .extract_with_control(ArchiveReadOptions::new(), |_| Ok(Decision::Stop))
+                .extract_to(|_: &ArchiveMember| Ok(Decision::Stop))
                 .unwrap(),
             Outcome::Stopped
         );
@@ -1082,18 +1051,16 @@ fn controlled_directory_extraction_selects_a_writer_without_spending_output_quot
     for version in VERSIONS {
         let mut builder = Builder::new(version);
         builder.add_directory(b"dir".to_vec(), None, None).unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         let output = Rc::new(RefCell::new(Vec::new()));
         let mut visits = 0;
         let outcome = archive
-            .extract_with_control(
-                ArchiveReadOptions::new().with_max_total_output_bytes(0),
-                |member| {
-                    assert!(member.meta.is_directory);
-                    visits += 1;
-                    Ok(Decision::Extract(Box::new(Capture(output.clone()))))
-                },
-            )
+            .with(|_| ReadOptions::new().max_total_output_bytes(0))
+            .extract_to(|member: &ArchiveMember| {
+                assert!(member.meta.is_directory);
+                visits += 1;
+                Ok(Decision::Extract(Box::new(Capture(output.clone()))))
+            })
             .unwrap();
         assert_eq!(outcome, Outcome::Complete);
         assert_eq!(visits, 1);
@@ -1118,9 +1085,9 @@ fn a_solid_skip_budget_decodes_a_skipped_member_and_delivers_the_ones_after_it()
                 .add_bytes(name.to_vec(), data.clone(), None, None)
                 .unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         let skip_middle = |output: Extracted| {
-            move |member: &rars::ArchiveMember| {
+            move |member: &ArchiveMember| {
                 Ok(match member.meta.name.as_slice() {
                     b"middle" => Decision::Skip,
                     name => {
@@ -1133,12 +1100,13 @@ fn a_solid_skip_budget_decodes_a_skipped_member_and_delivers_the_ones_after_it()
             }
         };
         // Output ceilings below the skipped member's size: it doesn't charge them.
-        let options = ArchiveReadOptions::new()
-            .with_max_member_output_bytes(512)
-            .with_max_total_output_bytes(512);
+        let options = ReadOptions::new()
+            .max_member_output_bytes(512)
+            .max_total_output_bytes(512);
 
         let error = archive
-            .extract_with_control(options, skip_middle(Rc::default()))
+            .with(|_| options.clone())
+            .extract_to(skip_middle(Rc::default()))
             .unwrap_err();
         assert!(
             matches!(error.root_cause(), Error::CannotSkipSolidMember),
@@ -1147,10 +1115,8 @@ fn a_solid_skip_budget_decodes_a_skipped_member_and_delivers_the_ones_after_it()
 
         let output = Rc::new(RefCell::new(Vec::new()));
         let outcome = archive
-            .extract_with_control(
-                options.with_solid_skip_budget(8192),
-                skip_middle(output.clone()),
-            )
+            .with(|_| options.clone().solid_skip_budget(8192))
+            .extract_to(skip_middle(output.clone()))
             .unwrap();
         assert_eq!(outcome, Outcome::Complete, "{version:?}");
         assert_eq!(
@@ -1164,10 +1130,8 @@ fn a_solid_skip_budget_decodes_a_skipped_member_and_delivers_the_ones_after_it()
 
         let output = Rc::new(RefCell::new(Vec::new()));
         let error = archive
-            .extract_with_control(
-                options.with_solid_skip_budget(8191),
-                skip_middle(output.clone()),
-            )
+            .with(|_| options.clone().solid_skip_budget(8191))
+            .extract_to(skip_middle(output.clone()))
             .unwrap_err();
         assert!(
             matches!(

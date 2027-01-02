@@ -1,19 +1,18 @@
 #![cfg(feature = "write")]
 
+use crate::archive_sets::later;
 use crate::data;
+use crate::reading;
 use crate::scratch;
 use crate::sinks;
 use data::{half_noise, noise};
 use sinks::SyncCapture;
 
-use rars::extract_engine::{
-    extract_selected_volumes, extract_volumes, walk_selected_volumes, walk_volumes, Arriving,
-    DirExtraction, DirMode, VolumeSet,
+use rars::{
+    Archive, ArchiveMember, ArchiveVersion, Builder, ErrorKind, ExtractOptions, ExtractionDecision,
 };
-use rars::output_staging::OverwritePolicy;
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile};
-use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const VERSIONS: [ArchiveVersion; 5] = [
@@ -26,13 +25,8 @@ const VERSIONS: [ArchiveVersion; 5] = [
 
 type Members = BTreeMap<usize, (Vec<u8>, Vec<u8>)>;
 
-fn build_set(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<ParsedFile>) {
-    let (expected, volumes) = build_volume_bytes(version);
-    (expected, parse(volumes))
-}
-
 /// Stored members named `m0`, `m1`, ..., the largest split over many volumes.
-fn build_volume_bytes(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+fn build_set(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let mut builder = Builder::new(version).store(true).volume_size(Some(4096));
     // Legacy volume writing takes one member, so those sets are one long split.
     let lengths: &[usize] = if version.family() == rars::ArchiveFamily::Rar50Plus {
@@ -53,39 +47,29 @@ fn build_volume_bytes(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     (expected, volumes)
 }
 
-fn parse(volumes: Vec<Vec<u8>>) -> Vec<ParsedFile> {
-    volumes
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect()
+fn opened(volumes: &[Vec<u8>]) -> Archive<'static> {
+    Archive::open(volumes).unwrap()
 }
 
-fn walk(set: VolumeSet<'_>, select: Option<&HashSet<usize>>) -> Members {
-    try_walk(set, ArchiveReadOptions::new(), select).unwrap()
+fn arriving(volumes: &[Vec<u8>]) -> Archive<'static> {
+    Archive::open(volumes[0].clone())
+        .unwrap()
+        .arriving(later(volumes))
 }
 
-fn try_walk(
-    set: VolumeSet<'_>,
-    read: ArchiveReadOptions<'_>,
-    select: Option<&HashSet<usize>>,
-) -> rars::Result<Members> {
-    // Keyed by the index the walk numbers each member with.
-    let members = Mutex::new(BTreeMap::new());
-    let mut open = |index, meta: &rars::ExtractedEntryMeta| {
+fn walk(archive: &Archive<'_>, select: Option<&[usize]>) -> rars::Result<Members> {
+    let mut members = BTreeMap::new();
+    let sink = |member: &ArchiveMember| {
         let data = Arc::new(Mutex::new(Vec::new()));
-        members
-            .lock()
-            .unwrap()
-            .insert(index, (meta.name.clone(), Arc::clone(&data)));
-        Ok(Box::new(SyncCapture(data)) as Box<dyn Write>)
+        let name = member.meta.name.clone();
+        members.insert(member.index(), (name, Arc::clone(&data)));
+        Ok(ExtractionDecision::Extract(Box::new(SyncCapture(data))))
     };
     match select {
-        Some(select) => walk_selected_volumes(set, read, select, &mut open, &mut |_, _| Ok(())),
-        None => walk_volumes(set, read, &mut open, &mut |_, _| Ok(())),
+        Some(select) => archive.extract_members_to(select, sink),
+        None => archive.extract_to(sink),
     }?;
     Ok(members
-        .into_inner()
-        .unwrap()
         .into_iter()
         .map(|(index, (name, data))| (index, (name, std::mem::take(&mut *data.lock().unwrap()))))
         .collect())
@@ -103,15 +87,8 @@ fn numbered(expected: &[Vec<u8>]) -> Members {
 fn opened_and_arriving_sets_number_and_extract_every_member_alike() {
     for version in VERSIONS {
         let (expected, volumes) = build_set(version);
-        let opened = walk(VolumeSet::Opened(&volumes), None);
-        let mut later = volumes[1..].iter().cloned().map(Ok);
-        let arriving = walk(
-            VolumeSet::Arriving(Arriving {
-                first: &volumes[0],
-                later: &mut later,
-            }),
-            None,
-        );
+        let opened = walk(&opened(&volumes), None).unwrap();
+        let arriving = walk(&arriving(&volumes), None).unwrap();
         assert_eq!(opened, numbered(&expected), "{version:?}");
         assert_eq!(arriving, opened, "{version:?}");
     }
@@ -120,26 +97,21 @@ fn opened_and_arriving_sets_number_and_extract_every_member_alike() {
 #[test]
 fn a_selection_stops_asking_for_volumes_once_its_last_member_verifies() {
     let (expected, volumes) = build_set(ArchiveVersion::Rar50);
-    let selection = HashSet::from([0]);
-    let mut pulled = 0;
-    let mut later = volumes[1..]
-        .iter()
-        .cloned()
-        .map(Ok)
-        .inspect(|_| pulled += 1);
-    let arriving = walk(
-        VolumeSet::Arriving(Arriving {
-            first: &volumes[0],
-            later: &mut later,
-        }),
-        Some(&selection),
-    );
-    drop(later);
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let later = later(&volumes).into_iter().inspect({
+        let pulled = Arc::clone(&pulled);
+        move |_| {
+            pulled.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let arriving = Archive::open(volumes[0].clone()).unwrap().arriving(later);
+    let arriving = walk(&arriving, Some(&[0])).unwrap();
     let mut wanted = numbered(&expected);
     wanted.retain(|&index, _| index == 0);
     assert_eq!(arriving, wanted);
+    let pulled = pulled.load(Ordering::Relaxed);
     assert!(pulled < volumes.len() - 1, "pulled {pulled} later volumes");
-    assert_eq!(walk(VolumeSet::Opened(&volumes), Some(&selection)), wanted);
+    assert_eq!(walk(&opened(&volumes), Some(&[0])).unwrap(), wanted);
 }
 
 /// Flips a byte of `data` where it lies in a volume after the first.
@@ -156,35 +128,15 @@ fn corrupt_in_a_later_volume(volumes: &mut [Vec<u8>], data: &[u8]) {
     panic!("member data not found in a later volume");
 }
 
-fn dir_mode() -> DirMode {
-    DirMode {
-        overwrite: OverwritePolicy::Never,
-        in_place: false,
-        restore_times: false,
-        restore_modes: false,
-        symlinks: rars::SymlinkPolicy::Inside,
-        flatten: false,
-        exists_hint: "",
-        careful: false,
-    }
-}
-
 #[test]
 fn the_last_chosen_member_failing_its_check_fails_the_selection() {
     for version in VERSIONS {
-        let (expected, mut bytes) = build_volume_bytes(version);
+        let (expected, mut volumes) = build_set(version);
         // The member split over most of the set.
         let chosen = usize::from(version.family() == rars::ArchiveFamily::Rar50Plus);
-        corrupt_in_a_later_volume(&mut bytes, &expected[chosen]);
-        let volumes = parse(bytes);
-        let selection = HashSet::from([chosen]);
-        let mut later = volumes[1..].iter().cloned().map(Ok);
-        let arriving = VolumeSet::Arriving(Arriving {
-            first: &volumes[0],
-            later: &mut later,
-        });
-        for set in [VolumeSet::Opened(&volumes), arriving] {
-            let error = try_walk(set, ArchiveReadOptions::new(), Some(&selection)).unwrap_err();
+        corrupt_in_a_later_volume(&mut volumes, &expected[chosen]);
+        for archive in [opened(&volumes), arriving(&volumes)] {
+            let error = walk(&archive, Some(&[chosen])).unwrap_err();
             assert_eq!(
                 error.kind(),
                 ErrorKind::ChecksumMismatch,
@@ -193,22 +145,10 @@ fn the_last_chosen_member_failing_its_check_fails_the_selection() {
         }
 
         let root = scratch::case("walk-volumes-corrupt");
-        let outputs = Mutex::new(DirExtraction::new(
-            &root,
-            version.family(),
-            None,
-            dir_mode(),
-        ));
-        let result = extract_selected_volumes(
-            VolumeSet::Opened(&volumes),
-            ArchiveReadOptions::new(),
-            &selection,
-            &outputs,
-        );
-        assert!(
-            outputs.into_inner().unwrap().finish(result).is_err(),
-            "{version:?}"
-        );
+        let chosen_only = [chosen];
+        let options = ExtractOptions::new().members(&chosen_only);
+        let result = opened(&volumes).extract_all_with_options(&*root, options);
+        assert!(result.is_err(), "{version:?}");
         let name = format!("m{chosen}");
         assert!(
             !root.join(&name).exists(),
@@ -276,22 +216,13 @@ fn a_later_member_refused_before_it_opens_does_not_fail_a_finished_selection() {
     for volume in &mut duplicated {
         rename_rar5_member(volume, b"m2", b"m1");
     }
-    let names = |volumes: &[ParsedFile]| -> Vec<Vec<u8>> {
-        rars::volume_members(volumes)
-            .unwrap()
-            .into_iter()
-            .map(|member| member.meta.name)
-            .collect()
-    };
-    let selection = HashSet::from([1]);
     for (set, second) in [(bytes, b"m2"), (duplicated, b"m1")] {
-        let volumes = parse(set);
-        assert_eq!(names(&volumes)[2], second);
+        let archive = opened(&set);
+        assert_eq!(archive.members().unwrap()[2].meta.name, second);
         // `m2` is refused before it opens, after `m1` verified.
-        let read = ArchiveReadOptions::new().with_max_member_output_bytes(9_000);
-        let walked = try_walk(VolumeSet::Opened(&volumes), read, Some(&selection)).unwrap();
+        let archive = archive.with(|options| options.max_member_output_bytes(9_000));
         assert_eq!(
-            walked,
+            walk(&archive, Some(&[1])).unwrap(),
             Members::from([(1, (b"m1".to_vec(), noise(1, 9_000)))])
         );
     }
@@ -301,44 +232,15 @@ fn a_later_member_refused_before_it_opens_does_not_fail_a_finished_selection() {
 fn opened_and_arriving_sets_write_the_same_directory() {
     for version in VERSIONS {
         let (_, volumes) = build_set(version);
-        let mut written = Vec::new();
-        for arriving in [false, true] {
-            let root = scratch::case("walk-volumes-dir");
-            let outputs = Mutex::new(DirExtraction::new(
-                &root,
-                version.family(),
-                None,
-                dir_mode(),
-            ));
-            let mut later = volumes[1..].iter().cloned().map(Ok);
-            let set = if arriving {
-                VolumeSet::Arriving(Arriving {
-                    first: &volumes[0],
-                    later: &mut later,
-                })
-            } else {
-                VolumeSet::Opened(&volumes)
-            };
-            let result = extract_volumes(set, ArchiveReadOptions::new(), &outputs);
-            let dir = outputs.into_inner().unwrap().finish(result).unwrap();
-            let files: Vec<_> = dir
-                .paths
-                .iter()
-                .map(|path| {
-                    let name = path.strip_prefix(&*root).unwrap().to_path_buf();
-                    (name, std::fs::read(path).unwrap())
-                })
-                .collect();
-            written.push(files);
-        }
-        assert!(!written[0].is_empty(), "{version:?}");
-        assert_eq!(written[0], written[1], "{version:?}");
+        let written = extract_dir(&opened(&volumes)).unwrap();
+        assert!(!written.is_empty(), "{version:?}");
+        assert_eq!(extract_dir(&arriving(&volumes)), Ok(written), "{version:?}");
     }
 }
 
 #[test]
 fn a_selection_leaves_unchosen_whole_members_of_a_non_solid_set_undecoded() {
-    let (expected, mut bytes) = build_volume_bytes(ArchiveVersion::Rar50);
+    let (expected, mut bytes) = build_set(ArchiveVersion::Rar50);
     // `m0` lies whole in the first volume, so damage there fails only a read of it.
     let needle = &expected[0][50..82];
     let at = bytes[0]
@@ -346,31 +248,19 @@ fn a_selection_leaves_unchosen_whole_members_of_a_non_solid_set_undecoded() {
         .position(|window| window == needle)
         .unwrap();
     bytes[0][at] ^= 1;
-    let volumes = parse(bytes);
+    let archive = opened(&bytes);
     let last = expected.len() - 1;
-    let selection = HashSet::from([last]);
     let mut wanted = numbered(&expected);
     wanted.retain(|&index, _| index == last);
-    assert_eq!(walk(VolumeSet::Opened(&volumes), Some(&selection)), wanted);
-    assert_eq!(
-        rars::read_volume_members_at(&volumes, &[last], None).unwrap(),
-        [Some(expected[last].clone())]
-    );
+    assert_eq!(walk(&archive, Some(&[last])).unwrap(), wanted);
+    assert_eq!(reading::read_at(&archive, last).unwrap(), expected[last]);
 
-    let selection = HashSet::from([0]);
-    let error = try_walk(
-        VolumeSet::Opened(&volumes),
-        ArchiveReadOptions::new(),
-        Some(&selection),
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::ChecksumMismatch);
-    assert_eq!(
-        rars::read_volume_members_at(&volumes, &[0], None)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::ChecksumMismatch
-    );
+    for error in [
+        walk(&archive, Some(&[0])).unwrap_err(),
+        reading::read_at(&archive, 0).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::ChecksumMismatch);
+    }
 }
 
 /// Many small members around a few split over volumes, so most lie whole in a volume.
@@ -423,16 +313,8 @@ fn mixed_set(version: ArchiveVersion, store: bool) -> Vec<Vec<u8>> {
 
 type Written = Vec<(std::path::PathBuf, Vec<u8>)>;
 
-/// Extracts `set` into a fresh directory: what it published, in order, or the error and the
-/// files it left.
-fn extract_dir(
-    family: rars::ArchiveFamily,
-    set: VolumeSet<'_>,
-    read: ArchiveReadOptions<'_>,
-) -> Result<Written, (ErrorKind, Vec<String>)> {
+fn extract_dir(archive: &Archive<'_>) -> Result<Written, (ErrorKind, Vec<String>)> {
     let root = scratch::case("walk-volumes-segments");
-    let outputs = Mutex::new(DirExtraction::new(&root, family, None, dir_mode()));
-    let result = extract_volumes(set, read, &outputs);
     let left = |root: &std::path::Path| {
         let mut files = Vec::new();
         for dir in std::fs::read_dir(root).unwrap() {
@@ -445,10 +327,8 @@ fn extract_dir(
         files.sort();
         files
     };
-    let dir = outputs
-        .into_inner()
-        .unwrap()
-        .finish(result)
+    let dir = archive
+        .extract_all(&*root)
         .map_err(|stopped| (stopped.error.kind(), left(&root)))?;
     Ok(dir
         .paths
@@ -465,18 +345,6 @@ fn extract_dir(
         .collect())
 }
 
-fn walked(
-    volumes: &[ParsedFile],
-    read: ArchiveReadOptions<'_>,
-) -> Result<Written, (ErrorKind, Vec<String>)> {
-    let mut later = volumes[1..].iter().cloned().map(Ok);
-    let arriving = VolumeSet::Arriving(Arriving {
-        first: &volumes[0],
-        later: &mut later,
-    });
-    extract_dir(volumes[0].family(), arriving, read)
-}
-
 #[test]
 fn an_opened_set_writes_what_one_walk_does_at_any_thread_count() {
     for version in [
@@ -484,22 +352,25 @@ fn an_opened_set_writes_what_one_walk_does_at_any_thread_count() {
         ArchiveVersion::Rar29,
         ArchiveVersion::Rar50,
     ] {
-        let volumes = parse(mixed_set(version, false));
+        let volumes = mixed_set(version, false);
         assert!(volumes.len() > 4, "{version:?}");
         let split = volumes
             .iter()
-            .filter(|volume| volume.members().any(|member| member.meta.is_split_after))
+            .filter(|volume| {
+                let volume = Archive::open(volume.to_vec()).unwrap();
+                let members = volume.members().unwrap();
+                members.iter().any(ArchiveMember::runs_on)
+            })
             .count();
         assert!(
             split > 1,
             "{version:?}: {split} volumes end in a split member"
         );
-        let expected = walked(&volumes, ArchiveReadOptions::new().with_threads(1)).unwrap();
+        let expected = extract_dir(&arriving(&volumes).with(|options| options.threads(1))).unwrap();
         assert!(expected.len() >= 60, "{version:?}");
         for threads in [1, 2, 8] {
-            let read = ArchiveReadOptions::new().with_threads(threads);
             assert_eq!(
-                extract_dir(version.family(), VolumeSet::Opened(&volumes), read),
+                extract_dir(&opened(&volumes).with(|options| options.threads(threads))),
                 Ok(expected.clone()),
                 "{version:?} threads={threads}"
             );
@@ -509,23 +380,17 @@ fn an_opened_set_writes_what_one_walk_does_at_any_thread_count() {
 
 #[test]
 fn an_opened_set_fails_where_one_walk_does_at_any_thread_count() {
-    let mut bytes = mixed_set(ArchiveVersion::Rar50, true);
+    let mut volumes = mixed_set(ArchiveVersion::Rar50, true);
     // A whole member in a later volume, with members after it in the set.
     let damaged = half_noise(300 + 40 * 30, 31, b"members decode side by side ");
-    corrupt_in_a_later_volume(&mut bytes, &damaged);
-    let volumes = parse(bytes);
-    let expected = walked(&volumes, ArchiveReadOptions::new().with_threads(1));
+    corrupt_in_a_later_volume(&mut volumes, &damaged);
+    let expected = extract_dir(&arriving(&volumes).with(|options| options.threads(1)));
     let (kind, left) = expected.clone().unwrap_err();
     assert_eq!(kind, ErrorKind::ChecksumMismatch);
     assert!(left.len() > 20, "{left:?}");
     for threads in [1, 2, 8] {
-        let read = ArchiveReadOptions::new().with_threads(threads);
         assert_eq!(
-            extract_dir(
-                rars::ArchiveFamily::Rar50Plus,
-                VolumeSet::Opened(&volumes),
-                read
-            ),
+            extract_dir(&opened(&volumes).with(|options| options.threads(threads))),
             expected,
             "threads={threads}"
         );

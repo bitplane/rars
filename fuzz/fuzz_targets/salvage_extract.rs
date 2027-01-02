@@ -6,7 +6,7 @@
 //! after a failed one decodes from whatever state the failed one left.
 //!
 //! Each input is read twice: once as above, and once with
-//! `ArchiveReadOptions::with_salvage` as well, which reads past header
+//! `ReadOptions::salvage` as well, which reads past header
 //! damage and delivers what a failed member decoded. The salvaging read also
 //! extracts a second time with a small buffered limit, so RAR 5 members
 //! stream, or for half the inputs decode through scratch files.
@@ -19,7 +19,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use rars::{
-    ArchiveMember, ArchiveReadOptions, ArchiveReader, Error, ExtractionErrorAction, Rar50Scratch,
+    Archive, ArchiveMember, Error, ExtractionDecision, ExtractionErrorAction, Input, MemberSink,
+    Rar50Scratch, ReadOptions,
 };
 use std::io::Cursor;
 use std::sync::OnceLock;
@@ -30,16 +31,25 @@ fn carry_on(_: &ArchiveMember, _: &Error) -> rars::Result<ExtractionErrorAction>
     Ok(ExtractionErrorAction::Continue)
 }
 
-fn options(salvage: bool) -> ArchiveReadOptions<'static> {
-    ArchiveReadOptions::new()
-        .with_max_header_count(64)
-        .with_max_header_bytes(256 * 1024)
-        .with_max_member_output_bytes(1024 * 1024)
-        .with_max_rar50_dictionary_bytes(8 * 1024 * 1024)
-        .with_max_rar50_buffered_member_bytes(1024 * 1024)
-        .with_rar3_vm_programs(true)
-        .with_member_error_handler(&carry_on)
-        .with_salvage(salvage)
+/// Takes links too, so that their targets are read.
+struct Discard;
+
+impl MemberSink for Discard {
+    fn member(&mut self, _: &ArchiveMember) -> rars::Result<ExtractionDecision> {
+        Ok(ExtractionDecision::Extract(Box::new(std::io::sink())))
+    }
+}
+
+fn options(salvage: bool) -> ReadOptions<'static> {
+    ReadOptions::new()
+        .max_header_count(64)
+        .max_header_bytes(256 * 1024)
+        .max_member_output_bytes(1024 * 1024)
+        .max_rar50_dictionary_bytes(8 * 1024 * 1024)
+        .max_rar50_buffered_member_bytes(1024 * 1024)
+        .rar3_vm_programs(true)
+        .on_member_error(&carry_on)
+        .salvage(salvage)
 }
 
 /// A directory of this process's own for scratch files, which are removed
@@ -67,14 +77,14 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn read(data: &[u8], salvage: bool) {
-    let Ok(archive) = ArchiveReader::read_with_options(data, options(salvage)) else {
+    let Ok(archive) = Archive::open_with_options(data.to_vec(), options(salvage)) else {
         return;
     };
     extract(&archive, data.len(), salvage);
     if salvage {
         // Only the parse differs from a seekable reader.
         if let Ok(archive) =
-            ArchiveReader::read_reader_with_options(Cursor::new(data.to_vec()), options(true))
+            Archive::open_with_options(Input::reader(Cursor::new(data.to_vec())), options(true))
         {
             let _ = archive.header_damage();
         }
@@ -94,44 +104,39 @@ fn read_damaged(data: &[u8]) {
     let mut damaged = data.to_vec();
     let end = (at + 12).min(damaged.len());
     damaged[at..end].fill(0xff);
-    let options = || options(true).with_rar3_vm_programs(false);
-    if let Ok(archive) = ArchiveReader::read_with_options(&damaged, options()) {
+    let options = || options(true).rar3_vm_programs(false);
+    if let Ok(archive) = Archive::open_with_options(damaged, options()) {
         let _ = archive.header_damage();
-        let _ = archive.extract_with_links(
-            options()
-                .with_threads(1)
-                .with_max_total_output_bytes(4 * 1024 * 1024),
-            |_| Ok(Box::new(std::io::sink())),
-            |_, _| Ok(()),
-        );
+        let _ = archive
+            .with(|_| options().threads(1).max_total_output_bytes(4 * 1024 * 1024))
+            .extract_to(Discard);
     }
 }
 
-fn extract(archive: &rars::ParsedFile, len: usize, salvage: bool) {
+fn extract(archive: &Archive<'_>, len: usize, salvage: bool) {
     let _ = archive.truncation();
     let _ = archive.header_damage();
     // Testing on two threads takes the batch path, where a worker's error
     // waits for its place in archive order. Salvage tests on one.
-    let _ = archive.test_with_options_and_callback(options(salvage).with_threads(2), |_| Ok(()));
+    let _ = archive.with(|_| options(salvage).threads(2)).test();
     // Extraction as the CLI does it, sequentially under a total output cap.
-    let _ = archive.extract_with_links(
-        options(salvage)
-            .with_threads(1)
-            .with_max_total_output_bytes(4 * 1024 * 1024),
-        |_| Ok(Box::new(std::io::sink())),
-        |_, _| Ok(()),
-    );
+    let _ = archive
+        .with(|_| {
+            options(salvage)
+                .threads(1)
+                .max_total_output_bytes(4 * 1024 * 1024)
+        })
+        .extract_to(Discard);
     if salvage {
         // Half the inputs stream their larger RAR 5 members, half decode
         // them through scratch files.
         let mut streamed = options(salvage)
-            .with_threads(1)
-            .with_max_total_output_bytes(4 * 1024 * 1024)
-            .with_max_rar50_buffered_member_bytes(4096);
+            .threads(1)
+            .max_total_output_bytes(4 * 1024 * 1024)
+            .max_rar50_buffered_member_bytes(4096);
         if len % 2 == 0 {
-            streamed = streamed.with_rar50_scratch(scratch());
+            streamed = streamed.rar50_scratch(scratch().clone());
         }
-        let _ =
-            archive.extract_with_links(streamed, |_| Ok(Box::new(std::io::sink())), |_, _| Ok(()));
+        let _ = archive.with(|_| streamed).extract_to(Discard);
     }
 }

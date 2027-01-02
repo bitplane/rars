@@ -1,6 +1,8 @@
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
-use rars::rar50::{Archive, ArchiveEntry, Rar50Writer, WriterOptions};
-use rars::{ArchiveReadOptions, ArchiveVersion, Builder, EntrySource, FeatureSet, WriterResources};
+use rars::rar50::{self, ArchiveEntry, Rar50Writer, WriterOptions};
+use rars::{
+    Archive, ArchiveVersion, Builder, EntrySource, FeatureSet, ReadOptions, WriterResources,
+};
 use std::{cell::OnceCell, hint::black_box};
 
 const MEMBER_COUNT: usize = 8;
@@ -69,13 +71,10 @@ fn write_rar50_archive(fixture: &ArchiveFixture) -> Vec<u8> {
         .expect("RAR 5 benchmark archive writing should succeed")
 }
 
-fn extract_rar50_archive(archive: &Archive) {
+fn decode_rar50_archive(archive: &Archive<'_>) {
     archive
-        .extract_to_parallel_buffered(ArchiveReadOptions::new(), |meta| {
-            assert!(!meta.is_directory);
-            Ok(Box::new(std::io::sink()))
-        })
-        .expect("RAR 5 parallel benchmark extraction should succeed");
+        .test()
+        .expect("RAR 5 parallel benchmark decoding should succeed");
 }
 
 fn thread_counts() -> Vec<usize> {
@@ -176,14 +175,13 @@ fn bench_parallel_extraction(c: &mut Criterion) {
                 let archive = archive.get_or_init(|| {
                     let bytes = archive_bytes.get_or_init(|| write_rar50_archive(&fixture));
                     let archive =
-                        Archive::parse_with_options(bytes, rars::ArchiveReadOptions::default())
-                            .expect("benchmark archive should parse");
-                    extract_rar50_archive(&archive);
+                        Archive::open(bytes.clone()).expect("benchmark archive should parse");
+                    decode_rar50_archive(&archive);
                     archive
                 });
                 b.iter(|| {
                     pool.install(|| {
-                        extract_rar50_archive(black_box(archive));
+                        decode_rar50_archive(black_box(archive));
                     });
                 });
             },
@@ -217,9 +215,8 @@ fn bench_parallel_encrypted_open(c: &mut Criterion) {
             builder.to_bytes().unwrap()
         };
         let span = |bytes: &[u8]| {
-            let archive =
-                Archive::parse_with_options(bytes, rars::ArchiveReadOptions::default()).unwrap();
-            let file = archive.files().next().unwrap();
+            let archive = Archive::open(bytes.to_vec()).unwrap();
+            let file = archive.as_rar50().unwrap().files().next().unwrap();
             file.block.offset..file.block.data_range.end
         };
         let first = single(0);
@@ -233,7 +230,7 @@ fn bench_parallel_encrypted_open(c: &mut Criterion) {
         archive_bytes
     };
     let archive_bytes = OnceCell::new();
-    let options = ArchiveReadOptions::with_password(b"password");
+    let options = ReadOptions::new().password(b"password");
 
     let mut group = c.benchmark_group("parallel_rar50_encrypted_open");
     for threads in thread_counts() {
@@ -245,7 +242,10 @@ fn bench_parallel_encrypted_open(c: &mut Criterion) {
                 let archive_bytes = archive_bytes.get_or_init(build);
                 b.iter(|| {
                     pool.install(|| {
-                        black_box(Archive::parse_with_options(archive_bytes, options).unwrap())
+                        black_box(
+                            rar50::Archive::parse_with_options(archive_bytes, options.clone())
+                                .unwrap(),
+                        )
                     })
                 });
             },

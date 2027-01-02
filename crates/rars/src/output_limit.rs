@@ -296,8 +296,10 @@ mod tests {
                 Ok(())
             }
         }
-        let mut budget =
-            OutputBudget::new(ArchiveReadOptions::new().with_max_total_output_bytes(3));
+        let mut budget = OutputBudget::new(ArchiveReadOptions {
+            max_total_output_bytes: Some(3),
+            ..Default::default()
+        });
         budget
             .run(b"member", InterruptedOnce(true), |w| {
                 w.write_all(b"abc").map_err(Error::from)
@@ -343,11 +345,11 @@ mod tests {
     #[test]
     fn cancellation_survives_adapters_without_refunding_or_hiding_quota_refusal() {
         let token = crate::ReadCancellation::new();
-        let mut budget = OutputBudget::new(
-            ArchiveReadOptions::new()
-                .with_cancellation(&token)
-                .with_max_total_output_bytes(4),
-        );
+        let mut budget = OutputBudget::new(ArchiveReadOptions {
+            cancellation: Some(&token),
+            max_total_output_bytes: Some(4),
+            ..Default::default()
+        });
         let err = budget
             .run(b"member", io::sink(), |w| {
                 w.write_all(b"ab")?;
@@ -361,11 +363,11 @@ mod tests {
         assert_eq!(budget.used, 2);
 
         let token = crate::ReadCancellation::new();
-        let mut budget = OutputBudget::new(
-            ArchiveReadOptions::new()
-                .with_cancellation(&token)
-                .with_max_total_output_bytes(0),
-        );
+        let mut budget = OutputBudget::new(ArchiveReadOptions {
+            cancellation: Some(&token),
+            max_total_output_bytes: Some(0),
+            ..Default::default()
+        });
         let err = budget
             .run(b"member", io::sink(), |w| {
                 assert!(w.write_all(b"a").is_err());
@@ -388,8 +390,10 @@ mod tests {
                 Ok(())
             }
         }
-        let mut budget =
-            OutputBudget::new(ArchiveReadOptions::new().with_max_total_output_bytes(6));
+        let mut budget = OutputBudget::new(ArchiveReadOptions {
+            max_total_output_bytes: Some(6),
+            ..Default::default()
+        });
         budget.check(6, b"first").unwrap();
         // Admission is not a charge, and short writes do not count offered bytes twice.
         assert_eq!(budget.used, 0);
@@ -437,8 +441,10 @@ mod tests {
 
     #[test]
     fn total_admission_and_runtime_use_overflow_safe_arithmetic() {
-        let mut budget =
-            OutputBudget::new(ArchiveReadOptions::new().with_max_total_output_bytes(u64::MAX));
+        let mut budget = OutputBudget::new(ArchiveReadOptions {
+            max_total_output_bytes: Some(u64::MAX),
+            ..Default::default()
+        });
         budget.used = u64::MAX - 1;
         budget.check(1, b"member").unwrap();
         let err = budget.check(2, b"member").unwrap_err();
@@ -471,11 +477,11 @@ mod tests {
     #[test]
     fn member_precedence_and_total_only_refusal() {
         for (member, expected_member) in [(2, true), (3, false)] {
-            let mut budget = OutputBudget::new(
-                ArchiveReadOptions::new()
-                    .with_max_member_output_bytes(member)
-                    .with_max_total_output_bytes(2),
-            );
+            let mut budget = OutputBudget::new(ArchiveReadOptions {
+                max_member_output_bytes: Some(member),
+                max_total_output_bytes: Some(2),
+                ..Default::default()
+            });
             for err in [
                 budget.check(3, b"member").unwrap_err(),
                 budget
@@ -503,8 +509,10 @@ mod tests {
 
     #[test]
     fn total_guard_keeps_real_sink_errors_and_empty_output() {
-        let mut budget =
-            OutputBudget::new(ArchiveReadOptions::new().with_max_total_output_bytes(3));
+        let mut budget = OutputBudget::new(ArchiveReadOptions {
+            max_total_output_bytes: Some(3),
+            ..Default::default()
+        });
         let mut empty = [].as_mut_slice();
         let err = budget
             .run(b"member", &mut empty, |w| {
@@ -514,7 +522,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err.root_cause(), Error::Io(e) if e.kind == io::ErrorKind::WriteZero));
         assert_eq!(budget.used, 0);
-        let mut zero = OutputBudget::new(ArchiveReadOptions::new().with_max_total_output_bytes(0));
+        let mut zero = OutputBudget::new(ArchiveReadOptions {
+            max_total_output_bytes: Some(0),
+            ..Default::default()
+        });
         zero.run(b"empty", io::sink(), |w| {
             assert_eq!(w.write(b"")?, 0);
             Ok(())
@@ -582,12 +593,12 @@ mod tests {
 
     #[test]
     fn discarded_output_charges_the_skip_budget_cumulatively_and_not_the_ceilings() {
-        let mut budget = OutputBudget::new(
-            ArchiveReadOptions::new()
-                .with_max_member_output_bytes(2)
-                .with_max_total_output_bytes(2)
-                .with_solid_skip_budget(7),
-        );
+        let mut budget = OutputBudget::new(ArchiveReadOptions {
+            max_member_output_bytes: Some(2),
+            max_total_output_bytes: Some(2),
+            solid_skip_budget: Some(7),
+            ..Default::default()
+        });
         budget.set_discarding(true);
         budget.check(4, b"one").unwrap();
         budget

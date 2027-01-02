@@ -102,12 +102,14 @@ fn checksum_failure_keeps_verified_members_and_existing_files() {
 fn later_integrity_failure_keeps_verified_redirection_over_empty_directory() {
     let root = scratch::case("extraction-redirection-directory-checksum");
     let archive_path = root.join("archive.rar");
-    let fixture = rars::ArchiveReader::read_owned(
+    let fixture = rars::Archive::open(
         include_bytes!("../../rars/tests/fixtures/rar50/wild/hardlink.rar").to_vec(),
     )
     .unwrap();
     let hardlink = fixture
         .members()
+        .unwrap()
+        .iter()
         .find(|member| member.meta.name == b"hardlink.txt")
         .unwrap();
     assert!(hardlink.supported_redirection().is_some());
@@ -116,14 +118,13 @@ fn later_integrity_failure_keeps_verified_redirection_over_empty_directory() {
     builder
         .add_bytes(b"file.txt".to_vec(), b"test\n".to_vec(), None, None)
         .unwrap();
-    builder.add_archive_redirection(&hardlink).unwrap();
+    builder.add_archive_redirection(hardlink).unwrap();
     builder
         .add_bytes(b"later.txt".to_vec(), payload.to_vec(), None, None)
         .unwrap();
     let mut bytes = builder.to_bytes().unwrap();
     let parsed =
-        rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
-            .unwrap();
+        rars::rar50::Archive::parse_with_options(&bytes, rars::ReadOptions::new()).unwrap();
     assert_eq!(
         parsed
             .files()
@@ -431,8 +432,7 @@ fn a_failing_member_among_concurrent_large_members_is_never_published() {
     let archive = root.join("archive.rar");
     let (mut bytes, sources) = large_members();
     let parsed =
-        rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
-            .unwrap();
+        rars::rar50::Archive::parse_with_options(&bytes, rars::ReadOptions::new()).unwrap();
     let failing = parsed
         .files()
         .find(|file| file.name == b"dir1/member4.bin")

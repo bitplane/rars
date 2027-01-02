@@ -9,7 +9,7 @@ use crate::codec::workspace::Buffer;
 use crate::codec::workspace::{Allowance, Boxed};
 use crate::codec::HeldBack;
 use crate::extraction_links::{check_legacy_size, Links};
-use crate::volume_extract::{LazyChain, VolumeFeed};
+use crate::volume_extract::LazyChain;
 use std::io::{Read, Write};
 
 enum CodecState {
@@ -511,21 +511,6 @@ impl FileHeader {
     }
 }
 
-/// Streams a multivolume archive set to caller-provided writers. Unix
-/// symbolic links are left out, as with [`Archive::extract_to`].
-pub fn extract_volumes_to<F>(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
-    let mut volumes = volumes.iter().cloned().map(Ok);
-    let mut feed = VolumeFeed::complete(&mut volumes, options);
-    crate::volume_extract::extract(&mut feed, options, &mut open, Links::Skip, None)
-}
-
 #[cfg(feature = "encryption")]
 pub(super) enum SplitCipher {
     Rar15(Rar15Cipher),
@@ -656,6 +641,14 @@ impl<R: Read> DecryptingReader<R> {
         )
     }
 }
+#[cfg(all(
+    test,
+    feature = "write",
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[path = "parallel_retention_tests.rs"]
+mod parallel_retention_tests;
 #[cfg(all(test, feature = "write"))]
 mod tests {
 
@@ -1294,6 +1287,33 @@ mod tests {
         assert_eq!(out, plain);
     }
 
+    fn extract_serially(
+        archive: &Archive,
+        options: crate::ArchiveReadOptions<'_>,
+        mut open: impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    ) -> Result<()> {
+        member_batches::Sequential::sequential(archive, options, &mut open, Links::Skip, None, None)
+            .map(|_| ())
+    }
+
+    fn extract_parallel(
+        archive: &Archive,
+        options: crate::ArchiveReadOptions<'_>,
+        mut open: impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    ) -> Result<()> {
+        member_batches::parallel(archive, options, &mut open, Links::Skip, false, None)
+    }
+
+    fn extract_volumes(
+        volumes: &[Archive],
+        options: crate::ArchiveReadOptions<'_>,
+        mut open: impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    ) -> Result<()> {
+        let mut volumes = volumes.iter().cloned().map(Ok);
+        let mut feed = crate::volume_extract::VolumeFeed::complete(&mut volumes, options);
+        crate::volume_extract::extract(&mut feed, options, &mut open, Links::Skip, None)
+    }
+
     fn never_open(_meta: &ExtractedEntryMeta) -> Result<Box<dyn Write>> {
         panic!("open should not be invoked for this test");
     }
@@ -1302,7 +1322,7 @@ mod tests {
     fn extract_volumes_to_rejects_split_state_violations() {
         let empty: Vec<Archive> = Vec::new();
         assert!(matches!(
-            extract_volumes_to(&empty, crate::ArchiveReadOptions::default(), never_open),
+            extract_volumes(&empty, crate::ArchiveReadOptions::default(), never_open),
             Err(Error::InvalidHeader(_))
         ));
 
@@ -1311,7 +1331,7 @@ mod tests {
             FHD_SPLIT_BEFORE,
         ))])];
         assert!(matches!(
-            extract_volumes_to(
+            extract_volumes(
                 &only_continuation,
                 crate::ArchiveReadOptions::default(),
                 never_open,
@@ -1324,7 +1344,7 @@ mod tests {
             Block::File(file(b"unrelated", 0)),
         ])];
         assert!(matches!(
-            extract_volumes_to(
+            extract_volumes(
                 &interrupted,
                 crate::ArchiveReadOptions::default(),
                 never_open,
@@ -1337,11 +1357,10 @@ mod tests {
             // The second is wrong.
             first.file_crc = crc;
             let incomplete = vec![archive_with(vec![Block::File(first)])];
-            let error =
-                extract_volumes_to(&incomplete, crate::ArchiveReadOptions::default(), |_| {
-                    Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-                })
-                .unwrap_err();
+            let error = extract_volumes(&incomplete, crate::ArchiveReadOptions::default(), |_| {
+                Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+            })
+            .unwrap_err();
             assert_eq!(error.root_cause(), &Error::MissingVolume);
         }
     }
@@ -1624,20 +1643,17 @@ mod tests {
         let directory = file(b"dir", FHD_DIRECTORY_MASK);
         let archive = archive_with(vec![Block::File(directory.clone())]);
         let capture = Capture::default();
-        archive
-            .extract_to_parallel_buffered(crate::ArchiveReadOptions::new(), capture.opener())
-            .unwrap();
+        extract_parallel(&archive, crate::ArchiveReadOptions::new(), capture.opener()).unwrap();
         assert!(capture.opened.borrow()[0].is_directory);
         let mut bytes = vec![];
         directory.write_to(&archive, None, &mut bytes).unwrap();
         assert!(bytes.is_empty());
         for flag in [FHD_SPLIT_BEFORE, FHD_SPLIT_AFTER] {
             let archive = archive_with(vec![Block::File(file(b"split", flag))]);
-            let error = archive
-                .extract_to_parallel_buffered(crate::ArchiveReadOptions::new(), |_| {
-                    panic!("split cannot open output")
-                })
-                .unwrap_err();
+            let error = extract_parallel(&archive, crate::ArchiveReadOptions::new(), |_| {
+                panic!("split cannot open output")
+            })
+            .unwrap_err();
             assert!(matches!(
                 error.root_cause(),
                 Error::InvalidHeader("RAR 1.5 split entry requires multivolume extraction")
@@ -1651,7 +1667,7 @@ mod tests {
         let volumes = vec![archive_with(vec![Block::File(dir)])];
 
         let capture = Capture::default();
-        extract_volumes_to(
+        extract_volumes(
             &volumes,
             crate::ArchiveReadOptions::default(),
             capture.opener(),
@@ -1681,7 +1697,7 @@ mod tests {
         )];
 
         let capture = Capture::default();
-        extract_volumes_to(
+        extract_volumes(
             &volumes,
             crate::ArchiveReadOptions::default(),
             capture.opener(),
@@ -1711,7 +1727,7 @@ mod tests {
         )];
 
         let capture = Capture::default();
-        let err = extract_volumes_to(
+        let err = extract_volumes(
             &volumes,
             crate::ArchiveReadOptions::default(),
             capture.opener(),
@@ -1748,7 +1764,7 @@ mod tests {
         ];
 
         let capture = Capture::default();
-        extract_volumes_to(
+        extract_volumes(
             &volumes,
             crate::ArchiveReadOptions::default(),
             capture.opener(),
@@ -1788,7 +1804,7 @@ mod tests {
         ];
 
         let capture = Capture::default();
-        let err = extract_volumes_to(
+        let err = extract_volumes(
             &volumes,
             crate::ArchiveReadOptions::default(),
             capture.opener(),
@@ -1830,7 +1846,7 @@ mod tests {
             archive_with_source(vec![Block::File(first)], payload[..split].to_vec()),
             second_volume,
         ];
-        let err = extract_volumes_to(&volumes, crate::ArchiveReadOptions::default(), |_| {
+        let err = extract_volumes(&volumes, crate::ArchiveReadOptions::default(), |_| {
             Ok(Box::new(std::io::sink()))
         })
         .unwrap_err();
@@ -1922,9 +1938,9 @@ mod tests {
             for parallel in [false, true] {
                 let open = |_: &ExtractedEntryMeta| Ok(Box::new(std::io::sink()) as Box<dyn Write>);
                 let result = if parallel {
-                    archive.extract_to_parallel_buffered(crate::ArchiveReadOptions::default(), open)
+                    extract_parallel(&archive, crate::ArchiveReadOptions::default(), open)
                 } else {
-                    archive.extract_to(crate::ArchiveReadOptions::default(), open)
+                    extract_serially(&archive, crate::ArchiveReadOptions::default(), open)
                 };
                 let error = result.expect_err("stored member size mismatch must fail");
                 assert!(matches!(error.root_cause(), Error::InvalidHeader(_)));
@@ -1992,7 +2008,7 @@ mod tests {
         let mut volume2 = archive;
         volume2.blocks = vec![Block::File(last_part)];
         let capture = Capture::default();
-        extract_volumes_to(
+        extract_volumes(
             &[volume1, volume2],
             crate::ArchiveReadOptions::default(),
             capture.opener(),
@@ -2025,9 +2041,9 @@ mod tests {
             archive_with_source(vec![Block::File(last)], encrypted[split..].to_vec()),
         ];
         let capture = Capture::default();
-        extract_volumes_to(
+        extract_volumes(
             &volumes,
-            crate::ArchiveReadOptions::with_password(b"pw"),
+            crate::ArchiveReadOptions::with_optional_password(Some(b"pw")),
             capture.opener(),
         )
         .unwrap();
@@ -2069,9 +2085,9 @@ mod tests {
         ];
 
         let capture = Capture::default();
-        extract_volumes_to(
+        extract_volumes(
             &volumes,
-            crate::ArchiveReadOptions::with_password(b"pw"),
+            crate::ArchiveReadOptions::with_optional_password(Some(b"pw")),
             capture.opener(),
         )
         .unwrap();
@@ -2094,9 +2110,9 @@ mod tests {
             archive_with_source(vec![Block::File(last)], vec![0; 16]),
         ];
         let capture = Capture::default();
-        let error = extract_volumes_to(
+        let error = extract_volumes(
             &volumes,
-            crate::ArchiveReadOptions::with_password(b"pw"),
+            crate::ArchiveReadOptions::with_optional_password(Some(b"pw")),
             capture.opener(),
         )
         .unwrap_err();
@@ -2136,9 +2152,9 @@ mod tests {
         ];
 
         let capture = Capture::default();
-        let err = extract_volumes_to(
+        let err = extract_volumes(
             &volumes,
-            crate::ArchiveReadOptions::with_password(b"pw"),
+            crate::ArchiveReadOptions::with_optional_password(Some(b"pw")),
             capture.opener(),
         )
         .unwrap_err();

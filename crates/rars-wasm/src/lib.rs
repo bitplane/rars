@@ -6,7 +6,7 @@
 //! exposed from the npm package.
 
 use rars_rs::filename::LegacyNameEncoding;
-use rars_rs::{Archive, ArchiveMember, ArchiveVersion, Builder, ReadOptions, VolumeStart};
+use rars_rs::{Archive, ArchiveMember, ArchiveVersion, Builder, Input, ReadOptions, VolumeStart};
 use std::path::PathBuf;
 use wasm_bindgen::prelude::*;
 
@@ -47,15 +47,14 @@ pub fn check_password(
 ) -> Result<JsValue, JsValue> {
     use rars_rs::password_check::{PasswordProbe, PasswordVerdict};
     let options = read_options(None, &settings)?;
-    let options = options.as_read();
-    let probe = PasswordProbe::read_owned(data, options, allow_truncated).map_err(js_error)?;
+    let probe = PasswordProbe::read_owned(data, &options, allow_truncated).map_err(js_error)?;
     let result = js_sys::Object::new();
     let undetermined = js_sys::Array::new();
     let mut winner = None;
     if probe.needs_password() {
         for (index, candidate) in candidates.iter().enumerate() {
             let password = password_bytes(Some(candidate.unchecked_into()))?.unwrap_or_default();
-            match probe.check(&password, options).map_err(js_error)? {
+            match probe.check(&password, &options).map_err(js_error)? {
                 PasswordVerdict::Correct => {
                     set_error_field(&result, "correct", &(index as f64).into());
                     winner = Some(password);
@@ -72,9 +71,9 @@ pub fn check_password(
     set_error_field(&result, "needsPassword", &probe.needs_password().into());
     let opens = match winner {
         Some(password) if probe.headers_encrypted() => {
-            probe.open(&password, options).map_err(js_error)?.is_some()
+            probe.open(&password, &options).map_err(js_error)?.is_some()
         }
-        _ => probe.into_archive().is_some(),
+        _ => probe.into_input().is_some(),
     };
     set_error_field(&result, "opens", &opens.into());
     Ok(result.into())
@@ -910,7 +909,7 @@ impl RarFile {
     #[wasm_bindgen(js_name = firstVolumeName)]
     pub fn first_volume_name(&self, name: &str, files: Vec<String>) -> Option<String> {
         let files: Vec<_> = files.into_iter().map(Into::into).collect();
-        self.first()
+        self.archive
             .first_volume_among(std::path::Path::new(name), &files)
             .map(|first| first.to_string_lossy().into_owned())
     }
@@ -920,40 +919,40 @@ impl RarFile {
     #[wasm_bindgen(js_name = volumeName)]
     pub fn volume_name(&self, index: usize) -> Option<String> {
         let name = self.opening.file_name.as_deref()?;
-        let name = self.first().volume_path_from(name, index)?;
+        let name = self.archive.volume_path_from(name, index)?;
         Some(name.to_string_lossy().into_owned())
     }
 
     /// Whether the (first) archive opened is one volume of a set.
     #[wasm_bindgen(getter, js_name = isVolume)]
     pub fn is_volume(&self) -> bool {
-        self.first().is_volume()
+        self.archive.is_volume()
     }
 
     /// The (first) archive's place in its set, counting the first as 0; undefined when
     /// its headers don't record it.
     #[wasm_bindgen(getter, js_name = volumeIndex)]
     pub fn volume_index(&self) -> Option<f64> {
-        self.first().volume_index().map(|index| index as f64)
+        self.archive.volume_index().map(|index| index as f64)
     }
 
     /// Whether the (first) archive starts its set; undefined when its headers can't tell.
     #[wasm_bindgen(getter, js_name = isFirstVolume)]
     pub fn is_first_volume(&self) -> Option<bool> {
-        self.first().is_first_volume()
+        self.archive.is_first_volume()
     }
 
     /// Whether the (first) archive is a later volume of its set, by its headers or, where they
     /// don't say, its file name.
     #[wasm_bindgen(getter, js_name = startsLate)]
     pub fn starts_late(&self) -> bool {
-        self.first().starts_late(self.opening.file_name.as_deref())
+        self.archive.starts_late()
     }
 
     /// How the set names its volume files: "part" or "old".
     #[wasm_bindgen(getter, js_name = volumeNaming)]
     pub fn volume_naming(&self) -> String {
-        match self.first().volume_naming() {
+        match self.archive.volume_naming() {
             rars_rs::volume_name::VolumeNaming::Part => "part",
             rars_rs::volume_name::VolumeNaming::Old => "old",
         }
@@ -964,7 +963,7 @@ impl RarFile {
     /// archive and zero otherwise.
     #[wasm_bindgen(getter, js_name = sfxOffset)]
     pub fn sfx_offset(&self) -> f64 {
-        self.first().sfx_offset() as f64
+        self.archive.sfx_offset() as f64
     }
 
     /// Which family of the format this archive belongs to: `rar13`,
@@ -1012,10 +1011,6 @@ impl RarFile {
             encoding,
             opening,
         })
-    }
-
-    fn first(&self) -> &rars_rs::ParsedFile {
-        self.archive.start_volume()
     }
 
     fn index_of(&self, name: &str) -> Option<usize> {
@@ -1152,14 +1147,10 @@ impl rars_rs::old_volumes::SetFolder for JsFolder {
         rars_rs::volume_name::find_set_among(volume, files, self.identity(volume).is_some())
     }
 
-    fn read(
-        &self,
-        path: &std::path::Path,
-        options: rars_rs::ArchiveReadOptions<'_>,
-    ) -> Option<rars_rs::ParsedFile> {
+    fn open(&self, path: &std::path::Path) -> Option<Input> {
         let bytes = Self::call(&self.read, path).ok()?;
-        let bytes = bytes.dyn_into::<js_sys::Uint8Array>().ok()?.to_vec();
-        rars_rs::ArchiveReader::read_owned_with_options(bytes, options).ok()
+        let bytes = bytes.dyn_into::<js_sys::Uint8Array>().ok()?;
+        Some(bytes.to_vec().into())
     }
 }
 

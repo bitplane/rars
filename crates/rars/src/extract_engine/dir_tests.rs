@@ -798,7 +798,7 @@ fn publishing_leaves_the_calling_thread_only_where_members_open_one_at_a_time() 
                     .add_bytes(format!("f{n}").into_bytes(), vec![b'x'; 64], None, None)
                     .unwrap();
             }
-            crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+            crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap()
         };
         let cases = [
             ("non-solid", false, None, false),
@@ -813,9 +813,12 @@ fn publishing_leaves_the_calling_thread_only_where_members_open_one_at_a_time() 
                 None,
                 mode(OverwritePolicy::Always),
             ));
-            let mut read = crate::ArchiveReadOptions::new().with_threads(8);
+            let mut read = crate::ArchiveReadOptions {
+                threads: Some(8),
+                ..Default::default()
+            };
             if let Some(limit) = workspace {
-                read = read.with_max_reader_workspace_bytes(limit);
+                read.max_reader_workspace_bytes = Some(limit);
             }
             extract_archive(&archive(solid), read, None, &outputs).unwrap();
             let outputs = outputs.into_inner().unwrap();

@@ -1,15 +1,18 @@
 #![cfg(feature = "write")]
 
 use crate::data;
+use crate::reading;
+use crate::stdin_volume_sets::remove_rar5_crc;
 use data::xorshift;
 
 use rars::{
-    rar13, rar15_40, rar50, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
-    ErrorKind, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, ParsedFile,
-    ReadCancellation, Result,
+    Archive, ArchiveMember, ArchiveVersion, Builder, Error, ErrorKind, ExtractedEntryMeta,
+    ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, Input, MemberSink,
+    ReadCancellation, ReadOptions, Result,
 };
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const VERSIONS: [ArchiveVersion; 5] = [
@@ -146,196 +149,79 @@ fn fixture(version: ArchiveVersion, store: bool, solid: bool) -> Vec<u8> {
 #[derive(Clone, Copy, Debug)]
 enum Api {
     Extract,
-    Options,
-    Parallel,
-    ParallelOptions,
     Control,
-    ControlAndErrors,
+    ErrorHandler,
     WithLinks,
+    Finished,
     Arriving,
-    Volumes,
-    VolumeOptions,
-    VolumeLinks,
-    Family,
-    FamilyOptions,
-    FamilyParallel,
-    FamilyRedirections,
-    Rar50Settled,
-    FamilyVolumes,
-    FamilyVolumeOptions,
 }
 
-const SINGLE_APIS: [Api; 18] = [
+const APIS: [Api; 6] = [
     Api::Extract,
-    Api::Options,
-    Api::Parallel,
-    Api::ParallelOptions,
     Api::Control,
-    Api::ControlAndErrors,
+    Api::ErrorHandler,
     Api::WithLinks,
+    Api::Finished,
     Api::Arriving,
-    Api::Volumes,
-    Api::VolumeOptions,
-    Api::VolumeLinks,
-    Api::Family,
-    Api::FamilyOptions,
-    Api::FamilyParallel,
-    Api::FamilyRedirections,
-    Api::Rar50Settled,
-    Api::FamilyVolumes,
-    Api::FamilyVolumeOptions,
-];
-
-const VOLUME_APIS: [Api; 6] = [
-    Api::Arriving,
-    Api::Volumes,
-    Api::VolumeOptions,
-    Api::VolumeLinks,
-    Api::FamilyVolumes,
-    Api::FamilyVolumeOptions,
 ];
 
 impl Api {
-    fn extract(self, volumes: &[ParsedFile], recordings: &mut Recordings) -> Result<()> {
-        let first = &volumes[0];
-        let options = ArchiveReadOptions::new();
-        if matches!(self, Self::Control | Self::ControlAndErrors) {
-            let decide = |member: &rars::ArchiveMember| {
+    fn extract(self, volumes: &[Vec<u8>], recordings: &mut Recordings) -> Result<()> {
+        let archive = Archive::open(volumes)?;
+        let open = |meta: &ExtractedEntryMeta| recordings.open(&meta.name);
+        match self {
+            Self::Extract => archive.extract_to(reading::writers(open)),
+            Self::Control => archive.extract_to(|member: &ArchiveMember| {
                 if member.meta.is_directory {
                     return Ok(ExtractionDecision::Skip);
                 }
                 Ok(ExtractionDecision::Extract(
                     recordings.open(&member.meta.name)?,
                 ))
-            };
-            return if matches!(self, Self::Control) {
-                first.extract_with_control(options, decide).map(|_| ())
-            } else {
-                first
-                    .extract_with_control_and_errors(options, decide, |_, e| panic!("{e}"))
-                    .map(|_| ())
-            };
-        }
-        let open = |meta: &rars::ExtractedEntryMeta| recordings.open(&meta.name);
-        match self {
-            Self::Extract => first.extract_to(None, open),
-            Self::Options => first.extract_to_with_options(options, open),
-            Self::Parallel => first.extract_to_parallel_buffered(None, open),
-            Self::ParallelOptions => first.extract_to_parallel_buffered_with_options(options, open),
-            Self::Control | Self::ControlAndErrors => unreachable!(),
-            Self::WithLinks => first.extract_with_links(options, open, |_, _| panic!("link")),
+            }),
+            Self::ErrorHandler => archive
+                .with(|options| options.on_member_error(&|_, error| panic!("{error}")))
+                .extract_to(reading::writers(open)),
+            Self::WithLinks => {
+                archive.extract_to(reading::with_links(open, |_, _| panic!("a link")))
+            }
+            Self::Finished => {
+                let mut finished = 0;
+                let outcome = archive
+                    .with(|options| options.threads(2))
+                    .extract_to(Finished(recordings, &mut finished));
+                assert_eq!(finished, recordings.0.len());
+                outcome
+            }
             Self::Arriving => {
-                first.extract_with_volumes(volumes[1..].iter().cloned().map(Ok), options, open)
+                let later: Vec<_> = volumes[1..].iter().cloned().map(Input::from).collect();
+                Archive::open(volumes[0].clone())?
+                    .arriving(later.into_iter().map(Ok))
+                    .extract_to(reading::writers(open))
             }
-            Self::Volumes => rars::extract_volumes_to(volumes, None, open),
-            Self::VolumeOptions => rars::extract_volumes_to_with_options(volumes, options, open),
-            Self::VolumeLinks => {
-                rars::extract_volumes_with_links(volumes, options, open, |_, _| panic!("link"))
-            }
-            _ => self.extract_family(volumes, options, recordings),
         }
-    }
-
-    fn extract_family(
-        self,
-        volumes: &[ParsedFile],
-        options: ArchiveReadOptions<'_>,
-        recordings: &mut Recordings,
-    ) -> Result<()> {
-        match &volumes[0] {
-            ParsedFile::Rar13(first) => {
-                let open = |meta: &rar13::ExtractedEntryMeta| recordings.open(&meta.name);
-                match self {
-                    Self::Family => first.extract_to(None, open),
-                    Self::FamilyOptions => first.extract_to_with_options(options, open),
-                    Self::FamilyVolumes | Self::FamilyVolumeOptions => {
-                        let volumes = family_volumes(volumes, |archive| match archive {
-                            ParsedFile::Rar13(inner) => inner,
-                            _ => unreachable!(),
-                        });
-                        if matches!(self, Self::FamilyVolumes) {
-                            rar13::extract_volumes_to(&volumes, None, open)
-                        } else {
-                            rar13::extract_volumes_to_with_options(&volumes, options, open)
-                        }
-                    }
-                    _ => Ok(()),
-                }
-            }
-            ParsedFile::Rar15To40(first) => {
-                let open = |meta: &rar15_40::ExtractedEntryMeta| recordings.open(&meta.name);
-                match self {
-                    Self::Family => first.extract_to(options, open),
-                    Self::FamilyParallel => first.extract_to_parallel_buffered(options, open),
-                    Self::FamilyVolumes => {
-                        let volumes = family_volumes(volumes, |archive| match archive {
-                            ParsedFile::Rar15To40(inner) => inner,
-                            _ => unreachable!(),
-                        });
-                        rar15_40::extract_volumes_to(&volumes, options, open)
-                    }
-                    _ => Ok(()),
-                }
-            }
-            ParsedFile::Rar50Plus(first) => {
-                let open = |meta: &rar50::ExtractedEntryMeta| recordings.open(&meta.name);
-                match self {
-                    Self::Family => first.extract_to(options, open),
-                    Self::FamilyParallel => first.extract_to_parallel_buffered(options, open),
-                    Self::FamilyRedirections => {
-                        first.extract_to_with_redirections(options, open, |_, _| panic!("link"))
-                    }
-                    Self::Rar50Settled => rars::output_links::extract_rar50_settled_with_links(
-                        first,
-                        options.with_threads(2),
-                        |meta| Ok(Box::new(recordings.writer(&meta.name))),
-                        |_, _| panic!("link"),
-                        |_, verified| {
-                            assert!(verified);
-                            Ok(())
-                        },
-                    ),
-                    Self::FamilyVolumes | Self::FamilyVolumeOptions => {
-                        let volumes = family_volumes(volumes, |archive| match archive {
-                            ParsedFile::Rar50Plus(inner) => inner,
-                            _ => unreachable!(),
-                        });
-                        if matches!(self, Self::FamilyVolumes) {
-                            rar50::extract_volumes_to(&volumes, options, open)
-                        } else {
-                            rar50::extract_volumes_to_with_redirections(
-                                &volumes,
-                                options,
-                                open,
-                                |_, _| panic!("link"),
-                            )
-                        }
-                    }
-                    _ => Ok(()),
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn applies(self, version: ArchiveVersion) -> bool {
-        match self {
-            Self::FamilyOptions => version == ArchiveVersion::Rar13,
-            Self::FamilyParallel => version != ArchiveVersion::Rar13,
-            Self::FamilyRedirections | Self::Rar50Settled => version == ArchiveVersion::Rar50,
-            Self::FamilyVolumeOptions => {
-                matches!(version, ArchiveVersion::Rar13 | ArchiveVersion::Rar50)
-            }
-            _ => true,
-        }
+        .map(|outcome| assert_eq!(outcome, ExtractionOutcome::Complete))
     }
 }
 
-fn family_volumes<T: Clone>(volumes: &[ParsedFile], family: impl Fn(&ParsedFile) -> &T) -> Vec<T> {
-    volumes
-        .iter()
-        .map(|archive| family(archive).clone())
-        .collect()
+struct Finished<'r>(&'r mut Recordings, &'r mut usize);
+
+impl MemberSink for Finished<'_> {
+    fn member(&mut self, member: &ArchiveMember) -> Result<ExtractionDecision> {
+        let writer = self.0.writer(&member.meta.name);
+        Ok(ExtractionDecision::Extract(Box::new(writer)))
+    }
+
+    fn link(&mut self, _: &ArchiveMember, _: rars::ExtractedLink<'_>) -> Result<()> {
+        panic!("a link")
+    }
+
+    fn finished(&mut self, member: &ArchiveMember) -> Result<()> {
+        let size = member.meta.unpacked_size as usize;
+        self.0.assert_flushed(&member.meta.name, size, "finished");
+        *self.1 += 1;
+        Ok(())
+    }
 }
 
 #[test]
@@ -345,19 +231,19 @@ fn every_extractor_flushes_each_file_once_after_all_writes() {
             if version == ArchiveVersion::Rar13 && store && solid {
                 continue;
             }
-            let archive = ArchiveReader::read_owned(fixture(version, store, solid)).unwrap();
-            let volumes = std::slice::from_ref(&archive);
-            let members: Vec<_> = archive.members().collect();
+            let volumes = [fixture(version, store, solid)];
+            let archive = Archive::open(&volumes[..]).unwrap();
+            let members = archive.members().unwrap();
             assert_eq!(members.len(), 2);
-            for member in &members {
+            for member in members {
                 assert_eq!(member.meta.is_stored, store, "{version:?} {store} {solid}");
             }
-            for api in SINGLE_APIS.into_iter().filter(|api| api.applies(version)) {
+            for api in APIS {
                 let case = (version, store, solid, api);
                 let mut recordings = Recordings::default();
-                api.extract(volumes, &mut recordings)
+                api.extract(&volumes, &mut recordings)
                     .unwrap_or_else(|e| panic!("{case:?}: {e}"));
-                for member in &members {
+                for member in members {
                     recordings.assert_flushed(
                         &member.meta.name,
                         member.meta.unpacked_size as usize,
@@ -372,76 +258,61 @@ fn every_extractor_flushes_each_file_once_after_all_writes() {
 #[test]
 fn read_options_keep_one_flush_after_all_writes() {
     let variants = [
-        ("one thread", ArchiveReadOptions::new().with_threads(1)),
-        ("two threads", ArchiveReadOptions::new().with_threads(2)),
-        ("four threads", ArchiveReadOptions::new().with_threads(4)),
+        ("one thread", ReadOptions::new().threads(1)),
+        ("two threads", ReadOptions::new().threads(2)),
+        ("four threads", ReadOptions::new().threads(4)),
         (
             "streamed",
-            ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
+            ReadOptions::new().max_rar50_buffered_member_bytes(0),
         ),
         (
             "workspace limit",
-            ArchiveReadOptions::new().with_max_reader_workspace_bytes(64 << 20),
+            ReadOptions::new().max_reader_workspace_bytes(64 << 20),
         ),
         (
             "member limit",
-            ArchiveReadOptions::new().with_max_member_output_bytes(1 << 20),
+            ReadOptions::new().max_member_output_bytes(1 << 20),
         ),
         (
             "total limit",
-            ArchiveReadOptions::new().with_max_total_output_bytes(1 << 20),
+            ReadOptions::new().max_total_output_bytes(1 << 20),
         ),
     ];
     for version in VERSIONS {
         for (store, solid) in [(true, false), (false, false), (false, true)] {
-            let archive = ArchiveReader::read_owned(fixture(version, store, solid)).unwrap();
-            for (label, options) in variants {
-                for parallel in [false, true] {
-                    let case = (version, store, solid, label, parallel);
-                    let mut recordings = Recordings::default();
-                    let open = |meta: &rars::ExtractedEntryMeta| recordings.open(&meta.name);
-                    if parallel {
-                        archive.extract_to_parallel_buffered_with_options(options, open)
-                    } else {
-                        archive.extract_to_with_options(options, open)
-                    }
+            let archive = Archive::open(fixture(version, store, solid)).unwrap();
+            for (label, options) in &variants {
+                let case = (version, store, solid, label);
+                let mut recordings = Recordings::default();
+                archive
+                    .with(|_| options.clone())
+                    .extract_to(reading::writers(|meta| recordings.open(&meta.name)))
                     .unwrap_or_else(|e| panic!("{case:?}: {e}"));
-                    for member in archive.members() {
-                        recordings.assert_flushed(
-                            &member.meta.name,
-                            member.meta.unpacked_size as usize,
-                            case,
-                        );
-                    }
+                for member in archive.members().unwrap() {
+                    recordings.assert_flushed(
+                        &member.meta.name,
+                        member.meta.unpacked_size as usize,
+                        case,
+                    );
                 }
             }
         }
     }
 }
 
-fn split_set(version: ArchiveVersion, store: bool) -> (Vec<ParsedFile>, usize) {
+fn split_set(version: ArchiveVersion, store: bool) -> (Vec<Vec<u8>>, usize) {
     let data = xorshift(30_000, 365);
     let len = data.len();
     let mut builder = builder(version, store, false).volume_size(Some(4096));
     add(&mut builder, FIRST, data);
-    let volumes: Vec<_> = builder
-        .build_volumes(None)
-        .unwrap()
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect();
+    let volumes = builder.build_volumes(None).unwrap();
     assert!(volumes.len() > 2);
-    assert!(volumes[0].members().next().unwrap().meta.is_split_after);
-    assert!(
-        volumes
-            .last()
-            .unwrap()
-            .members()
-            .next()
-            .unwrap()
-            .meta
-            .is_split_before
-    );
+    let member = |volume: &Vec<u8>| {
+        let archive = Archive::open(volume.clone()).unwrap();
+        archive.members().unwrap()[0].clone()
+    };
+    assert!(member(&volumes[0]).meta.is_split_after);
+    assert!(member(volumes.last().unwrap()).meta.is_split_before);
     (volumes, len)
 }
 
@@ -450,32 +321,32 @@ fn split_members_flush_only_after_the_last_fragment() {
     for version in VERSIONS {
         for store in [true, false] {
             let (volumes, len) = split_set(version, store);
-            for api in VOLUME_APIS.into_iter().filter(|api| api.applies(version)) {
+            for api in APIS {
                 let case = (version, store, api);
                 let mut recordings = Recordings::default();
                 api.extract(&volumes, &mut recordings)
                     .unwrap_or_else(|e| panic!("{case:?}: {e}"));
                 recordings.assert_flushed(FIRST, len, case);
             }
-            let calls = std::sync::atomic::AtomicUsize::new(0);
-            let handler = |member: &rars::ArchiveMember, error: &Error| {
+            let calls = AtomicUsize::new(0);
+            let handler = |member: &ArchiveMember, error: &Error| {
                 assert_eq!(member.meta.name, FIRST);
                 assert_eq!(error.entry_context().unwrap().0, FIRST);
                 assert_my_error(error);
-                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                calls.fetch_add(1, Ordering::Relaxed);
                 Ok(ExtractionErrorAction::Continue)
             };
             let mut recordings = Recordings::default();
-            volumes[0]
-                .extract_with_volumes(
-                    volumes[1..].iter().cloned().map(Ok),
-                    ArchiveReadOptions::new().with_member_error_handler(&handler),
-                    |meta| {
-                        let mut writer = recordings.writer(&meta.name);
-                        writer.fail_flush = true;
-                        Ok(Box::new(writer))
-                    },
-                )
+            let first = Archive::open(volumes[0].clone()).unwrap();
+            let later: Vec<_> = volumes[1..].iter().cloned().map(Input::from).collect();
+            first
+                .with(|options| options.on_member_error(&handler))
+                .arriving(later.into_iter().map(Ok))
+                .extract_to(reading::writers(|meta| {
+                    let mut writer = recordings.writer(&meta.name);
+                    writer.fail_flush = true;
+                    Ok(Box::new(writer))
+                }))
                 .unwrap();
             assert_eq!(calls.into_inner(), 1);
             recordings.assert_flushed(FIRST, len, (version, store));
@@ -498,12 +369,12 @@ fn parallel_buffered_flushes_at_each_thread_count() {
                     } else {
                         fixture(version, false, false)
                     };
-                    let archive = ArchiveReader::read_owned(bytes).unwrap();
+                    let archive = Archive::open(bytes).unwrap();
                     let mut recordings = Recordings::default();
-                    Api::Parallel
-                        .extract(std::slice::from_ref(&archive), &mut recordings)
+                    archive
+                        .extract_to(reading::writers(|meta| recordings.open(&meta.name)))
                         .unwrap();
-                    for member in archive.members() {
+                    for member in archive.members().unwrap() {
                         recordings.assert_flushed(
                             &member.meta.name,
                             member.meta.unpacked_size as usize,
@@ -530,8 +401,8 @@ fn many_members(version: ArchiveVersion) -> Vec<u8> {
     builder.to_bytes().unwrap()
 }
 
-fn damaged_stored_archive(version: ArchiveVersion, hash: bool) -> ParsedFile {
-    let bytes = if hash {
+fn damaged_stored_archive(version: ArchiveVersion, hash: bool) -> Archive<'static> {
+    let mut bytes = if hash {
         let mut builder = builder(version, true, false).blake2sp(true);
         for name in [FIRST, SECOND] {
             add(&mut builder, name, vec![b'x'; 1024]);
@@ -540,16 +411,21 @@ fn damaged_stored_archive(version: ArchiveVersion, hash: bool) -> ParsedFile {
     } else {
         fixture(version, true, false)
     };
-    let archive = ArchiveReader::read(&bytes).unwrap();
-    let offset = match archive {
-        ParsedFile::Rar13(inner) => inner.entries[0].packed_range.start,
-        ParsedFile::Rar15To40(inner) => inner.files().next().unwrap().packed_range.start,
-        ParsedFile::Rar50Plus(inner) => inner.files().next().unwrap().block.data_range.start,
-        _ => unreachable!(),
-    };
-    let mut bytes = bytes;
+    let offset = first_packed_range(&bytes).start;
     bytes[offset] ^= 0x80;
-    ArchiveReader::read_owned(bytes).unwrap()
+    Archive::open(bytes).unwrap()
+}
+
+fn first_packed_range(bytes: &[u8]) -> std::ops::Range<usize> {
+    let archive = Archive::open(bytes.to_vec()).unwrap();
+    if let Some(archive) = archive.as_rar13() {
+        archive.entries[0].packed_range.clone()
+    } else if let Some(archive) = archive.as_rar15_40() {
+        archive.files().next().unwrap().packed_range.clone()
+    } else {
+        let archive = archive.as_rar50().unwrap();
+        archive.files().next().unwrap().block.data_range.clone()
+    }
 }
 
 #[test]
@@ -561,10 +437,10 @@ fn bad_checksum_never_flushes_even_when_bytes_are_salvaged() {
     {
         let archive = damaged_stored_archive(version, hash);
         for salvage in [false, true] {
-            let options = ArchiveReadOptions::new().with_salvage(salvage);
+            let archive = archive.with(|options| options.salvage(salvage));
             let mut recordings = Recordings::default();
             let error = archive
-                .extract_to_with_options(options, |meta| recordings.open(&meta.name))
+                .extract_to(reading::writers(|meta| recordings.open(&meta.name)))
                 .unwrap_err();
             assert_checksum_error(&error, hash);
             recordings.assert_unflushed(FIRST);
@@ -575,45 +451,21 @@ fn bad_checksum_never_flushes_even_when_bytes_are_salvaged() {
                 .any(|event| matches!(event, Event::Write(n) if *n > 0)));
 
             let mut recordings = Recordings::default();
-            let mut failures = 0;
-            let result = archive
-                .extract_with_control_and_errors(
-                    options,
-                    |member| {
-                        Ok(ExtractionDecision::Extract(
-                            recordings.open(&member.meta.name)?,
-                        ))
-                    },
-                    |member, error| {
-                        assert_eq!(member.meta.name, FIRST);
-                        assert_checksum_error(error, hash);
-                        failures += 1;
-                        Ok(ExtractionErrorAction::Continue)
-                    },
-                )
-                .unwrap();
-            assert_eq!(result, ExtractionOutcome::Complete);
-            assert_eq!(failures, 1);
-            recordings.assert_unflushed(FIRST);
-            let len = archive.members().nth(1).unwrap().meta.unpacked_size as usize;
-            recordings.assert_flushed(SECOND, len, (version, hash, salvage));
-
-            let mut recordings = Recordings::default();
-            let failures = std::sync::atomic::AtomicUsize::new(0);
-            let handler = |member: &rars::ArchiveMember, error: &Error| {
+            let failures = AtomicUsize::new(0);
+            let handler = |member: &ArchiveMember, error: &Error| {
                 assert_eq!(member.meta.name, FIRST);
                 assert_checksum_error(error, hash);
-                failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                failures.fetch_add(1, Ordering::Relaxed);
                 Ok(ExtractionErrorAction::Continue)
             };
-            archive
-                .extract_to_parallel_buffered_with_options(
-                    options.with_member_error_handler(&handler),
-                    |meta| recordings.open(&meta.name),
-                )
+            let result = archive
+                .with(|options| options.on_member_error(&handler))
+                .extract_to(reading::writers(|meta| recordings.open(&meta.name)))
                 .unwrap();
+            assert_eq!(result, ExtractionOutcome::Complete);
             assert_eq!(failures.into_inner(), 1);
-            recordings.assert_never_flushed(FIRST, (version, hash, salvage));
+            recordings.assert_unflushed(FIRST);
+            let len = archive.members().unwrap()[1].meta.unpacked_size as usize;
             recordings.assert_flushed(SECOND, len, (version, hash, salvage));
         }
     }
@@ -660,32 +512,27 @@ fn uneven_fixture(version: ArchiveVersion, store: bool) -> Vec<u8> {
     builder.to_bytes().unwrap()
 }
 
-/// Extracts sequentially and in parallel with a handler that carries on, and
+/// Extracts on one thread and on several with a handler that carries on, and
 /// checks that only `FIRST` failed and was never flushed.
 fn assert_only_first_fails_unflushed(
-    archive: &ParsedFile,
-    options: ArchiveReadOptions<'_>,
+    archive: &Archive<'_>,
     case: impl std::fmt::Debug + Copy + Sync,
 ) {
-    for parallel in [false, true] {
-        let failures = std::sync::atomic::AtomicUsize::new(0);
-        let handler = |member: &rars::ArchiveMember, _: &Error| {
+    for threads in [1, 4] {
+        let failures = AtomicUsize::new(0);
+        let handler = |member: &ArchiveMember, _: &Error| {
             assert_eq!(member.meta.name, FIRST, "{case:?}");
-            failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            failures.fetch_add(1, Ordering::Relaxed);
             Ok(ExtractionErrorAction::Continue)
         };
-        let options = options.with_member_error_handler(&handler);
         let mut recordings = Recordings::default();
-        let open = |meta: &rars::ExtractedEntryMeta| recordings.open(&meta.name);
-        if parallel {
-            archive.extract_to_parallel_buffered_with_options(options, open)
-        } else {
-            archive.extract_to_with_options(options, open)
-        }
-        .unwrap_or_else(|e| panic!("{case:?} parallel={parallel}: {e}"));
-        assert_eq!(failures.into_inner(), 1, "{case:?} parallel={parallel}");
-        recordings.assert_never_flushed(FIRST, (case, parallel));
-        recordings.assert_flushed(SECOND, 17, (case, parallel));
+        archive
+            .with(|options| options.threads(threads).on_member_error(&handler))
+            .extract_to(reading::writers(|meta| recordings.open(&meta.name)))
+            .unwrap_or_else(|e| panic!("{case:?} threads={threads}: {e}"));
+        assert_eq!(failures.into_inner(), 1, "{case:?} threads={threads}");
+        recordings.assert_never_flushed(FIRST, (case, threads));
+        recordings.assert_flushed(SECOND, 17, (case, threads));
     }
 }
 
@@ -693,16 +540,16 @@ fn assert_only_first_fails_unflushed(
 fn a_member_that_outgrows_its_declared_size_mid_write_is_never_flushed() {
     // RAR 1.3 copies stored data even when the declared size is smaller, so
     // the writer is opened and the limit trips while writing.
-    let mut archive =
-        ArchiveReader::read_owned(uneven_fixture(ArchiveVersion::Rar13, true)).unwrap();
-    let ParsedFile::Rar13(inner) = &mut archive else {
-        unreachable!()
-    };
-    inner.entries[0].header.unp_size = 500;
-    let options = ArchiveReadOptions::new().with_max_member_output_bytes(1000);
+    let mut bytes = uneven_fixture(ArchiveVersion::Rar13, true);
+    let header = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    let unp_size = header + 4..header + 8;
+    assert_eq!(bytes[unp_size.clone()], 4096u32.to_le_bytes());
+    bytes[unp_size].copy_from_slice(&500u32.to_le_bytes());
+    let options = ReadOptions::new().max_member_output_bytes(1000);
+    let archive = Archive::open_with_options(bytes, options).unwrap();
     let mut recordings = Recordings::default();
     let error = archive
-        .extract_to_with_options(options, |meta| recordings.open(&meta.name))
+        .extract_to(reading::writers(|meta| recordings.open(&meta.name)))
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{error:?}");
     assert!(recordings.0.contains_key(FIRST));
@@ -713,41 +560,36 @@ fn a_member_that_outgrows_its_declared_size_mid_write_is_never_flushed() {
 fn damaged_compressed_data_is_never_flushed() {
     for version in VERSIONS {
         let mut bytes = uneven_fixture(version, false);
-        let range = match ArchiveReader::read(&bytes).unwrap() {
-            ParsedFile::Rar13(inner) => inner.entries[0].packed_range.clone(),
-            ParsedFile::Rar15To40(inner) => inner.files().next().unwrap().packed_range.clone(),
-            ParsedFile::Rar50Plus(inner) => inner.files().next().unwrap().block.data_range.clone(),
-            _ => unreachable!(),
-        };
+        let range = first_packed_range(&bytes);
         for at in [range.start + 1, range.start + range.len() / 2] {
             bytes[at] ^= 0x5a;
         }
-        let archive = ArchiveReader::read_owned(bytes).unwrap();
-        assert!(!archive.members().next().unwrap().meta.is_stored);
-        assert_only_first_fails_unflushed(&archive, ArchiveReadOptions::new(), version);
+        let archive = Archive::open(bytes).unwrap();
+        assert!(!archive.members().unwrap()[0].meta.is_stored);
+        assert_only_first_fails_unflushed(&archive, version);
     }
 }
 
 #[test]
 fn a_member_without_a_checksum_is_flushed_after_all_its_data() {
     for (store, solid) in [(true, false), (false, false), (false, true)] {
-        let mut archive =
-            ArchiveReader::read_owned(fixture(ArchiveVersion::Rar50, store, solid)).unwrap();
-        let ParsedFile::Rar50Plus(inner) = &mut archive else {
-            unreachable!()
-        };
-        for block in &mut inner.blocks {
-            if let rar50::Block::File(file) = block {
-                file.hash = None;
-                file.data_crc32 = None;
-            }
+        let mut bytes = fixture(ArchiveVersion::Rar50, store, solid);
+        let archive = Archive::open(bytes.clone()).unwrap();
+        let files: Vec<_> = archive.as_rar50().unwrap().files().collect();
+        // From the last, as each is moved by an edit before it.
+        for file in files.iter().rev() {
+            remove_rar5_crc(&mut bytes, file.block.offset);
         }
-        for api in [Api::Options, Api::ParallelOptions, Api::Rar50Settled] {
+        let archive = Archive::open(bytes.clone()).unwrap();
+        for file in archive.as_rar50().unwrap().files() {
+            assert_eq!((file.hash.clone(), file.data_crc32), (None, None));
+        }
+        for api in [Api::Extract, Api::Finished] {
             let case = (store, solid, api);
             let mut recordings = Recordings::default();
-            api.extract(std::slice::from_ref(&archive), &mut recordings)
+            api.extract(&[bytes.clone()], &mut recordings)
                 .unwrap_or_else(|e| panic!("{case:?}: {e}"));
-            for member in archive.members() {
+            for member in archive.members().unwrap() {
                 recordings.assert_flushed(
                     &member.meta.name,
                     member.meta.unpacked_size as usize,
@@ -761,7 +603,7 @@ fn a_member_without_a_checksum_is_flushed_after_all_its_data() {
 #[test]
 fn flush_errors_fail_the_member_and_reach_both_error_handlers() {
     for version in VERSIONS {
-        let archive = ArchiveReader::read_owned(fixture(version, false, false)).unwrap();
+        let archive = Archive::open(fixture(version, false, false)).unwrap();
         let make_writer = |recordings: &mut Recordings, name: &[u8]| -> Box<dyn Write> {
             let mut writer = recordings.writer(name);
             writer.fail_flush = name == FIRST;
@@ -771,54 +613,36 @@ fn flush_errors_fail_the_member_and_reach_both_error_handlers() {
             assert_eq!(error.entry_context().unwrap().0, FIRST);
             assert_my_error(error);
         };
-        let options = ArchiveReadOptions::new();
         let mut recordings = Recordings::default();
         let error = archive
-            .extract_to(None, |meta| Ok(make_writer(&mut recordings, &meta.name)))
+            .extract_to(reading::writers(|meta| {
+                Ok(make_writer(&mut recordings, &meta.name))
+            }))
             .unwrap_err();
         check_error(&error);
-        let len = archive.members().next().unwrap().meta.unpacked_size as usize;
+        let len = archive.members().unwrap()[0].meta.unpacked_size as usize;
         recordings.assert_flushed(FIRST, len, version);
         assert!(!recordings.0.contains_key(SECOND));
 
-        let handler = |member: &rars::ArchiveMember, error: &Error| {
+        let handler = |member: &ArchiveMember, error: &Error| {
             assert_eq!(member.meta.name, FIRST);
             check_error(error);
             Ok(ExtractionErrorAction::Continue)
         };
-        for mode in [Api::ControlAndErrors, Api::ParallelOptions, Api::Arriving] {
+        let archive = archive.with(|options| options.on_member_error(&handler));
+        for (route, archive) in [
+            ("whole", archive.clone()),
+            ("arriving", archive.arriving([])),
+        ] {
             let mut recordings = Recordings::default();
-            let options = options.with_member_error_handler(&handler);
-            match mode {
-                Api::ControlAndErrors => {
-                    assert_eq!(
-                        archive
-                            .extract_with_control_and_errors(
-                                options,
-                                |member| Ok(ExtractionDecision::Extract(make_writer(
-                                    &mut recordings,
-                                    &member.meta.name
-                                ))),
-                                handler,
-                            )
-                            .unwrap(),
-                        ExtractionOutcome::Complete
-                    );
-                }
-                Api::ParallelOptions => archive
-                    .extract_to_parallel_buffered_with_options(options, |meta| {
-                        Ok(make_writer(&mut recordings, &meta.name))
-                    })
-                    .unwrap(),
-                Api::Arriving => archive
-                    .extract_with_volumes([], options, |meta| {
-                        Ok(make_writer(&mut recordings, &meta.name))
-                    })
-                    .unwrap(),
-                _ => unreachable!(),
-            }
+            let outcome = archive
+                .extract_to(reading::writers(|meta| {
+                    Ok(make_writer(&mut recordings, &meta.name))
+                }))
+                .unwrap();
+            assert_eq!(outcome, ExtractionOutcome::Complete);
             for name in [FIRST, SECOND] {
-                recordings.assert_flushed(name, len, (version, mode));
+                recordings.assert_flushed(name, len, (version, route));
             }
         }
     }
@@ -836,44 +660,38 @@ fn directories_and_links_have_no_output_to_flush() {
                 .add_unix_symlink(b"link".to_vec(), FIRST.to_vec(), false, None, None)
                 .unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        for volumes in [false, true] {
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        for (route, archive) in [
+            ("whole", archive.clone()),
+            ("arriving", archive.arriving([])),
+        ] {
             let mut recordings = Recordings::default();
-            let open = |meta: &rars::ExtractedEntryMeta| {
+            let open = |meta: &ExtractedEntryMeta| {
                 assert_ne!(meta.name, b"link");
                 recordings.open(&meta.name)
             };
             let mut links = 0;
-            let link = |meta: &rars::ExtractedEntryMeta, target: rars::ExtractedLink<'_>| {
+            let link = |meta: &ExtractedEntryMeta, target: rars::ExtractedLink<'_>| {
                 links += 1;
                 assert_eq!(meta.name, b"link");
                 assert_eq!(target.target(), FIRST);
                 Ok(())
             };
-            let options = ArchiveReadOptions::new();
-            if volumes {
-                rars::extract_volumes_with_links(
-                    std::slice::from_ref(&archive),
-                    options,
-                    open,
-                    link,
-                )
-                .unwrap();
-            } else {
-                archive.extract_with_links(options, open, link).unwrap();
-            }
+            archive.extract_to(reading::with_links(open, link)).unwrap();
             assert_eq!(links, usize::from(has_links));
             // Directory notifications still reach the callback. Its placeholder
             // writer must be dropped without any writes or flushes.
             let directory = archive
                 .members()
+                .unwrap()
+                .iter()
                 .find(|member| member.meta.is_directory)
                 .unwrap();
             assert_eq!(
                 *recordings.0[&directory.meta.name].lock().unwrap(),
                 [Event::Drop]
             );
-            recordings.assert_flushed(FIRST, 1, (version, volumes));
+            recordings.assert_flushed(FIRST, 1, (version, route));
         }
     }
 }
@@ -881,11 +699,11 @@ fn directories_and_links_have_no_output_to_flush() {
 #[test]
 fn solid_skip_and_cancellation_leave_only_successful_members_flushed() {
     for version in VERSIONS {
-        let archive = ArchiveReader::read_owned(fixture(version, false, true)).unwrap();
+        let archive = Archive::open(fixture(version, false, true)).unwrap();
         let mut recordings = Recordings::default();
-        let options = ArchiveReadOptions::new().with_solid_skip_budget(u64::MAX);
         archive
-            .extract_with_control(options, |member| {
+            .with(|options| options.solid_skip_budget(u64::MAX))
+            .extract_to(|member: &ArchiveMember| {
                 if member.meta.name == FIRST {
                     Ok(ExtractionDecision::Skip)
                 } else {
@@ -896,20 +714,18 @@ fn solid_skip_and_cancellation_leave_only_successful_members_flushed() {
             })
             .unwrap();
         assert!(!recordings.0.contains_key(FIRST));
-        let len = archive.members().nth(1).unwrap().meta.unpacked_size as usize;
+        let len = archive.members().unwrap()[1].meta.unpacked_size as usize;
         recordings.assert_flushed(SECOND, len, version);
 
         let token = ReadCancellation::new();
         let mut recordings = Recordings::default();
         let error = archive
-            .extract_to_with_options(
-                ArchiveReadOptions::new().with_cancellation(&token),
-                |meta| {
-                    let mut writer = recordings.writer(&meta.name);
-                    writer.cancel_on_write = Some(token.clone());
-                    Ok(Box::new(writer))
-                },
-            )
+            .with(|options| options.cancellation(&token))
+            .extract_to(reading::writers(|meta| {
+                let mut writer = recordings.writer(&meta.name);
+                writer.cancel_on_write = Some(token.clone());
+                Ok(Box::new(writer))
+            }))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         recordings.assert_unflushed(FIRST);
@@ -919,21 +735,22 @@ fn solid_skip_and_cancellation_leave_only_successful_members_flushed() {
 #[test]
 fn caller_error_survives_entry_and_volume_wrappers() {
     for version in VERSIONS {
-        let archive = ArchiveReader::read_owned(fixture(version, false, false)).unwrap();
-        let options = ArchiveReadOptions::new();
+        let archive = Archive::open(fixture(version, false, false)).unwrap();
         let error = archive
-            .extract_with_control(options, |_| Err(io::Error::other(MyError).into()))
+            .extract_to(|_: &ArchiveMember| Err(io::Error::other(MyError).into()))
             .unwrap_err();
         assert!(matches!(error, Error::AtEntry { .. }));
         assert_my_error(&error);
 
         let mut recordings = Recordings::default();
-        let error = archive
-            .extract_with_volumes([], options, |meta| {
+        let (volumes, _) = split_set(version, false);
+        let error = Archive::open(volumes)
+            .unwrap()
+            .extract_to(reading::writers(|meta| {
                 let mut writer = recordings.writer(&meta.name);
                 writer.fail_write = true;
                 Ok(Box::new(writer))
-            })
+            }))
             .unwrap_err();
         assert!(matches!(error, Error::InVolume { index: 0, .. }));
         assert_eq!(error.entry_context().unwrap().0, FIRST);

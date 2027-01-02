@@ -1,8 +1,9 @@
 #![cfg(feature = "write")]
 
+use crate::reading;
 use rars::{
-    atomic64::AtomicU64, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
-    ErrorKind, ReadCancellation,
+    atomic64::AtomicU64, Archive, ArchiveVersion, Builder, Error, ErrorKind, Input,
+    ReadCancellation, ReadOptions,
 };
 use std::{
     cell::RefCell,
@@ -12,6 +13,7 @@ use std::{
 };
 
 use crate::data;
+use crate::extraction_control::spoil_checksum;
 use crate::scratch;
 use data::half_noise;
 #[cfg(feature = "encryption")]
@@ -33,19 +35,15 @@ fn cancellation_from_the_last_directory_callback_is_not_success() {
     for format in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
         let mut builder = Builder::new(format);
         builder.add_directory(b"dir".to_vec(), None, None).unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        for parallel in [false, true] {
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        for threads in [1, 4] {
             let token = ReadCancellation::new();
             let open = |_: &rars::ExtractedEntryMeta| {
                 token.cancel();
                 Ok(Box::new(io::sink()) as Box<dyn Write>)
             };
-            let options = ArchiveReadOptions::new().with_cancellation(&token);
-            let result = if parallel {
-                archive.extract_to_parallel_buffered_with_options(options, open)
-            } else {
-                archive.extract_to_with_options(options, open)
-            };
+            let options = ReadOptions::new().threads(threads).cancellation(&token);
+            let result = archive.with(|_| options).extract_to(reading::writers(open));
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
         }
     }
@@ -63,54 +61,29 @@ fn compressed_encrypted_splits_keep_cancellation_ahead_of_checksum_diagnostics()
         builder
             .add_bytes(b"split".to_vec(), data.clone(), None, None)
             .unwrap();
-        let mut volumes: Vec<_> = builder
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-            .collect();
+        let mut volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
         for cancel in [false, true] {
             for buffered in [u64::MAX, 0] {
                 // Buffered extraction verifies before publication. Corrupt only
                 // the streaming case, where the sink cancellation precedes CRC.
                 if cancel && buffered == 0 {
-                    match volumes.last_mut().unwrap() {
-                        rars::ParsedFile::Rar15To40(a) => {
-                            for block in &mut a.blocks {
-                                if let rars::rar15_40::Block::File(f) = block {
-                                    assert!(!f.is_stored());
-                                    f.file_crc ^= 1;
-                                }
-                            }
-                        }
-                        rars::ParsedFile::Rar50Plus(a) => {
-                            for block in &mut a.blocks {
-                                if let rars::rar50::Block::File(f) = block {
-                                    assert!(!f.is_stored());
-                                    f.data_crc32 = Some(0);
-                                    f.hash = None;
-                                }
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
+                    spoil_checksum(volumes.last_mut().unwrap(), b"split");
                 }
                 let token = ReadCancellation::new();
                 let bytes = Rc::new(RefCell::new(Vec::new()));
-                let result = rars::extract_volumes_to_with_options(
-                    &volumes,
-                    ArchiveReadOptions::with_password(b"secret")
-                        .with_cancellation(&token)
-                        .with_max_rar50_buffered_member_bytes(buffered),
-                    |_| {
-                        Ok(Box::new(Sink {
-                            bytes: bytes.clone(),
-                            cancel: cancel.then(|| token.clone()),
-                            fail: false,
-                        }))
-                    },
-                );
+                let options = ReadOptions::new()
+                    .password(b"secret")
+                    .cancellation(&token)
+                    .max_rar50_buffered_member_bytes(buffered);
+                let archive = Archive::open_with_options(&volumes[..], options).unwrap();
+                let result = archive.extract_to(reading::writers(|_| {
+                    Ok(Box::new(Sink {
+                        bytes: bytes.clone(),
+                        cancel: cancel.then(|| token.clone()),
+                        fail: false,
+                    }))
+                }));
                 if cancel {
                     assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
                     assert!((1..=17).contains(&bytes.borrow().len()));
@@ -190,10 +163,13 @@ fn split_volumes(format: ArchiveVersion, store: bool, damaged: bool) -> Vec<Vec<
     assert!(volumes.len() > 8);
     if damaged {
         let last = volumes.last_mut().unwrap();
-        let end = match ArchiveReader::read(last).unwrap() {
-            rars::ParsedFile::Rar15To40(a) => a.files().next().unwrap().packed_range.end,
-            rars::ParsedFile::Rar50Plus(a) => a.files().next().unwrap().block.data_range.end,
-            _ => unreachable!(),
+        let archive = Archive::open(last.to_vec()).unwrap();
+        let end = match archive.as_rar50() {
+            Some(archive) => archive.files().next().unwrap().block.data_range.end,
+            None => {
+                let archive = archive.as_rar15_40().unwrap();
+                archive.files().next().unwrap().packed_range.end
+            }
         };
         last[end - 100] ^= 1;
     }
@@ -210,18 +186,21 @@ fn rereads(
     let volumes: Vec<_> = volumes
         .into_iter()
         .map(|volume| {
-            ArchiveReader::read_reader(Rereads {
+            Input::reader(Rereads {
                 volume: io::Cursor::new(volume),
                 furthest: 0,
                 reread: Arc::clone(&reread),
                 cancel_on_reread: cancel_on_reread.then(|| token.clone()),
             })
-            .unwrap()
         })
         .collect();
+    let archive = Archive::open(volumes).unwrap();
     let reread = reread.get_or_init(|| AtomicU64::new(0));
-    let options = ArchiveReadOptions::new().with_cancellation(token);
-    let error = rars::extract_volumes_to_with_options(&volumes, options, open).unwrap_err();
+    let options = ReadOptions::new().cancellation(token);
+    let error = archive
+        .with(|_| options)
+        .extract_to(reading::writers(open))
+        .unwrap_err();
     (error, reread.load(Ordering::Relaxed))
 }
 
@@ -283,34 +262,20 @@ fn cancelling_the_last_write_of_a_salvaged_member_ends_it_as_cancelled() {
     builder
         .add_bytes(b"split".to_vec(), data, None, None)
         .unwrap();
-    let mut volumes: Vec<_> = builder
-        .build_volumes(None)
-        .unwrap()
-        .into_iter()
-        .map(|volume| ArchiveReader::read_owned(volume).unwrap())
-        .collect();
+    let mut volumes = builder.build_volumes(None).unwrap();
     for volume in &mut volumes {
-        let rars::ParsedFile::Rar50Plus(volume) = volume else {
-            unreachable!();
-        };
-        for block in &mut volume.blocks {
-            if let rars::rar50::Block::File(file) = block {
-                file.data_crc32 = file.data_crc32.map(|crc| crc ^ 1);
-            }
-        }
+        spoil_checksum(volume, b"split");
     }
     let token = ReadCancellation::new();
-    let options = ArchiveReadOptions::new()
-        .with_salvage(true)
-        .with_cancellation(&token);
+    let options = ReadOptions::new().salvage(true).cancellation(&token);
+    let archive = Archive::open_with_options(volumes, options).unwrap();
     for (cancel, kind) in [
         (None, ErrorKind::ChecksumMismatch),
         (Some(&token), ErrorKind::Cancelled),
     ] {
-        let error = rars::extract_volumes_to_with_options(&volumes, options, |_| {
-            Ok(Box::new(Cancels(cancel.cloned())))
-        })
-        .unwrap_err();
+        let error = archive
+            .extract_to(reading::writers(|_| Ok(Box::new(Cancels(cancel.cloned())))))
+            .unwrap_err();
         assert_eq!(error.kind(), kind, "{error}");
     }
 }
@@ -319,21 +284,21 @@ fn cancelling_the_last_write_of_a_salvaged_member_ends_it_as_cancelled() {
 fn precancelled_parsing_precedes_signature_checks_and_path_opens() {
     let token = ReadCancellation::new();
     token.clone().cancel();
-    let options = ArchiveReadOptions::new().with_cancellation(&token);
+    let options = ReadOptions::new().cancellation(&token);
     let path = scratch::case("cancelled-reader").join("missing.rar");
     let results = [
-        ArchiveReader::read_with_options(b"", options).map(|_| ()),
-        ArchiveReader::read_owned_with_options(vec![], options).map(|_| ()),
-        ArchiveReader::read_path_with_options(&path, options).map(|_| ()),
-        rars::rar13::Archive::parse_with_options(b"", options).map(|_| ()),
-        rars::rar13::Archive::parse_owned_with_options(vec![], options).map(|_| ()),
-        rars::rar13::Archive::parse_path_with_options(&path, options).map(|_| ()),
-        rars::rar15_40::Archive::parse_with_options(b"", options).map(|_| ()),
-        rars::rar15_40::Archive::parse_owned_with_options(vec![], options).map(|_| ()),
-        rars::rar15_40::Archive::parse_path_with_options(&path, options).map(|_| ()),
-        rars::rar50::Archive::parse_with_options(b"", options).map(|_| ()),
-        rars::rar50::Archive::parse_owned_with_options(vec![], options).map(|_| ()),
-        rars::rar50::Archive::parse_path_with_options(&path, options).map(|_| ()),
+        Archive::open_with_options(b"".to_vec(), options.clone()).map(|_| ()),
+        Archive::open_with_options(Input::reader(io::empty()), options.clone()).map(|_| ()),
+        Archive::open_with_options(&path, options.clone()).map(|_| ()),
+        rars::rar13::Archive::parse_with_options(b"", options.clone()).map(|_| ()),
+        rars::rar13::Archive::parse_owned_with_options(vec![], options.clone()).map(|_| ()),
+        rars::rar13::Archive::parse_path_with_options(&path, options.clone()).map(|_| ()),
+        rars::rar15_40::Archive::parse_with_options(b"", options.clone()).map(|_| ()),
+        rars::rar15_40::Archive::parse_owned_with_options(vec![], options.clone()).map(|_| ()),
+        rars::rar15_40::Archive::parse_path_with_options(&path, options.clone()).map(|_| ()),
+        rars::rar50::Archive::parse_with_options(b"", options.clone()).map(|_| ()),
+        rars::rar50::Archive::parse_owned_with_options(vec![], options.clone()).map(|_| ()),
+        rars::rar50::Archive::parse_path_with_options(&path, options.clone()).map(|_| ()),
     ];
     for result in results {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
@@ -351,13 +316,13 @@ fn extraction_observes_callbacks_without_retaining_parse_policy() {
                     .unwrap();
             }
             let parse_token = ReadCancellation::new();
-            let archive = ArchiveReader::read_owned_with_options(
+            let archive = Archive::open_with_options(
                 builder.to_bytes().unwrap(),
-                ArchiveReadOptions::new().with_cancellation(&parse_token),
+                ReadOptions::new().cancellation(&parse_token),
             )
             .unwrap();
             parse_token.cancel();
-            for parallel in [false, true] {
+            for threads in [1, 4] {
                 for buffered in [0, u64::MAX] {
                     // None, active token, pre-cancelled, open callback, short
                     // output callback, real open failure, real sink failure.
@@ -366,10 +331,11 @@ fn extraction_observes_callbacks_without_retaining_parse_policy() {
                         if mode == 2 {
                             token.cancel();
                         }
-                        let mut options = ArchiveReadOptions::new()
-                            .with_max_rar50_buffered_member_bytes(buffered);
+                        let mut options = ReadOptions::new()
+                            .threads(threads)
+                            .max_rar50_buffered_member_bytes(buffered);
                         if mode != 0 {
-                            options = options.with_cancellation(&token);
+                            options = options.cancellation(&token);
                         }
                         let bytes = Rc::new(RefCell::new(Vec::new()));
                         let mut opened = 0;
@@ -389,11 +355,7 @@ fn extraction_observes_callbacks_without_retaining_parse_policy() {
                                 fail: mode == 6,
                             }) as Box<dyn Write>)
                         };
-                        let result = if parallel {
-                            archive.extract_to_parallel_buffered_with_options(options, open)
-                        } else {
-                            archive.extract_to_with_options(options, open)
-                        };
+                        let result = archive.with(|_| options).extract_to(reading::writers(open));
                         match mode {
                             0 | 1 => {
                                 result.unwrap();
@@ -430,16 +392,13 @@ fn extraction_observes_callbacks_without_retaining_parse_policy() {
                                         })
                                             as Box<dyn Write>)
                                     };
-                                    let options = ArchiveReadOptions::new()
-                                        .with_max_rar50_buffered_member_bytes(buffered);
-                                    let baseline = if parallel {
-                                        archive.extract_to_parallel_buffered_with_options(
-                                            options, open,
-                                        )
-                                    } else {
-                                        archive.extract_to_with_options(options, open)
-                                    }
-                                    .unwrap_err();
+                                    let options = ReadOptions::new()
+                                        .threads(threads)
+                                        .max_rar50_buffered_member_bytes(buffered);
+                                    let baseline = archive
+                                        .with(|_| options)
+                                        .extract_to(reading::writers(open))
+                                        .unwrap_err();
                                     assert_eq!(
                                         format!("{:?}", err.root_cause()),
                                         format!("{:?}", baseline.root_cause())
@@ -470,18 +429,19 @@ fn cancellation_stops_solid_history_and_encrypted_split_extraction() {
             b.add_bytes(name.to_vec(), vec![42; 8192], None, None)
                 .unwrap();
         }
-        let a = ArchiveReader::read_owned(b.to_bytes().unwrap()).unwrap();
+        let a = Archive::open(b.to_bytes().unwrap()).unwrap();
         let token = ReadCancellation::new();
         let mut opened = 0;
         let err = a
-            .extract_to_with_options(ArchiveReadOptions::new().with_cancellation(&token), |_| {
+            .with(|_| ReadOptions::new().cancellation(&token))
+            .extract_to(reading::writers(|_| {
                 opened += 1;
                 Ok(Box::new(Sink {
                     bytes: Rc::default(),
                     cancel: Some(token.clone()),
                     fail: false,
                 }))
-            })
+            }))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Cancelled);
         assert_eq!(opened, 1);
@@ -498,27 +458,20 @@ fn cancellation_stops_solid_history_and_encrypted_split_extraction() {
             .password((format != ArchiveVersion::Rar14).then(|| b"secret".to_vec()));
         b.add_bytes(b"split".to_vec(), vec![42; 2048], None, None)
             .unwrap();
-        let volumes: Vec<_> = b
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-            .collect();
+        let volumes = b.build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
         for cancel in [false, true] {
             let token = ReadCancellation::new();
             let bytes = Rc::new(RefCell::new(Vec::new()));
-            let result = rars::extract_volumes_to_with_options(
-                &volumes,
-                ArchiveReadOptions::with_password(b"secret").with_cancellation(&token),
-                |_| {
-                    Ok(Box::new(Sink {
-                        bytes: bytes.clone(),
-                        cancel: cancel.then(|| token.clone()),
-                        fail: false,
-                    }))
-                },
-            );
+            let options = ReadOptions::new().password(b"secret").cancellation(&token);
+            let archive = Archive::open_with_options(&volumes[..], options).unwrap();
+            let result = archive.extract_to(reading::writers(|_| {
+                Ok(Box::new(Sink {
+                    bytes: bytes.clone(),
+                    cancel: cancel.then(|| token.clone()),
+                    fail: false,
+                }))
+            }));
             if cancel {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
                 assert!((1..=17).contains(&bytes.borrow().len()));

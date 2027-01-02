@@ -4,8 +4,9 @@
 //! and the memory there are, and the archive must not.
 
 use crate::family_writers::rar50::ArchiveExtras;
+use crate::reading;
 use rars::rar50::{ArchiveEntry, WriterOptions};
-use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+use rars::{Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 
 /// Records of four-byte integers and short words: little in them repeats for
 /// four bytes, and much for two or three.
@@ -94,9 +95,9 @@ fn short_matches_are_the_same_at_any_thread_count() {
                 "level {level}, solid {solid}: {threads} threads changed the archive"
             );
         }
-        let archive = ArchiveReader::read(&alone).unwrap();
+        let archive = Archive::open(alone.clone()).unwrap();
         for (name, data) in &members {
-            let read = archive.read_member(name.as_bytes(), None).unwrap().unwrap();
+            let read = reading::read(&archive, name.as_bytes()).unwrap().unwrap();
             assert!(read == *data, "level {level}, solid {solid}: {name}");
         }
     }
@@ -131,9 +132,9 @@ fn the_fast_levels_write_the_same_at_any_thread_count_and_budget() {
                 "{case}: {threads} threads and {memory} bytes changed the archive"
             );
         }
-        let archive = ArchiveReader::read(&alone).unwrap();
+        let archive = Archive::open(alone.clone()).unwrap();
         for (name, data) in &members {
-            let read = archive.read_member(name.as_bytes(), None).unwrap().unwrap();
+            let read = reading::read(&archive, name.as_bytes()).unwrap().unwrap();
             assert!(read == *data, "{case}: {name}");
         }
     }

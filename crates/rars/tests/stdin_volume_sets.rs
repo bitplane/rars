@@ -5,16 +5,14 @@
 //! The sets here are built by our writer and patched to match.
 
 use crate::data;
+use crate::reading;
 use crate::sinks;
 use crate::vint;
 use data::xorshift;
 use sinks::{CollectLast, Outputs};
 use vint::{read_vint, vint};
 
-use rars::{
-    drop_incomplete_members, extract_volumes_to_with_options, ArchiveReadOptions, ArchiveReader,
-    ArchiveVersion, Builder, ExtractedEntryMeta, MissingPart, ParsedFile,
-};
+use rars::{Archive, ArchiveVersion, Builder, ExtractedEntryMeta, Input, MissingPart, ReadOptions};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -39,28 +37,26 @@ enum Size {
 }
 
 fn set_size(volume: &mut Vec<u8>, size: Size) {
-    let archive = ArchiveReader::read(volume).unwrap();
-    match archive {
-        ParsedFile::Rar15To40(archive) => {
-            let mut files = archive.files();
-            let file = files.next().unwrap();
-            assert!(files.next().is_none());
-            set_rar4_size(volume, file, size);
-        }
-        ParsedFile::Rar50Plus(archive) => {
-            let mut files = archive.files();
-            let file = files.next().unwrap();
-            assert!(files.next().is_none());
-            set_rar5_size(volume, file.block.offset, size);
-        }
-        _ => unreachable!("only RAR 2.9 and RAR 5 are under test"),
+    let archive = Archive::open(volume.clone()).unwrap();
+    if let Some(archive) = archive.as_rar15_40() {
+        set_rar4_size(volume, only(archive.files()), size);
+    } else {
+        let archive = archive.as_rar50().unwrap();
+        set_rar5_size(volume, only(archive.files()).block.offset, size);
     }
+}
+
+fn only<T>(mut files: impl Iterator<Item = T>) -> T {
+    let file = files.next().unwrap();
+    assert!(files.next().is_none());
+    file
 }
 
 const FHD_LARGE: u16 = 0x0100;
 const FLAGS_AT: usize = 3;
 const HEAD_SIZE_AT: usize = 5;
 const UNP_SIZE_AT: usize = 11;
+const FILE_CRC_AT: usize = 16;
 const HIGH_SIZES_AT: usize = 32;
 
 /// RAR 4 marks an unknown size with all ones in both size words.
@@ -85,47 +81,78 @@ fn set_rar4_size(volume: &mut Vec<u8>, file: &rars::rar15_40::FileHeader, size: 
         .copy_from_slice(&(unp_size as u32).to_le_bytes());
     let high_unp = start + HIGH_SIZES_AT + 4;
     volume[high_unp..high_unp + 4].copy_from_slice(&((unp_size >> 32) as u32).to_le_bytes());
+    reseal_rar4(volume, start, head_size);
+}
+
+fn reseal_rar4(volume: &mut [u8], start: usize, head_size: usize) {
     let crc = rars::crc32::crc32(&volume[start + 2..start + head_size]) as u16;
     volume[start..start + 2].copy_from_slice(&crc.to_le_bytes());
 }
 
 const HFL_EXTRA: u64 = 0x01;
 const HFL_DATA: u64 = 0x02;
+const FHFL_MTIME: u64 = 0x02;
+const FHFL_CRC32: u64 = 0x04;
 const FHFL_UNP_SIZE_UNKNOWN: u64 = 0x08;
 /// What RAR writes in the size field it marks unknown.
 const RAR5_UNKNOWN_SIZE: u64 = 0x7fff_ffff_7fff_ffff;
 
 /// RAR 5 marks an unknown size with a file flag.
 fn set_rar5_size(volume: &mut Vec<u8>, start: usize, size: Size) {
+    edit_rar5_header(volume, start, |body, flags_at| {
+        let mut at = flags_at;
+        let flags = read_vint(body, &mut at);
+        read_vint(body, &mut at);
+        let (flags, unp_size) = match size {
+            Size::Unknown => (flags | FHFL_UNP_SIZE_UNKNOWN, RAR5_UNKNOWN_SIZE),
+            Size::Known(size) => (flags & !FHFL_UNP_SIZE_UNKNOWN, size),
+        };
+        body.splice(flags_at..at, [vint(flags), vint(unp_size)].concat());
+    });
+}
+
+fn edit_rar5_header(volume: &mut Vec<u8>, start: usize, edit: impl FnOnce(&mut Vec<u8>, usize)) {
     let mut at = start + 4;
     let head_size = read_vint(volume, &mut at) as usize;
-    let body_start = at;
-    let body_end = body_start + head_size;
-    read_vint(volume, &mut at);
-    let flags = read_vint(volume, &mut at);
-    if flags & HFL_EXTRA != 0 {
-        read_vint(volume, &mut at);
+    let end = at + head_size;
+    let mut body = volume[at..end].to_vec();
+    let mut at = 0;
+    read_vint(&body, &mut at);
+    let flags = read_vint(&body, &mut at);
+    for size in [HFL_EXTRA, HFL_DATA] {
+        if flags & size != 0 {
+            read_vint(&body, &mut at);
+        }
     }
-    if flags & HFL_DATA != 0 {
-        read_vint(volume, &mut at);
-    }
-    let file_flags_at = at;
-    let file_flags = read_vint(volume, &mut at);
-    read_vint(volume, &mut at);
-    let (file_flags, unp_size) = match size {
-        Size::Unknown => (file_flags | FHFL_UNP_SIZE_UNKNOWN, RAR5_UNKNOWN_SIZE),
-        Size::Known(size) => (file_flags & !FHFL_UNP_SIZE_UNKNOWN, size),
-    };
-    let mut body = volume[body_start..file_flags_at].to_vec();
-    body.extend(vint(file_flags));
-    body.extend(vint(unp_size));
-    body.extend_from_slice(&volume[at..body_end]);
-    let mut header = vint(body.len() as u64);
-    header.extend(body);
-    let crc = rars::crc32::crc32(&header);
-    let mut sealed = crc.to_le_bytes().to_vec();
-    sealed.extend(header);
-    volume.splice(start..body_end, sealed);
+    edit(&mut body, at);
+    let header = [vint(body.len() as u64), body].concat();
+    let crc = rars::crc32::crc32(&header).to_le_bytes();
+    volume.splice(start..end, [&crc[..], &header].concat());
+}
+
+fn edit_rar5_crc(
+    volume: &mut Vec<u8>,
+    start: usize,
+    edit: impl FnOnce(&mut Vec<u8>, usize, usize),
+) {
+    edit_rar5_header(volume, start, |body, flags_at| {
+        let mut at = flags_at;
+        let flags = read_vint(body, &mut at);
+        read_vint(body, &mut at); // unpacked size
+        read_vint(body, &mut at); // attributes
+        if flags & FHFL_MTIME != 0 {
+            at += 4;
+        }
+        assert_ne!(flags & FHFL_CRC32, 0);
+        edit(body, flags_at, at);
+    });
+}
+
+pub(crate) fn remove_rar5_crc(volume: &mut Vec<u8>, start: usize) {
+    edit_rar5_crc(volume, start, |body, flags_at, at| {
+        body.drain(at..at + 4);
+        body[flags_at] &= !(FHFL_CRC32 as u8);
+    });
 }
 
 /// Patches the set as `rar -si` writes it: every fragment that runs on has
@@ -138,26 +165,33 @@ pub(crate) fn from_stdin(mut volumes: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     volumes
 }
 
-fn parse(volumes: &[Vec<u8>]) -> Vec<ParsedFile> {
-    volumes
-        .iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes.clone()).unwrap())
+fn extract(archive: &Archive<'_>) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let outputs: Outputs = Arc::default();
+    archive.extract_to(reading::writers(collect_into(&outputs)))?;
+    let outputs = outputs.lock().unwrap().clone();
+    Ok(outputs)
+}
+
+fn collect_into(
+    outputs: &Outputs,
+) -> impl FnMut(&ExtractedEntryMeta) -> rars::Result<Box<dyn Write>> {
+    let sink = outputs.clone();
+    move |meta| {
+        sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
+        Ok(Box::new(CollectLast(sink.clone())))
+    }
+}
+
+fn incomplete(archive: &Archive<'_>) -> Vec<(Vec<u8>, usize, MissingPart)> {
+    let incomplete = archive.incomplete_members().unwrap().iter();
+    incomplete
+        .map(|member| (member.name.clone(), member.volume, member.missing))
         .collect()
 }
 
-fn extract(archives: &[ParsedFile]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let outputs: Outputs = Arc::default();
-    let sink = outputs.clone();
-    extract_volumes_to_with_options(
-        archives,
-        ArchiveReadOptions::new(),
-        move |meta: &ExtractedEntryMeta| {
-            sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
-            Ok(Box::new(CollectLast(sink.clone())) as Box<dyn Write>)
-        },
-    )?;
-    let outputs = outputs.lock().unwrap().clone();
-    Ok(outputs)
+fn leave_out_incomplete(volumes: &[Vec<u8>]) -> Archive<'static> {
+    let options = ReadOptions::new().leave_out_incomplete(true);
+    Archive::open_with_options(volumes, options).unwrap()
 }
 
 pub(crate) fn cases() -> impl Iterator<Item = (ArchiveVersion, bool)> {
@@ -172,23 +206,14 @@ fn a_set_written_from_stdin_is_complete() {
     for (version, stored) in cases() {
         let case = format!("{version:?} stored={stored}");
         let volumes = from_stdin(build_set(version, stored, &data));
-        let mut archives = parse(&volumes);
+        let archive = leave_out_incomplete(&volumes);
 
-        assert_eq!(drop_incomplete_members(&mut archives), [], "{case}");
-        let extracted = extract(&archives).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(incomplete(&archive), [], "{case}");
+        let extracted = extract(&archive).unwrap_or_else(|error| panic!("{case}: {error}"));
         assert_eq!(extracted, [(NAME.to_vec(), data.clone())], "{case}");
-
-        let mut tested = Vec::new();
-        rars::test_volumes_with_options_and_callback(
-            &archives,
-            ArchiveReadOptions::new(),
-            |meta| {
-                tested.push(meta.name.clone());
-                Ok(())
-            },
-        )
-        .unwrap_or_else(|error| panic!("{case}: {error}"));
-        assert_eq!(tested, [NAME.to_vec()], "{case}");
+        archive
+            .test()
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
     }
 }
 
@@ -198,18 +223,11 @@ fn a_set_from_stdin_missing_its_last_volume_is_still_incomplete() {
     for (version, stored) in cases() {
         let case = format!("{version:?} stored={stored}");
         let volumes = from_stdin(build_set(version, stored, &data));
-        let mut archives = parse(&volumes[..volumes.len() - 1]);
-
-        let incomplete = drop_incomplete_members(&mut archives);
-        let reported: Vec<_> = incomplete
-            .iter()
-            .map(|member| (member.name.clone(), member.volume, member.missing))
-            .collect();
+        let reported = incomplete(&leave_out_incomplete(&volumes[..volumes.len() - 1]));
         assert_eq!(reported, [(NAME.to_vec(), 0, MissingPart::End)], "{case}");
     }
 }
 
-/// The member as `drop_incomplete_members` reports a break before the last volume.
 fn broken_before_last(volumes: &[Vec<u8>]) -> Vec<(Vec<u8>, usize, MissingPart)> {
     let last = volumes.len() - 1;
     vec![
@@ -236,16 +254,11 @@ fn a_known_size_that_changes_still_breaks_the_set() {
 
         for (variant, volumes) in [("sized", sized), ("from stdin", from_stdin)] {
             let case = format!("{case} {variant}");
-            let mut archives = parse(&volumes);
-            let incomplete = drop_incomplete_members(&mut archives);
-            let reported: Vec<_> = incomplete
-                .iter()
-                .map(|member| (member.name.clone(), member.volume, member.missing))
-                .collect();
+            let reported = incomplete(&leave_out_incomplete(&volumes));
             assert_eq!(reported, broken_before_last(&volumes), "{case}");
 
             assert!(
-                extract(&parse(&volumes)).is_err(),
+                extract(&Archive::open(volumes).unwrap()).is_err(),
                 "{case}: the reader took the changed size"
             );
         }
@@ -305,15 +318,15 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
             .unwrap();
         let volumes = from_stdin(builder.build_volumes(None).unwrap());
         assert!(volumes.len() >= 4, "{case}");
-        let archives = parse(&volumes);
 
         let written = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&written);
         // How much was written by the time each later volume was asked for.
         let asked = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&asked);
-        let count = archives.len() - 1;
-        let mut later = archives[1..].iter().cloned().map(move |volume| {
+        let count = volumes.len() - 1;
+        let later: Vec<_> = volumes[1..].iter().cloned().map(Input::from).collect();
+        let later = later.into_iter().map(move |volume| {
             // A caller asked for the last volume waits a while for it, as a
             // person at a prompt does, which gives output written on another
             // thread time to arrive.
@@ -329,16 +342,14 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
             Ok(volume)
         });
         let output = Arc::new(Mutex::new(Vec::new()));
-        rars::extract_engine::walk_volumes(
-            rars::extract_engine::Arriving {
-                first: &archives[0],
-                later: &mut later,
-            },
-            // On one thread the decoder writes as it goes. With more, the
-            // compressed member's output reaches the writer in larger pieces,
-            // later, as it does for a member whose size is known.
-            ArchiveReadOptions::with_optional_password(password).with_threads(1),
-            &mut |_, _| {
+        // On one thread the decoder writes as it goes. With more, the
+        // compressed member's output reaches the writer in larger pieces,
+        // later, as it does for a member whose size is known.
+        let options = reading::password(password).threads(1);
+        Archive::open_with_options(volumes[0].clone(), options)
+            .unwrap()
+            .arriving(later)
+            .extract_to(reading::writers(|_| {
                 struct Counted(Arc<AtomicUsize>, Arc<Mutex<Vec<u8>>>);
                 impl Write for Counted {
                     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -351,10 +362,8 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
                     }
                 }
                 Ok(Box::new(Counted(Arc::clone(&written), Arc::clone(&output))))
-            },
-            &mut |_, _| Ok(()),
-        )
-        .unwrap_or_else(|error| panic!("{case}: {error}"));
+            }))
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
         assert!(*output.lock().unwrap() == data, "{case}");
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), volumes.len() - 1, "{case}");
@@ -378,47 +387,45 @@ enum Checksum {
     Missing,
 }
 
+fn set_checksum(volumes: &mut [Vec<u8>], checksum: Checksum) {
+    let last = volumes.len() - 1;
+    for (index, volume) in volumes.iter_mut().enumerate() {
+        if checksum == Checksum::Right || checksum == Checksum::Wrong && index != last {
+            continue;
+        }
+        let archive = Archive::open(volume.clone()).unwrap();
+        if let Some(archive) = archive.as_rar15_40() {
+            if checksum == Checksum::Wrong {
+                let block = &only(archive.files()).block;
+                volume[block.offset + FILE_CRC_AT] ^= 1;
+                reseal_rar4(volume, block.offset, usize::from(block.head_size));
+            }
+            continue;
+        }
+        let start = only(archive.as_rar50().unwrap().files()).block.offset;
+        if checksum == Checksum::Wrong {
+            edit_rar5_crc(volume, start, |body, _, at| body[at] ^= 1);
+        } else {
+            remove_rar5_crc(volume, start);
+        }
+    }
+}
+
 fn weigh(
     volumes: &[Vec<u8>],
     checksum: Checksum,
-    options: ArchiveReadOptions<'_>,
+    options: &ReadOptions<'_>,
 ) -> (Option<rars::Error>, Vec<u8>) {
-    let mut archives = parse(volumes);
-    for archive in &mut archives {
-        match archive {
-            ParsedFile::Rar15To40(archive) => {
-                for block in &mut archive.blocks {
-                    match block {
-                        rars::rar15_40::Block::File(file)
-                            if checksum == Checksum::Wrong && !file.is_split_after() =>
-                        {
-                            file.file_crc ^= 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ParsedFile::Rar50Plus(archive) => {
-                for block in &mut archive.blocks {
-                    if let rars::rar50::Block::File(file) = block {
-                        file.data_crc32 = match checksum {
-                            Checksum::Wrong if !file.is_split_after() => {
-                                file.data_crc32.map(|crc| crc ^ 1)
-                            }
-                            Checksum::Missing => None,
-                            _ => file.data_crc32,
-                        };
-                    }
-                }
-            }
-            _ => unreachable!("only RAR 2.9 and RAR 5 are under test"),
-        }
-    }
+    let mut volumes = volumes.to_vec();
+    set_checksum(&mut volumes, checksum);
     let written = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&written);
-    let result = extract_volumes_to_with_options(&archives, options, move |_| {
-        Ok(Box::new(sinks::SyncCapture(Arc::clone(&sink))) as Box<dyn Write>)
-    });
+    let result = Archive::open(volumes)
+        .unwrap()
+        .with(|_| options.clone())
+        .extract_to(reading::writers(move |_| {
+            Ok(Box::new(sinks::SyncCapture(Arc::clone(&sink))))
+        }));
     let written = written.lock().unwrap().clone();
     (result.err(), written)
 }
@@ -445,11 +452,11 @@ fn a_set_from_stdin_that_ends_before_its_size_is_weighed_as_any_other() {
             }
             for strict in [false, true] {
                 let case = format!("{version:?} {checksum:?} strict={strict}");
-                let options = ArchiveReadOptions::new().with_strict_member_sizes(strict);
-                let (error, written) = weigh(&unsized_, checksum, options);
+                let options = ReadOptions::new().strict_member_sizes(strict);
+                let (error, written) = weigh(&unsized_, checksum, &options);
                 assert_eq!(written, data, "{case}");
                 let error = root(error);
-                assert_eq!(error, root(weigh(&sized, checksum, options).0), "{case}");
+                assert_eq!(error, root(weigh(&sized, checksum, &options).0), "{case}");
                 let ended_early = rars::Error::MemberEndedEarly {
                     declared,
                     decoded: data.len() as u64,
@@ -473,9 +480,9 @@ fn a_set_from_stdin_that_goes_on_past_its_size_is_not_said_to_be_cut_to_it() {
         set_size(&mut volumes[last], Size::Known(data.len() as u64 - 1));
         for salvage in [false, true] {
             let case = format!("{version:?} salvage={salvage}");
-            let options = ArchiveReadOptions::new().with_salvage(salvage);
+            let options = ReadOptions::new().salvage(salvage);
             for checksum in [Checksum::Right, Checksum::Missing] {
-                let (error, written) = weigh(&volumes, checksum, options);
+                let (error, written) = weigh(&volumes, checksum, &options);
                 assert_eq!(written, data, "{case}");
                 let error = root(error);
                 assert!(
@@ -483,7 +490,7 @@ fn a_set_from_stdin_that_goes_on_past_its_size_is_not_said_to_be_cut_to_it() {
                     "{case} {checksum:?}: {error:?}"
                 );
             }
-            let error = root(weigh(&volumes, Checksum::Wrong, options).0);
+            let error = root(weigh(&volumes, Checksum::Wrong, &options).0);
             assert!(
                 matches!(
                     error,
@@ -502,7 +509,7 @@ fn a_stored_set_from_stdin_must_be_as_long_as_its_last_part_says() {
     let data = xorshift(30_000, 0x9e37_79b9);
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let right = from_stdin(build_set(version, true, &data));
-        let error = root(weigh(&right, Checksum::Wrong, ArchiveReadOptions::new()).0);
+        let error = root(weigh(&right, Checksum::Wrong, &ReadOptions::new()).0);
         assert!(
             matches!(
                 error,
@@ -518,13 +525,13 @@ fn a_stored_set_from_stdin_must_be_as_long_as_its_last_part_says() {
                 let mut volumes = right.clone();
                 let last = volumes.len() - 1;
                 set_size(&mut volumes[last], Size::Known(wrong));
-                let options = ArchiveReadOptions::new().with_strict_member_sizes(strict);
+                let options = ReadOptions::new().strict_member_sizes(strict);
                 // Damage in a volume is no reason for headers to disagree.
                 let mut damaged = volumes.clone();
                 let middle = damaged[1].len() / 2;
                 damaged[1][middle] ^= 1;
                 for volumes in [volumes, damaged] {
-                    let error = root(weigh(&volumes, Checksum::Right, options).0);
+                    let error = root(weigh(&volumes, Checksum::Right, &options).0);
                     assert!(
                         matches!(error, Some(rars::Error::InvalidHeader(_))),
                         "{case}: {error:?}"
@@ -541,19 +548,20 @@ fn a_damaged_set_from_stdin_is_never_taken_for_one_of_a_wrong_size() {
     let data = compressible(20_000);
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let whole = from_stdin(build_set(version, false, &data));
-        let packed: Vec<_> = parse(&whole)
+        let packed: Vec<_> = whole
             .iter()
-            .map(|archive| match archive {
-                ParsedFile::Rar15To40(archive) => {
-                    archive.files().next().unwrap().packed_range.clone()
+            .map(|volume| {
+                let archive = Archive::open(volume.clone()).unwrap();
+                match archive.as_rar15_40() {
+                    Some(archive) => only(archive.files()).packed_range.clone(),
+                    None => {
+                        let archive = archive.as_rar50().unwrap();
+                        only(archive.files()).block.data_range.clone()
+                    }
                 }
-                ParsedFile::Rar50Plus(archive) => {
-                    archive.files().next().unwrap().block.data_range.clone()
-                }
-                _ => unreachable!("only RAR 2.9 and RAR 5 are under test"),
             })
             .collect();
-        let options = ArchiveReadOptions::new().with_strict_member_sizes(true);
+        let options = ReadOptions::new().strict_member_sizes(true);
         for (try_, random) in xorshift(4 * 200, 0x51ed_270b).chunks(4).enumerate() {
             let random = u32::from_le_bytes(random.try_into().unwrap()) as usize;
             let volume = random % whole.len();
@@ -561,7 +569,7 @@ fn a_damaged_set_from_stdin_is_never_taken_for_one_of_a_wrong_size() {
             let mut volumes = whole.clone();
             volumes[volume][at] ^= 1 << (try_ % 8);
             let case = format!("{version:?} volume {volume} byte {at} bit {}", try_ % 8);
-            let (error, written) = weigh(&volumes, Checksum::Right, options);
+            let (error, written) = weigh(&volumes, Checksum::Right, &options);
             let Some(error) = error else {
                 assert_eq!(written, data, "{case}");
                 continue;
@@ -570,11 +578,10 @@ fn a_damaged_set_from_stdin_is_never_taken_for_one_of_a_wrong_size() {
                 !matches!(error.root_cause(), rars::Error::MemberEndedEarly { .. }),
                 "{case}: {error}"
             );
-            // The last volume has only the checksum of the whole member.
             let named = error.contexts().any(
                 |context| matches!(context, rars::Error::InVolume { index, .. } if *index == volume),
             );
-            assert_eq!(named, volume + 1 < volumes.len(), "{case}: {error}");
+            assert!(named, "{case}: {error}");
         }
     }
 }
@@ -603,16 +610,11 @@ fn salvage_keeps_only_the_members_own_bytes_up_to_a_missing_volume() {
         for present in 1..volumes.len() {
             let case = format!("{version:?} with {present} of {}", volumes.len());
             let outputs: Outputs = Arc::default();
-            let sink = outputs.clone();
-            extract_volumes_to_with_options(
-                &parse(&volumes[..present]),
-                ArchiveReadOptions::new().with_salvage(true),
-                move |meta: &ExtractedEntryMeta| {
-                    sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
-                    Ok(Box::new(CollectLast(sink.clone())) as Box<dyn Write>)
-                },
-            )
-            .expect_err(&case);
+            Archive::open(&volumes[..present])
+                .unwrap()
+                .with(|options| options.salvage(true))
+                .extract_to(reading::writers(collect_into(&outputs)))
+                .expect_err(&case);
             let (_, kept) = outputs.lock().unwrap().pop().expect(&case);
             assert!(!kept.is_empty() && kept.len() < data.len(), "{case}");
             assert!(kept == data[..kept.len()], "{case}: not a prefix");
@@ -656,20 +658,13 @@ fn salvage_keeps_an_encrypted_split_member_up_to_a_missing_volume() {
             let Some(volumes) = volumes else { continue };
             for gap in 1..volumes.len() - 1 {
                 let case = format!("{version:?} stored={stored} {variant} gap={gap}");
-                let archives = parse(&volumes[..gap]);
+                let archive = Archive::open(&volumes[..gap]).unwrap();
                 let run = |salvage| {
                     let outputs: Outputs = Arc::default();
-                    let sink = outputs.clone();
-                    let error = extract_volumes_to_with_options(
-                        &archives,
-                        ArchiveReadOptions::with_optional_password(Some(password))
-                            .with_salvage(salvage),
-                        move |meta: &ExtractedEntryMeta| {
-                            sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
-                            Ok(Box::new(CollectLast(sink.clone())) as Box<dyn Write>)
-                        },
-                    )
-                    .expect_err(&case);
+                    let error = archive
+                        .with(|_| ReadOptions::new().password(password).salvage(salvage))
+                        .extract_to(reading::writers(collect_into(&outputs)))
+                        .expect_err(&case);
                     let kept = outputs.lock().unwrap().pop().map(|(_, kept)| kept);
                     (error, kept.unwrap_or_default())
                 };

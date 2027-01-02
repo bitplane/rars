@@ -3,9 +3,8 @@
 use crate::partial_volumes::MemberKey;
 use crate::{ArchiveFamily, ArchiveMember, ArchiveMemberRef, Error, ParsedFile, Result};
 
-/// Folds a volume set's members as its volumes arrive, so a caller can list
-/// the set without holding every volume. Push the volumes in order, starting
-/// with the first.
+/// Folds a volume set's members as its volumes are read. One that began before the first volume
+/// pushed is listed as starting there.
 ///
 /// A member split across volumes is folded into one: its packed sizes are
 /// added up, and its unpacked size and checksums come from the part that ends
@@ -15,59 +14,23 @@ use crate::{ArchiveFamily, ArchiveMember, ArchiveMemberRef, Error, ParsedFile, R
 /// except in RAR 1.3: the member keeps the name of its first part.
 /// Volume order itself is checked by [`crate::volume_order::VolumeOrder`].
 #[derive(Debug, Clone, Default)]
-pub struct VolumeMembers {
+pub(crate) struct VolumeMembers {
     members: Vec<ArchiveMember>,
-    places: Vec<VolumeMemberPlace>,
     volumes: usize,
     family: Option<ArchiveFamily>,
     /// What a continuation of the last member has to match.
     open: Option<MemberKey>,
-    /// Whether the volumes may start inside a member.
-    may_start_late: bool,
-}
-
-/// Where a member folded by [`VolumeMembers`] lies in its set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct VolumeMemberPlace {
-    /// The volume its first part is in, counting the set's first as 0.
-    pub first_volume: usize,
-    /// Its position among that volume's members.
-    pub index_in_volume: usize,
-    /// The volume its last part is in; None while it continues past the
-    /// volumes pushed so far.
-    pub last_volume: Option<usize>,
 }
 
 impl VolumeMembers {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Lists a member that began before the first volume pushed as starting there.
-    pub(crate) fn from_any_volume() -> Self {
-        Self {
-            may_start_late: true,
-            ..Self::default()
-        }
-    }
-
     /// Whether a fragment is the rest of a member that began before the volumes pushed.
     fn starts_late(&self, fragment: ArchiveMemberRef<'_>, index_in_volume: usize) -> bool {
-        self.may_start_late
-            && self.members.is_empty()
-            && index_in_volume == 0
-            && fragment.is_split_before()
+        self.members.is_empty() && index_in_volume == 0 && fragment.is_split_before()
     }
 
-    /// Adds the next volume's members. On error the volume is not added and
-    /// nothing changes; the error doesn't name the volume.
-    pub fn push(&mut self, volume: &ParsedFile) -> Result<()> {
-        self.push_without(volume, &[])
-    }
-
-    /// [`Self::push`], passing over the volume's members at the positions in `left_out`.
-    pub(crate) fn push_without(&mut self, volume: &ParsedFile, left_out: &[usize]) -> Result<()> {
+    /// Adds the next volume's members, but those at the positions in `left_out`. On error the
+    /// volume is not added and nothing changes; the error doesn't name the volume.
+    pub(crate) fn push(&mut self, volume: &ParsedFile, left_out: &[usize]) -> Result<()> {
         let fragments = || {
             let members = volume.member_refs().enumerate();
             members.filter(|(index, _)| !left_out.contains(index))
@@ -81,7 +44,6 @@ impl VolumeMembers {
             let split_after = fragment.is_split_after();
             if fragment.is_split_before() && !self.starts_late(fragment, index_in_volume) {
                 let member = self.members.last_mut().expect("checked above");
-                let place = self.places.last_mut().expect("checked above");
                 let fragment = fragment.to_owned();
                 member.meta.packed_size = member
                     .meta
@@ -91,17 +53,11 @@ impl VolumeMembers {
                 member.place.last_volume = index;
                 if !split_after {
                     crate::take_whole_member_checks(member, fragment);
-                    place.last_volume = Some(index);
                 }
             } else {
                 let member = fragment.to_owned();
                 self.members
                     .push(member.at(self.members.len(), index, index_in_volume));
-                self.places.push(VolumeMemberPlace {
-                    first_volume: index,
-                    index_in_volume,
-                    last_volume: (!split_after).then_some(index),
-                });
             }
         }
         self.volumes += 1;
@@ -120,11 +76,6 @@ impl VolumeMembers {
         let mut open = self.open;
         for (index_in_volume, fragment) in fragments {
             if fragment.is_split_before() && !self.starts_late(fragment, index_in_volume) {
-                if self.volumes == 0 && index_in_volume == 0 {
-                    return Err(Error::InvalidHeader(
-                        "volume set starts with a continuation",
-                    ));
-                }
                 if !pending || index_in_volume != 0 {
                     return Err(BROKEN_SPLIT);
                 }
@@ -155,36 +106,11 @@ impl VolumeMembers {
                 .is_some_and(|member| member.meta.name == fragment.name_bytes())
     }
 
-    /// How many volumes have been pushed.
-    pub fn volumes(&self) -> usize {
-        self.volumes
-    }
-
-    /// The members folded so far, in archive order. The last may still be
-    /// waiting for its later parts.
-    pub fn members(&self) -> &[ArchiveMember] {
-        &self.members
-    }
-
-    /// Where each of [`Self::members`] lies in the set.
-    pub fn places(&self) -> &[VolumeMemberPlace] {
-        &self.places
-    }
-
     /// Whether the last member continues into a volume not pushed yet.
     pub fn is_pending(&self) -> bool {
-        self.places
+        self.members
             .last()
-            .is_some_and(|place| place.last_volume.is_none())
-    }
-
-    /// The set's members, or [`Error::MissingVolume`] when the last one
-    /// continues past the volumes pushed.
-    pub fn finish(self) -> Result<Vec<ArchiveMember>> {
-        if self.is_pending() {
-            return Err(Error::MissingVolume);
-        }
-        Ok(self.members)
+            .is_some_and(|member| member.meta.is_split_after)
     }
 
     /// The members folded so far, the last one perhaps unfinished.

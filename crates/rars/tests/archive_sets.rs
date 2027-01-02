@@ -1,6 +1,7 @@
 #![cfg(feature = "write")]
 
 use crate::data::half_noise;
+use crate::reading;
 use crate::scratch;
 use crate::sinks::SyncCapture;
 
@@ -8,10 +9,10 @@ use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry};
 use rars::filename::LegacyNameEncoding;
 use rars::rar15_40::{CollectedVolumes, EntrySource};
 use rars::{
-    Archive, ArchiveMember, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind,
-    ExtractedLink, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, FeatureSet, Input,
-    MemberCoding, MemberOutcome, MemberSink, MissingPart, Rar50Scratch, ReadCancellation,
-    ReadOptions, ReadProgressEvent, RewriteMode, VolumeStart, WriterResources,
+    Archive, ArchiveMember, ArchiveVersion, Builder, Error, ErrorKind, ExtractedLink,
+    ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, FeatureSet, Input, MemberCoding,
+    MemberOutcome, MemberSink, MissingPart, Rar50Scratch, ReadCancellation, ReadOptions,
+    ReadProgressEvent, RewriteMode, VolumeStart, WriterResources,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -105,7 +106,7 @@ fn set_of(version: ArchiveVersion, stored: bool, solid: bool, sizes: &[usize]) -
     };
     let mut spans = vec![0..0; members.len()];
     for (volume, bytes) in volumes.iter().enumerate() {
-        for member in ArchiveReader::read(bytes).unwrap().members() {
+        for member in Archive::open(bytes.clone()).unwrap().members().unwrap() {
             let index = members
                 .iter()
                 .position(|(name, _)| *name == member.meta.name)
@@ -159,13 +160,13 @@ pub(crate) fn solid_sets() -> Vec<Set> {
 
 impl Set {
     fn paths(&self, dir: &Path) -> Vec<PathBuf> {
-        let first = ArchiveReader::read(&self.volumes[0]).unwrap();
+        let first = Archive::open(self.volumes[0].clone()).unwrap();
         let name = match first.volume_naming() {
             rars::volume_name::VolumeNaming::Part => "set.part1.rar",
             rars::volume_name::VolumeNaming::Old => "set.rar",
         };
         (0..self.volumes.len())
-            .map(|index| first.volume_path(&dir.join(name), index).unwrap())
+            .map(|index| first.volume_path_from(&dir.join(name), index).unwrap())
             .collect()
     }
 
@@ -295,8 +296,8 @@ fn assert_short(archive: &Archive<'_>, set: &Set, there: usize, case: &str) {
     );
     assert_eq!(archive.incomplete_members().unwrap(), [], "{case}");
     // RAR 1.3 to 2.0 headers don't say that a set goes on between members.
-    let last = ArchiveReader::read(&set.volumes[there - 1]).unwrap();
-    let known = last.has_next_volume() == Some(true) || !cut.is_empty();
+    let last = next_volume(&set.volumes[there - 1]);
+    let known = last == Some(true) || !cut.is_empty();
     let missing = archive.missing_volume().unwrap();
     assert_eq!(missing, known.then_some(there), "{case}");
     for member in archive.members().unwrap() {
@@ -320,6 +321,27 @@ fn assert_whole(archive: &Archive<'_>, set: &Set, case: &str) {
     assert_eq!(read_each(archive), set.members, "{case}");
     assert_eq!(extracted(archive).unwrap(), set.members, "{case}");
     archive.test().unwrap();
+}
+
+fn next_volume(volume: &[u8]) -> Option<bool> {
+    let volume = Archive::open(volume.to_vec()).unwrap();
+    if !volume.is_volume() {
+        return Some(false);
+    }
+    if let Some(volume) = volume.as_rar50() {
+        return volume.blocks.iter().find_map(|block| match block {
+            rars::rar50::Block::End(end) => Some(end.has_next_volume()),
+            _ => None,
+        });
+    }
+    volume
+        .as_rar15_40()?
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            rars::rar15_40::Block::End(end) => Some(end.has_next_volume()),
+            _ => None,
+        })
 }
 
 fn is_missing<T>(result: rars::Result<T>) -> bool {
@@ -601,8 +623,8 @@ fn volumes_found_by_the_caller_are_asked_for_when_needed_and_kept() {
         let mut asked = asked.lock().unwrap().clone();
         asked.dedup();
         let past = asked.last() == Some(&set.volumes.len());
-        let last = ArchiveReader::read(set.volumes.last().unwrap()).unwrap();
-        assert_eq!(past, last.has_next_volume().is_none(), "{case}");
+        let last = next_volume(set.volumes.last().unwrap());
+        assert_eq!(past, last.is_none(), "{case}");
         let once: Vec<_> = (1..set.volumes.len() + usize::from(past)).collect();
         assert_eq!(asked, once, "{case}");
     }
@@ -643,8 +665,8 @@ fn arriving_volumes_are_read_in_one_pass() {
         let archive = Archive::open(set.volumes[0].clone()).unwrap();
         let arriving = archive.arriving(later(&set.volumes));
         assert_eq!(extracted(&arriving).unwrap(), set.members, "{case}");
-        let last = ArchiveReader::read(set.volumes.last().unwrap()).unwrap();
-        if last.has_next_volume() == Some(false) {
+        let last = next_volume(set.volumes.last().unwrap());
+        if last == Some(false) {
             let past = std::iter::once_with(|| panic!("asked for a volume past the last"));
             let volumes = later(&set.volumes).into_iter().chain(past);
             extracted(&archive.arriving(volumes)).unwrap();
@@ -814,8 +836,8 @@ fn a_missing_last_volume_fails_after_the_members_before_it() {
             let case = format!("{} {how}", set.label);
             assert_short(archive, set, there, &case);
             assert!(is_missing(archive.test()), "{case}");
-            let last = ArchiveReader::read(&set.volumes[there - 1]).unwrap();
-            if last.has_next_volume() == Some(true) {
+            let last = next_volume(&set.volumes[there - 1]);
+            if last == Some(true) {
                 assert!(
                     is_missing(archive.rewrite(RewriteMode::Convert(ArchiveVersion::Rar50))),
                     "{case}"
@@ -1345,13 +1367,13 @@ fn a_volume_wrongly_marked_as_the_first_is_known_by_its_name() {
 #[test]
 fn a_part_number_in_an_old_style_name_is_not_the_volumes() {
     for set in plain_sets().iter().chain(&solid_sets()) {
-        let first = ArchiveReader::read(&set.volumes[0]).unwrap();
+        let first = Archive::open(set.volumes[0].clone()).unwrap();
         if first.volume_naming() == rars::volume_name::VolumeNaming::Part {
             continue;
         }
         let dir = scratch::case("archive-old-style-part");
         let name = dir.join("movie.part2.rar");
-        let path = |index| first.volume_path(&name, index).unwrap();
+        let path = |index| first.volume_path_from(&name, index).unwrap();
         assert_eq!(path(1), dir.join("movie.part2.r00"));
         for (index, bytes) in set.volumes.iter().enumerate() {
             std::fs::write(path(index), bytes).unwrap();
@@ -1704,8 +1726,8 @@ fn a_member_of_another_archive_is_refused() {
     let foreign = &theirs.members().unwrap()[0];
     let own = &ours.members().unwrap()[0];
     assert_eq!(own, foreign);
-    let parsed = ArchiveReader::read(&bytes).unwrap();
-    let unowned = parsed.members().next().unwrap();
+    let parsed = Archive::open(bytes.clone()).unwrap();
+    let unowned = parsed.members().unwrap()[0].clone();
     for member in [foreign, &unowned] {
         for error in [
             ours.read(member).unwrap_err(),
@@ -1975,8 +1997,13 @@ fn a_solid_members_error_carries_its_own_index_at_any_thread_count() {
             .unwrap();
     }
     let mut bytes = builder.to_bytes().unwrap();
-    let parsed = ArchiveReader::read(&bytes).unwrap();
-    let packed: u64 = parsed.members().map(|member| member.meta.packed_size).sum();
+    let parsed = Archive::open(bytes.clone()).unwrap();
+    let packed: u64 = parsed
+        .members()
+        .unwrap()
+        .iter()
+        .map(|member| member.meta.packed_size)
+        .sum();
     // Inside the fourth member's data, past its block header.
     let at = bytes.len() - (packed / 6 * 5 / 2) as usize;
     bytes[at] ^= 0x55;
@@ -1995,19 +2022,11 @@ fn a_solid_members_error_carries_its_own_index_at_any_thread_count() {
         let archive = Archive::open_with_options(bytes.clone(), options).unwrap();
         archive.test().unwrap();
         archive.extract_to(&mut Collect::default()).unwrap();
+        archive
+            .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
+            .unwrap();
         // Extraction to a directory settles members on other threads.
-        let read = rars::ArchiveReadOptions::new()
-            .with_threads(threads)
-            .with_member_error_handler(&handler);
-        let parsed = ArchiveReader::read(&bytes).unwrap();
-        parsed
-            .extract_to_with_options(read, |_| Ok(Box::new(io::sink())))
-            .unwrap();
-        let mut to_dir = rars::ExtractDirOptions::new();
-        to_dir.read = read;
-        parsed
-            .extract_to_dir(dir.join(threads.to_string()), &to_dir)
-            .unwrap();
+        archive.extract_all(dir.join(threads.to_string())).unwrap();
         let failed = failed.into_inner().unwrap();
         assert!(!failed.is_empty());
         assert_eq!(failed, failed[..failed.len() / 4].repeat(4), "{threads}");

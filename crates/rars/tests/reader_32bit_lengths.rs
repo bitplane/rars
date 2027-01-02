@@ -1,7 +1,8 @@
+use crate::reading;
 use crate::vint;
 use vint::vint;
 
-use rars::{ArchiveReadOptions, ArchiveReader, Error};
+use rars::{Archive, Error, ReadOptions};
 use std::io;
 
 fn block(body: &[u8]) -> Vec<u8> {
@@ -13,11 +14,7 @@ fn block(body: &[u8]) -> Vec<u8> {
     block
 }
 
-fn advertised_member(
-    unpacked_size: u64,
-    compression_info: u64,
-    split_flags: u8,
-) -> rars::ParsedFile {
+fn advertised_member(unpacked_size: u64, compression_info: u64, split_flags: u8) -> Vec<u8> {
     let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
     bytes.extend_from_slice(&block(&[1, 0, u8::from(split_flags != 0)]));
 
@@ -30,7 +27,7 @@ fn advertised_member(
     file.extend(vint(compression_info));
     file.extend_from_slice(&[0, 1, b'x']);
     bytes.extend_from_slice(&block(&file));
-    ArchiveReader::read_owned(bytes).expect("the size declaration must parse")
+    bytes
 }
 
 fn assert_invalid_header(error: Error, expected: &'static str) {
@@ -56,23 +53,19 @@ fn compressed_declarations_exceeding_32_bit_usize_fail_before_decode() {
             "RAR 5 dictionary size overflows host address size",
         ),
     ] {
-        let archive = advertised_member(unpacked_size, compression_info, 0);
-        let file = archive.members().next().expect("one file");
+        let archive = Archive::open(advertised_member(unpacked_size, compression_info, 0))
+            .expect("the size declaration must parse");
+        let file = &archive.members().unwrap()[0];
         assert_eq!(file.meta.unpacked_size, unpacked_size);
         if usize::BITS >= 64 {
             continue;
         }
 
-        let options = ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
+        let options = ReadOptions::new().max_rar50_buffered_member_bytes(u64::MAX);
         assert_invalid_header(
             archive
-                .extract_to_with_options(options, |_| Ok(Box::new(io::sink())))
-                .unwrap_err(),
-            expected,
-        );
-        assert_invalid_header(
-            archive
-                .extract_to_parallel_buffered_with_options(options, |_| Ok(Box::new(io::sink())))
+                .with(|_| options.clone())
+                .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
                 .unwrap_err(),
             expected,
         );
@@ -82,7 +75,9 @@ fn compressed_declarations_exceeding_32_bit_usize_fail_before_decode() {
             advertised_member(unpacked_size, compression_info, 0x08),
         ];
         assert_invalid_header(
-            rars::extract_volumes_to_with_options(&volumes, options, |_| Ok(Box::new(io::sink())))
+            Archive::open_with_options(volumes, options)
+                .expect("the size declaration must parse")
+                .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
                 .unwrap_err(),
             expected,
         );

@@ -1,6 +1,7 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReader, ArchiveVersion, Builder};
+use crate::reading;
+use rars::{Archive, ArchiveVersion, Builder};
 
 use crate::scratch;
 
@@ -32,8 +33,8 @@ fn explicit_directories_survive_all_rar5_writer_paths() {
             let mut outputs = vec![builder.to_bytes().unwrap(), std::fs::read(path).unwrap()];
             outputs.extend(builder.volume_size(Some(4096)).build_volumes(None).unwrap());
             for bytes in outputs {
-                let archive = ArchiveReader::read_owned(bytes).unwrap();
-                let members: Vec<_> = archive.members().collect();
+                let archive = Archive::open(bytes).unwrap();
+                let members = archive.members().unwrap();
                 assert_eq!(members.len(), 3);
                 assert!(members[0].meta.is_directory);
                 assert_eq!(members[0].meta.file_attr, 0x10);
@@ -49,7 +50,7 @@ fn explicit_directories_survive_all_rar5_writer_paths() {
                 );
                 assert!(!members[2].meta.is_directory);
                 assert_eq!(
-                    archive.read_member(b"nested/file", None).unwrap().unwrap(),
+                    reading::read(&archive, b"nested/file").unwrap().unwrap(),
                     b"payload".repeat(20)
                 );
             }
@@ -86,8 +87,8 @@ fn rar15_directory_uses_legacy_directory_attributes() {
             None,
         )
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let member = archive.members().next().unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    let member = &archive.members().unwrap()[0];
     assert!(member.meta.is_directory);
     assert_eq!(member.meta.file_attr, 0x10);
     assert_eq!(

@@ -548,7 +548,7 @@ fn a_damaged_encrypted_legacy_header_resumes_whatever_type_it_decrypts_to() {
         builder.add_bytes(name.to_vec(), data, None, None).unwrap();
     }
     let whole = builder.to_bytes().unwrap();
-    let options = crate::ArchiveReadOptions::with_password(b"pw");
+    let options = crate::ArchiveReadOptions::with_optional_password(Some(b"pw"));
     let archive = crate::ArchiveReader::read_with_options(&whole, options).unwrap();
     let mut files = archive.as_rar15_40().unwrap().files();
     let at = files.nth(1).unwrap().block.offset;

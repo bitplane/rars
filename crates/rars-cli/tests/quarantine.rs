@@ -9,10 +9,7 @@ mod process;
 mod scratch;
 
 use process::run;
-use rars::{
-    Archive, ArchiveReader, ArchiveVersion, Builder, ExtractDirOptions, ExtractOptions,
-    MarkOfTheWeb,
-};
+use rars::{Archive, ArchiveVersion, Builder, ExtractOptions, MarkOfTheWeb};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -73,10 +70,8 @@ fn downloaded(root: &Path, corrupt: bool) -> std::path::PathBuf {
 #[test]
 fn the_library_quarantines_files_and_directories_by_default() {
     let root = scratch::case("quarantine-library");
-    let archive = ArchiveReader::read_path(downloaded(&root, false)).unwrap();
-    archive
-        .extract_to_dir(root.join("out"), &ExtractDirOptions::default())
-        .unwrap();
+    let archive = Archive::open(downloaded(&root, false)).unwrap();
+    archive.extract_all(root.join("out")).unwrap();
     for item in [
         "Tool.app",
         "Tool.app/Contents/MacOS",
@@ -90,9 +85,9 @@ fn the_library_quarantines_files_and_directories_by_default() {
         );
     }
     archive
-        .extract_to_dir(
+        .extract_all_with_options(
             root.join("off"),
-            &ExtractDirOptions::new().with_motw(MarkOfTheWeb::Off),
+            ExtractOptions::new().mark_of_the_web(MarkOfTheWeb::Off),
         )
         .unwrap();
     assert_eq!(
@@ -103,33 +98,11 @@ fn the_library_quarantines_files_and_directories_by_default() {
 }
 
 #[test]
-fn an_archive_marks_what_it_extracts_as_asked() {
-    let root = scratch::case("quarantine-archive");
-    let archive = Archive::open(downloaded(&root, false)).unwrap();
-    for (out, options, mark) in [
-        ("marked", ExtractOptions::new(), Some(QUARANTINE)),
-        (
-            "off",
-            ExtractOptions::new().mark_of_the_web(MarkOfTheWeb::Off),
-            None,
-        ),
-    ] {
-        archive
-            .extract_all_with_options(root.join(out), options)
-            .unwrap();
-        assert_eq!(
-            quarantine(&root.join(out).join("notes.txt")).as_deref(),
-            mark
-        );
-    }
-}
-
-#[test]
 fn what_a_failed_run_keeps_is_quarantined() {
     let root = scratch::case("quarantine-failed-run");
-    ArchiveReader::read_path(downloaded(&root, true))
+    Archive::open(downloaded(&root, true))
         .unwrap()
-        .extract_to_dir(root.join("out"), &ExtractDirOptions::default())
+        .extract_all(root.join("out"))
         .unwrap_err();
     assert_eq!(
         quarantine(&root.join("out/Tool.app/Contents/MacOS/tool")).as_deref(),

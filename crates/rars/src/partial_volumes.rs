@@ -16,7 +16,7 @@ pub enum MissingPart {
     Both,
 }
 
-/// A split member [`drop_incomplete_members`] removed because part of it is missing.
+/// A split member that isn't read because a volume with part of it is missing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IncompleteMember {
@@ -37,27 +37,7 @@ impl IncompleteMember {
     }
 }
 
-/// Removes the fragments of every split member whose start or end lies
-/// outside `volumes`, and returns those members in archive order.
-///
-/// `volumes` are consecutive volumes of one set, as the volume functions take
-/// them, but the set may begin late or end early. Afterwards every member
-/// left starts and ends inside them, so they can be tested or extracted as
-/// usual: with [`crate::test_volumes_with_options_and_callback`] and
-/// [`crate::extract_volumes_with_links`], or on its own for a single volume.
-/// A complete set loses nothing. A continuation that does not match the
-/// member before it (a different method, encryption or known size) is taken
-/// as a break in the set: the member before it is missing its end, and the
-/// continuation its start. Archives that are not volumes are left alone.
-pub fn drop_incomplete_members(volumes: &mut [ParsedFile]) -> Vec<IncompleteMember> {
-    let (incomplete, fragments) = find_incomplete_members(&*volumes, &[]);
-    for (index, end) in fragments {
-        remove_file(&mut volumes[index], end);
-    }
-    incomplete
-}
-
-/// [`drop_incomplete_members`], where no member goes on into a volume in `after_gaps`.
+/// Removes the fragments that [`find_incomplete_members`] finds.
 #[cfg(feature = "write")]
 pub(crate) fn drop_incomplete(volumes: &mut [std::sync::Arc<ParsedFile>], after_gaps: &[usize]) {
     let (_, fragments) = find_incomplete_members(volumes.iter().map(|v| &**v), after_gaps);
@@ -66,8 +46,10 @@ pub(crate) fn drop_incomplete(volumes: &mut [std::sync::Arc<ParsedFile>], after_
     }
 }
 
-/// What [`drop_incomplete_members`] removes: the members, and the volume and end of each fragment.
-/// No member goes on into a volume in `after_gaps`, whatever its headers match.
+/// The split members whose start or end lies outside `volumes`, and the volume and end of each
+/// fragment of them. A continuation that doesn't match the member before it (another method,
+/// encryption or known size) is a break in the set: that member lacks its end, and the
+/// continuation its start. No member goes on into a volume in `after_gaps`, whatever its headers match.
 pub(crate) fn find_incomplete_members<'v>(
     volumes: impl IntoIterator<Item = &'v ParsedFile>,
     after_gaps: &[usize],
@@ -112,7 +94,8 @@ pub(crate) fn find_incomplete_members<'v>(
 /// volume before, and returns whether that member goes on into the next volume.
 /// For a set read from a later volume, as its volumes arrive: while this returns
 /// true, the next volume starts with more of the same member.
-pub fn drop_leading_fragment(volume: &mut ParsedFile) -> bool {
+#[cfg(feature = "write")]
+pub(crate) fn drop_leading_fragment(volume: &mut ParsedFile) -> bool {
     let (Some(first), _) = split_ends(volume) else {
         return false;
     };
@@ -256,6 +239,7 @@ fn edges(mut files: impl Iterator<Item = Fragment>) -> Option<(Fragment, Option<
     Some((first, files.last()))
 }
 
+#[cfg(feature = "write")]
 fn remove_file(volume: &mut ParsedFile, end: End) {
     fn position<T>(items: &[T], is_file: impl Fn(&T) -> bool, end: End) -> Option<usize> {
         match end {

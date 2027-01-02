@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rars::rar50::{repair_inline_recovery_bytes, Rev5Volume, Rev5VolumeMeta};
+use rars::rar50::{Rev5Volume, Rev5VolumeMeta};
 use rars::recovery::rar5::{
     build_structural_inline_recovery_data, repair_inline_recovery_archive,
     repair_inline_recovery_prefix,
@@ -15,7 +15,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = Rev5VolumeMeta::parse(raw);
     let _ = Rev5Volume::parse(raw);
     let _ = repair_inline_recovery_archive(raw);
-    let _ = repair_inline_recovery_bytes(raw);
+    let _ = rars::repair(raw.to_vec());
 
     if raw.len() < 3 {
         return;

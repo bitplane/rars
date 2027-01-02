@@ -1,6 +1,7 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReader, ArchiveVersion, Builder, FileTimes, Timestamp};
+use crate::reading;
+use rars::{Archive, ArchiveVersion, Builder, FileTimes, Timestamp};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::scratch;
@@ -56,8 +57,8 @@ fn the_stored_view_names_each_familys_own_form() {
         builder
             .add_bytes(b"none".to_vec(), vec![], None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let members: Vec<_> = archive.members().collect();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let members = archive.members().unwrap();
         let expected = match archive.family() {
             ArchiveFamily::Rar50Plus => StoredTimestamp::UnixSeconds(1_700_000_000),
             _ => StoredTimestamp::DosLocal(rars::timestamp::dos_time(time).unwrap()),
@@ -83,11 +84,7 @@ fn filetime(ticks: u64) -> Option<Timestamp> {
 }
 
 fn only_member(bytes: Vec<u8>) -> rars::ArchiveMember {
-    ArchiveReader::read_owned(bytes)
-        .unwrap()
-        .members()
-        .next()
-        .unwrap()
+    Archive::open(bytes).unwrap().members().unwrap()[0].clone()
 }
 
 #[test]
@@ -206,21 +203,15 @@ fn fractional_mtime_survives_all_rar5_output_paths() {
         let mut outputs = vec![builder.to_bytes().unwrap(), std::fs::read(path).unwrap()];
         outputs.extend(builder.volume_size(Some(4096)).build_volumes(None).unwrap());
         for bytes in outputs {
-            let archive = ArchiveReader::read_with_options(
-                &bytes,
-                password.as_deref().map_or_else(
-                    rars::ArchiveReadOptions::default,
-                    rars::ArchiveReadOptions::with_password,
-                ),
-            )
-            .unwrap();
-            let meta = archive.members().next().unwrap().meta;
+            let archive =
+                Archive::open_with_options(bytes, reading::password(password.as_deref())).unwrap();
+            let meta = &archive.members().unwrap()[0].meta;
             assert_eq!(meta.modification_time(), at(1_700_000_002, 704_088_300));
             archive
-                .extract_to(password.as_deref(), |meta| {
+                .extract_to(reading::writers(|meta| {
                     assert_eq!(meta.modified, at(1_700_000_002, 704_088_300));
                     Ok(Box::new(std::io::sink()))
-                })
+                }))
                 .unwrap();
         }
     }
@@ -246,27 +237,23 @@ fn a_rar5_time_past_32_bits_reads_back_everywhere_a_nearer_one_does() {
             Some(rars::StoredTimestamp::Filetime(ticks))
         );
 
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         let mut seen = Vec::new();
         archive
-            .extract_to(None, |meta| {
+            .extract_to(reading::writers(|meta| {
                 seen.push(meta.modified);
                 Ok(Box::new(std::io::sink()))
-            })
+            }))
             .unwrap();
-        let volumes: Vec<_> = builder
-            .volume_size(Some(512))
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-            .collect();
+        let volumes = builder.volume_size(Some(512)).build_volumes(None).unwrap();
         assert!(volumes.len() > 1);
-        rars::extract_volumes_to(&volumes, None, |meta| {
-            seen.push(meta.modified);
-            Ok(Box::new(std::io::sink()))
-        })
-        .unwrap();
+        Archive::open(volumes)
+            .unwrap()
+            .extract_to(reading::writers(|meta| {
+                seen.push(meta.modified);
+                Ok(Box::new(std::io::sink()))
+            }))
+            .unwrap();
         assert_eq!(seen, [time, time]);
     }
 }
@@ -279,20 +266,17 @@ fn split_volume_extraction_retains_fractional_mtime() {
     builder
         .add_bytes(b"file".to_vec(), vec![42; 2048], at(123, 987_654_321), None)
         .unwrap();
-    let volumes: Vec<_> = builder
-        .build_volumes(None)
-        .unwrap()
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect();
+    let volumes = builder.build_volumes(None).unwrap();
     assert!(volumes.len() > 1);
     let mut opened = 0;
-    rars::extract_volumes_to(&volumes, None, |meta| {
-        opened += 1;
-        assert_eq!(meta.modified, at(123, 987_654_321));
-        Ok(Box::new(std::io::sink()))
-    })
-    .unwrap();
+    Archive::open(volumes)
+        .unwrap()
+        .extract_to(reading::writers(|meta| {
+            opened += 1;
+            assert_eq!(meta.modified, at(123, 987_654_321));
+            Ok(Box::new(std::io::sink()))
+        }))
+        .unwrap();
     assert_eq!(opened, 1);
 }
 
@@ -321,31 +305,27 @@ fn extraction_retains_missing_and_epoch_times_in_single_and_split_archives() {
                     None,
                 )
                 .unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
             let check = |meta: &rars::ExtractedEntryMeta| {
                 assert_eq!(meta.modified, time.map(Timestamp::from_unix_seconds));
             };
             archive
-                .extract_to(None, |meta| {
+                .extract_to(reading::writers(|meta| {
                     check(meta);
                     Ok(Box::new(std::io::sink()))
-                })
+                }))
                 .unwrap();
-            let volumes: Vec<_> = builder
-                .volume_size(Some(512))
-                .build_volumes(None)
-                .unwrap()
-                .into_iter()
-                .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-                .collect();
+            let volumes = builder.volume_size(Some(512)).build_volumes(None).unwrap();
             assert!(volumes.len() > 1);
             let mut opened = 0;
-            rars::extract_volumes_to(&volumes, None, |meta| {
-                opened += 1;
-                check(meta);
-                Ok(Box::new(std::io::sink()))
-            })
-            .unwrap();
+            Archive::open(volumes)
+                .unwrap()
+                .extract_to(reading::writers(|meta| {
+                    opened += 1;
+                    check(meta);
+                    Ok(Box::new(std::io::sink()))
+                }))
+                .unwrap();
             assert_eq!(opened, 1);
         }
     }
@@ -383,13 +363,13 @@ fn complete_file_times_survive_streaming_and_volume_paths() {
         let mut outputs = vec![builder.to_bytes().unwrap()];
         outputs.extend(builder.volume_size(Some(4096)).build_volumes(None).unwrap());
         for bytes in outputs {
-            let archive = ArchiveReader::read_owned(bytes).unwrap();
+            let archive = Archive::open(bytes).unwrap();
             assert_eq!(
-                archive.members().next().unwrap().times().unwrap(),
+                archive.members().unwrap()[0].times().unwrap(),
                 expected.unwrap_or(times)
             );
             assert_eq!(
-                archive.read_member(b"file", None).unwrap().unwrap(),
+                reading::read(&archive, b"file").unwrap().unwrap(),
                 b"payload"
             );
         }

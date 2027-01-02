@@ -1,7 +1,8 @@
 #![cfg(feature = "write")]
 
+use crate::reading;
 use crate::scratch;
-use rars::{ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile};
+use rars::{Archive, ArchiveVersion, Builder, Error};
 
 fn stored(version: ArchiveVersion, encrypted: bool, volumes: bool) -> Vec<Vec<u8>> {
     let mut builder = Builder::new(version)
@@ -53,17 +54,18 @@ fn rar13_stored_members_reject_incorrect_declared_lengths_even_when_checksum_mat
                 let mut malformed = original.clone();
                 let file_start = usize::from(u16::from_le_bytes([malformed[4], malformed[5]]));
                 malformed[file_start + 4..file_start + 8].copy_from_slice(&declared.to_le_bytes());
-                let archive = ArchiveReader::read_owned(malformed).unwrap();
+                let archive = Archive::open(malformed).unwrap();
+                let error = reading::read_at(&archive.with(|_| reading::password(password)), 0)
+                    .unwrap_err();
+                // Nothing else has proven the password.
                 assert!(
-                    archive.read_member_at(0, password).is_err(),
-                    "{version:?}, encrypted={encrypted}, declared={declared}"
+                    match error.root_cause() {
+                        Error::WrongPasswordOrCorruptData => encrypted,
+                        Error::InvalidHeader(_) => !encrypted,
+                        _ => false,
+                    },
+                    "{version:?}, encrypted={encrypted}, declared={declared}: {error:?}"
                 );
-                if let ParsedFile::Rar13(archive) = archive {
-                    let error = archive.entries[0]
-                        .write_to(&archive, password, &mut std::io::sink())
-                        .unwrap_err();
-                    assert!(matches!(error.root_cause(), Error::InvalidHeader(_)));
-                }
             }
         }
     }
@@ -76,14 +78,14 @@ fn rar13_stored_path_sources_reject_short_successful_copies() {
         let original = stored(version, false, false).pop().unwrap();
         let path = scratch.join("archive.rar");
         std::fs::write(&path, &original).unwrap();
-        let archive = ArchiveReader::read_path(&path).unwrap();
+        let archive = Archive::open(&path).unwrap();
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .unwrap()
             .set_len((original.len() - 255) as u64)
             .unwrap();
-        let error = archive.read_member_at(0, None).unwrap_err();
+        let error = reading::read_at(&archive, 0).unwrap_err();
         assert!(matches!(
             error.root_cause(),
             Error::Io(io) if io.kind == std::io::ErrorKind::UnexpectedEof
@@ -100,25 +102,14 @@ fn rar13_split_stored_members_verify_reassembled_length() {
             }
             let mut bytes = stored(version, encrypted, true);
             assert!(bytes.len() > 1);
-            let valid: Vec<_> = bytes
-                .iter()
-                .map(|bytes| ArchiveReader::read(bytes).unwrap())
-                .collect();
-            let password = encrypted.then_some(b"secret".as_slice());
-            assert_eq!(
-                rars::read_volume_member_at(&valid, 0, password)
-                    .unwrap()
-                    .unwrap(),
-                vec![0; 256]
-            );
+            let options = reading::password(encrypted.then_some(b"secret".as_slice()));
+            let valid = Archive::open_with_options(bytes.clone(), options.clone()).unwrap();
+            assert_eq!(reading::read_at(&valid, 0).unwrap(), vec![0; 256]);
             let last = bytes.last_mut().unwrap();
             let file_start = usize::from(u16::from_le_bytes([last[4], last[5]]));
             last[file_start + 4..file_start + 8].copy_from_slice(&1u32.to_le_bytes());
-            let archives: Vec<_> = bytes
-                .into_iter()
-                .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-                .collect();
-            assert!(rars::read_volume_member_at(&archives, 0, password).is_err());
+            let archive = Archive::open_with_options(bytes, options).unwrap();
+            assert!(reading::read_at(&archive, 0).is_err());
         }
     }
 }
@@ -132,25 +123,26 @@ fn rar13_split_stored_path_sources_reject_truncation() {
                 continue;
             }
             let bytes = stored(version, encrypted, true);
-            let archives: Vec<_> = bytes
+            let paths: Vec<_> = bytes
                 .iter()
                 .enumerate()
                 .map(|(index, bytes)| {
                     let path = scratch.join(format!("part-{index}.rar"));
                     std::fs::write(&path, bytes).unwrap();
-                    ArchiveReader::read_path(&path).unwrap()
+                    path
                 })
                 .collect();
+            let options = reading::password(encrypted.then_some(b"secret".as_slice()));
+            let archive = Archive::open_with_options(paths.clone(), options).unwrap();
+            let member = &archive.members().unwrap()[0];
             let index = bytes.len() - 1;
-            let path = scratch.join(format!("part-{index}.rar"));
             std::fs::OpenOptions::new()
                 .write(true)
-                .open(path)
+                .open(&paths[index])
                 .unwrap()
                 .set_len((bytes[index].len() - 1) as u64)
                 .unwrap();
-            let password = encrypted.then_some(b"secret".as_slice());
-            assert!(rars::read_volume_member_at(&archives, 0, password).is_err());
+            assert!(archive.read(member).is_err());
         }
     }
 }

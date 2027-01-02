@@ -6,7 +6,7 @@
 
 use super::{write_seekable_archive_to, StreamingEntry, WriterOptions};
 use crate::{
-    ArchiveReader, ArchiveVersion, Builder, EntrySource, FeatureSet, MemberCoding, WriterResources,
+    Archive, ArchiveVersion, Builder, EntrySource, FeatureSet, MemberCoding, WriterResources,
 };
 use std::cell::Cell;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -135,8 +135,13 @@ fn write_to_path_streams_a_large_member_as_a_seekable_archive_does() {
         built.len()
     );
     assert!(built == std::fs::read(&seekable).unwrap());
-    let archive = ArchiveReader::read_owned(built).unwrap();
-    assert!(archive.read_member(b"large.bin", None).unwrap().unwrap() == *data);
+    let archive = Archive::open(built).unwrap();
+    assert!(
+        archive
+            .read(archive.get(b"large.bin").unwrap().unwrap())
+            .unwrap()
+            == *data
+    );
 }
 
 #[test]

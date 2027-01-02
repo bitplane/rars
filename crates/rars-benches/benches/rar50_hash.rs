@@ -1,6 +1,6 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions};
-use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet};
+use rars::{Archive, ArchiveVersion, EntrySource, FeatureSet};
 use std::{hint::black_box, sync::Arc, time::Duration};
 
 fn hashes(c: &mut Criterion) {
@@ -19,13 +19,16 @@ fn hashes(c: &mut Criterion) {
             ))
             .finish()
             .expect("hash benchmark archive should encode");
-        let archive = ArchiveReader::read_owned(bytes).expect("benchmark archive should parse");
+        let archive = Archive::open(bytes).expect("benchmark archive should parse");
         let raw = archive.as_rar50().unwrap();
         let file = raw.files().next().unwrap();
         assert_eq!(file.hash.as_ref().unwrap().hash_type, 0);
         assert_eq!(file.hash.as_ref().unwrap().data.len(), 32);
         file.verify_hash(&data).unwrap();
-        assert_eq!(&*archive.read_member_at(0, None).unwrap().unwrap(), &*data);
+        assert_eq!(
+            &*archive.read(&archive.members().unwrap()[0]).unwrap(),
+            &*data
+        );
 
         group.throughput(Throughput::Bytes(size as u64));
         group.bench_with_input(BenchmarkId::from_parameter(size), &data, |b, data| {

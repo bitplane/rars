@@ -10,10 +10,10 @@
 #![cfg(all(feature = "write", feature = "encryption"))]
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
-use crate::rewriting::Rewriting;
+use crate::reading;
 use rars::crypto::rar50::{Rar50Cipher, Rar50Keys};
 use rars::rar50::{Archive as Rar50Archive, Block};
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ParsedFile, ReadOptions, RewriteMode};
+use rars::{Archive, ReadOptions, RewriteMode};
 
 use crate::fixtures::fixture;
 
@@ -114,9 +114,8 @@ fn rar7_header_encrypted_archive_with_quick_open_passes_the_preflight() {
     // RAR's own record: two headers, encrypted as they stand in the archive.
     assert_eq!(quick_open_records(&source), file_headers(&source));
     let archive =
-        ArchiveReader::read_with_options(&source, ArchiveReadOptions::with_password(PASSWORD))
-            .unwrap();
-    let issues = archive.rewrite_issues();
+        Archive::open_with_options(source.clone(), ReadOptions::new().password(PASSWORD)).unwrap();
+    let issues = archive.rewrite_preservation_issues();
     assert!(issues.is_empty(), "{issues:?}");
 }
 
@@ -133,7 +132,7 @@ fn rewritten(source: &[u8], edit: impl FnOnce(&mut rars::Builder)) -> Vec<u8> {
 
 fn assert_keeps_everything(bytes: &[u8], members: &[(&[u8], usize, u32)]) {
     // The headers stay encrypted.
-    let error = ArchiveReader::read_with_options(bytes, ArchiveReadOptions::new()).unwrap_err();
+    let error = Archive::open_with_options(bytes.to_vec(), ReadOptions::new()).unwrap_err();
     assert_eq!(error.kind(), rars::ErrorKind::PasswordRequired);
     let archive = parsed(bytes);
     assert!(archive.main.encrypted_headers);
@@ -156,19 +155,23 @@ fn assert_keeps_everything(bytes: &[u8], members: &[(&[u8], usize, u32)]) {
         .check_password(&encryption.check_value.unwrap())
         .unwrap();
     let reader =
-        ArchiveReader::read_with_options(bytes, ArchiveReadOptions::with_password(PASSWORD))
-            .unwrap();
-    reader.test(Some(PASSWORD)).unwrap();
-    let names: Vec<_> = reader.members().map(|member| member.meta.name).collect();
+        Archive::open_with_options(bytes.to_vec(), ReadOptions::new().password(PASSWORD)).unwrap();
+    reader.test().unwrap();
+    let names: Vec<_> = reader
+        .members()
+        .unwrap()
+        .iter()
+        .map(|member| member.meta.name.clone())
+        .collect();
     let expected: Vec<_> = members.iter().map(|(name, ..)| name.to_vec()).collect();
     assert_eq!(names, expected);
     for (name, size, crc) in members {
-        let data = reader.read_member(name, Some(PASSWORD)).unwrap().unwrap();
+        let data = reading::read(&reader, name).unwrap().unwrap();
         assert_eq!(data.len(), *size);
         assert_eq!(crc32fast::hash(&data), *crc);
     }
     // What was written can be rewritten again.
-    let issues = reader.rewrite_issues();
+    let issues = reader.rewrite_preservation_issues();
     assert!(issues.is_empty(), "{issues:?}");
 }
 
@@ -199,15 +202,16 @@ fn rar7_header_encrypted_archive_rewrites_with_its_quick_open_record() {
 
     // A producer block with a file after it, other than first, is not
     // rars's own layout.
-    let mut misplaced = parsed(&renamed);
-    let producer = misplaced
-        .blocks
-        .iter()
-        .position(|block| matches!(block, Block::Service(service) if service.name == b"RARS"))
-        .unwrap();
-    let block = misplaced.blocks.remove(producer);
-    misplaced.blocks.insert(1, block);
-    let issues = ParsedFile::Rar50Plus(misplaced).rewrite_issues();
+    let archive = parsed(&renamed);
+    let first = archive.files().next().unwrap().block.data_range.end;
+    let producer = archive.services().find(|service| service.name == b"RARS");
+    let producer = &producer.unwrap().block;
+    let mut misplaced = renamed;
+    misplaced[first..producer.data_range.end]
+        .rotate_right(producer.data_range.end - producer.offset);
+    let options = ReadOptions::new().password(PASSWORD);
+    let misplaced = Archive::open_with_options(misplaced, options).unwrap();
+    let issues = misplaced.rewrite_preservation_issues();
     assert!(
         issues
             .iter()

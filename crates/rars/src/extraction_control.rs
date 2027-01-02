@@ -30,9 +30,6 @@ pub enum ExtractionErrorAction {
     Continue,
 }
 
-pub(crate) type ErrorHandler<'a> =
-    dyn FnMut(&ArchiveMember, &Error) -> Result<ExtractionErrorAction> + 'a;
-
 /// Completes a writer after all its data has been written and verified.
 pub(crate) fn flush_verified(
     control: &crate::read_control::ReadControl,
@@ -158,23 +155,20 @@ impl PasswordProof {
 }
 
 /// `None` when the member succeeded. Otherwise asks a handler whether to carry
-/// on past it: the one passed to [`crate::ParsedFile::extract_with_control_and_errors`],
-/// which refuses solid members, or else the one in the read options. With
-/// neither, or when the handler aborts, returns the error.
+/// on past it, and returns the error without one, or when it aborts.
 pub(crate) fn finish_member(
-    handler: &mut Option<&mut ErrorHandler<'_>>,
     options: ArchiveReadOptions<'_>,
     member: impl Fn() -> ArchiveMember,
     solid: bool,
     proof: &PasswordProof,
     result: Result<()>,
 ) -> Result<Option<Resume>> {
-    finish(handler, options, member, solid, proof, result, false)
+    finish(options, member, solid, proof, result, false)
 }
 
 /// [`finish_member`] for a member split across volumes, once the volume
 /// holding its end has been read, so that the walk can carry on past it.
-/// Only the handler in the read options is asked, and never about a limit.
+/// The handler is never asked about a limit.
 pub(crate) fn finish_split_member(
     options: ArchiveReadOptions<'_>,
     member: impl Fn() -> ArchiveMember,
@@ -185,12 +179,11 @@ pub(crate) fn finish_split_member(
     if error.kind() == crate::ErrorKind::ResourceLimit {
         return Err(error);
     }
-    finish(&mut None, options, member, solid, proof, Err(error), true)
+    finish(options, member, solid, proof, Err(error), true)
         .map(|resume| resume.expect("a failed member resumes or fails"))
 }
 
 fn finish(
-    handler: &mut Option<&mut ErrorHandler<'_>>,
     options: ArchiveReadOptions<'_>,
     member: impl Fn() -> ArchiveMember,
     solid: bool,
@@ -198,7 +191,7 @@ fn finish(
     result: Result<()>,
     split: bool,
 ) -> Result<Option<Resume>> {
-    let resume = settle(handler, options, &member, solid, proof, result, split)?;
+    let resume = settle(options, &member, solid, proof, result, split)?;
     let outcome = match resume {
         None => MemberOutcome::Verified,
         Some(_) => MemberOutcome::Failed,
@@ -208,7 +201,6 @@ fn finish(
 }
 
 fn settle(
-    handler: &mut Option<&mut ErrorHandler<'_>>,
     options: ArchiveReadOptions<'_>,
     member: impl FnOnce() -> ArchiveMember,
     solid: bool,
@@ -220,30 +212,22 @@ fn settle(
         proof.verified(&options, member);
         return Ok(None);
     };
-    let explicit = handler.is_some();
     if error.kind() == crate::ErrorKind::Cancelled
         || (error.kind() == crate::ErrorKind::ResourceLimit
-            && (explicit || solid || !is_member_local_limit(&error)))
+            && (solid || !is_member_local_limit(&error)))
     {
         return Err(error);
     }
-    if explicit && solid {
+    let Some(MemberErrorHandler(handler)) = options.member_errors else {
         return Err(error);
-    }
-    if !explicit && options.member_errors.is_none() {
-        return Err(error);
-    }
+    };
     options.check_cancelled()?;
     let member = member();
     if !split && (member.meta.is_split_before || member.meta.is_split_after) {
         return Err(error);
     }
     let error = proof.weigh(&member, error);
-    let action = match (handler.as_mut(), options.member_errors) {
-        (Some(handler), _) => handler(&member, &error)?,
-        (None, Some(MemberErrorHandler(handler))) => handler(&member, &error)?,
-        (None, None) => unreachable!("checked above"),
-    };
+    let action = handler(&member, &error)?;
     options.check_cancelled()?;
     match action {
         ExtractionErrorAction::Abort => Err(error),
@@ -260,7 +244,7 @@ pub(crate) fn finish_independent(
     proof: &PasswordProof,
     result: Result<()>,
 ) -> Result<()> {
-    finish_member(&mut None, options, member, false, proof, result).map(|_| ())
+    finish_member(options, member, false, proof, result).map(|_| ())
 }
 
 /// Whether a worker's error is held for the member error handler, to be

@@ -3,16 +3,12 @@
 use crate::{ArchiveMemberMeta, AttrSource, ParsedFile};
 use std::collections::HashSet;
 
-impl ParsedFile {
-    /// Decodes comments in member order with one metadata traversal. Like
-    /// `member_comment_at`, this does not retain resource limits from parsing.
-    pub fn member_comments(&self, password: Option<&[u8]>) -> crate::Result<Vec<Option<Vec<u8>>>> {
-        self.member_comments_with_options(crate::ArchiveReadOptions::with_optional_password(
-            password,
-        ))
-    }
+#[cfg(test)]
+#[path = "rewrite_preflight_tests.rs"]
+mod preflight_tests;
 
-    /// [`Self::member_comments`] under per-comment output limits, decoder limits and cancellation.
+impl ParsedFile {
+    /// Each member's comment, in archive order.
     pub fn member_comments_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
@@ -71,22 +67,6 @@ impl ParsedFile {
         }
     }
 
-    /// Decodes a member comment by original archive index, including directories.
-    /// Missing comments return `None`; an invalid index returns `EntryNotFound`.
-    /// Duplicate RAR5 CMT records are refused rather than silently dropping one.
-    /// This helper does not retain parsing/extraction resource policies.
-    pub fn member_comment_at(
-        &self,
-        index: usize,
-        password: Option<&[u8]>,
-    ) -> crate::Result<Option<Vec<u8>>> {
-        self.member_comment_at_with_options(
-            index,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
-    }
-
-    /// [`Self::member_comment_at`] under per-call output limits, decoder limits and cancellation.
     pub fn member_comment_at_with_options(
         &self,
         index: usize,
@@ -155,21 +135,6 @@ impl ParsedFile {
         }
     }
 
-    /// Decode the native target bytes carried as a legacy Unix symlink payload.
-    /// This never follows a filesystem link. Payload integrity is checked, and a
-    /// target larger than 64 KiB is refused before decoding.
-    pub fn legacy_symlink_target_at(
-        &self,
-        index: usize,
-        password: Option<&[u8]>,
-    ) -> crate::Result<Option<Vec<u8>>> {
-        self.legacy_symlink_target_at_with_options(
-            index,
-            crate::ArchiveReadOptions::with_optional_password(password),
-        )
-    }
-
-    /// [`Self::legacy_symlink_target_at`] under per-call output limits, decoder limits and cancellation.
     pub fn legacy_symlink_target_at_with_options(
         &self,
         index: usize,
@@ -190,88 +155,6 @@ impl ParsedFile {
             .ok_or(crate::Error::EntryNotFound)?;
         crate::extraction_links::validate_legacy_target(&target, &meta.name)?;
         Ok(Some(target))
-    }
-
-    /// Decode all legacy Unix link targets with one controlled traversal.
-    /// Results follow original member order, including `None` for directories,
-    /// ordinary files and modern redirections. No payloads are read when there
-    /// are no legacy links. This never follows filesystem links.
-    ///
-    /// Independent non-link payloads are skipped. Solid predecessors through the
-    /// last link are decoded and verified, but discarded. All collected targets
-    /// must pass integrity and target validation before any are returned, and one
-    /// larger than 64 KiB is refused before anything is decoded. Targets
-    /// are retained in memory; this password-only helper uses default extraction
-    /// policies and does not retain limits supplied during parsing.
-    pub fn legacy_symlink_targets(
-        &self,
-        password: Option<&[u8]>,
-    ) -> crate::Result<Vec<Option<Vec<u8>>>> {
-        self.legacy_symlink_targets_with_options(crate::ArchiveReadOptions::with_optional_password(
-            password,
-        ))
-    }
-
-    /// [`Self::legacy_symlink_targets`] under per-call output limits, decoder limits and cancellation.
-    pub fn legacy_symlink_targets_with_options(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-    ) -> crate::Result<Vec<Option<Vec<u8>>>> {
-        use crate::{Error, ExtractionDecision, SharedBuffer};
-        use std::sync::{Arc, Mutex};
-
-        let ParsedFile::Rar15To40(legacy) = self else {
-            return Ok(self.members().map(|_| None).collect());
-        };
-        let members: Vec<_> = self.members().collect();
-        let Some(last) = members
-            .iter()
-            .rposition(|member| member.is_legacy_unix_symlink())
-        else {
-            return Ok((0..members.len()).map(|_| None).collect());
-        };
-        for member in members.iter().filter(|m| m.is_legacy_unix_symlink()) {
-            let meta = &member.meta;
-            crate::extraction_links::check_legacy_target_size(meta.unpacked_size, &meta.name)?;
-        }
-        let mut targets: Vec<Option<SharedBuffer>> = (0..members.len()).map(|_| None).collect();
-        let solid = legacy.main.is_solid();
-        let mut index = 0;
-        self.extract_with_control(options, |member| {
-            let current = index;
-            index += 1;
-            if current > last {
-                return Ok(ExtractionDecision::Stop);
-            }
-            // Finding a legacy link above confines this traversal to
-            // RAR1.5–4, whose member metadata has no redirection flag.
-            if member.is_legacy_unix_symlink() {
-                let bytes = Arc::new(Mutex::new(Some(Vec::new())));
-                targets[current] = Some(SharedBuffer(bytes.clone()));
-                Ok(ExtractionDecision::Extract(Box::new(SharedBuffer(bytes))))
-            } else if solid && !member.meta.is_directory {
-                Ok(ExtractionDecision::Extract(Box::new(std::io::sink())))
-            } else {
-                Ok(ExtractionDecision::Skip)
-            }
-        })?;
-        targets
-            .into_iter()
-            .zip(members)
-            .map(|(target, member)| {
-                if !member.is_legacy_unix_symlink() {
-                    return Ok(None);
-                }
-                let target =
-                    target
-                        .and_then(|target| target.lock().take())
-                        .ok_or(Error::InvalidHeader(
-                            "legacy link target disappeared while reading",
-                        ))?;
-                crate::extraction_links::validate_legacy_target(&target, &member.meta.name)?;
-                Ok(Some(target))
-            })
-            .collect()
     }
 
     /// Configure a builder with supported source format, solid and encryption settings.

@@ -1,8 +1,9 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReader, ArchiveVersion, Builder, EntrySource, MemberCoding, WriterResources};
+use rars::{Archive, ArchiveVersion, Builder, EntrySource, MemberCoding, WriterResources};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom};
 
+use crate::reading;
 use crate::scratch;
 use crate::unrar;
 
@@ -94,13 +95,18 @@ fn sized_round_trip(
     }
     .unwrap_or_else(|error| panic!("{target} {coding:?} of {size} bytes: {error}"));
 
-    let archive = ArchiveReader::read_path(&path).unwrap();
+    let archive = Archive::open(&path).unwrap();
     let sizes: Vec<_> = archive
         .members()
+        .unwrap()
+        .iter()
         .map(|member| member.meta.unpacked_size)
         .collect();
     assert_eq!(sizes, [size], "{target}");
-    archive.test(password).unwrap();
+    archive
+        .with(|_| reading::password(password))
+        .test()
+        .unwrap();
 
     if let Some(mut unrar) = unrar::command() {
         unrar.arg("t");
@@ -223,12 +229,14 @@ fn rar5_members_over_4_gib_round_trip() {
             .unwrap();
         builder.write_to_path(&path, None).unwrap();
 
-        let archive = ArchiveReader::read_path(&path).unwrap();
+        let archive = Archive::open(&path).unwrap();
         let sizes: Vec<_> = archive
             .members()
+            .unwrap()
+            .iter()
             .map(|member| member.meta.unpacked_size)
             .collect();
         assert_eq!(sizes, [SIZE], "store {store}");
-        archive.test(None).unwrap();
+        archive.test().unwrap();
     }
 }

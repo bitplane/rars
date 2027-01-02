@@ -3,7 +3,9 @@
 //! Volume sets with volumes missing: the members wholly inside the volumes
 //! present still read, and the split ones are named.
 
+use crate::archive_sets::later;
 use crate::data;
+use crate::reading;
 use crate::sinks;
 use data::half_noise;
 use sinks::CollectByName;
@@ -11,9 +13,8 @@ use sinks::CollectByName;
 use crate::family_writers::rar15_40::{write_volumes_to, StreamingEntry};
 use rars::rar15_40::{CollectedVolumes, EntrySource};
 use rars::{
-    drop_incomplete_members, drop_leading_fragment, extract_volumes_to_with_options,
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, FeatureSet, MemberCoding,
-    MissingPart, ParsedFile, WriterResources,
+    Archive, ArchiveVersion, Builder, FeatureSet, MemberCoding, MissingPart, ReadOptions,
+    VolumeStart, WriterResources,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -110,20 +111,18 @@ fn sets() -> Vec<(String, Members, Vec<Vec<u8>>)> {
     sets
 }
 
-fn parse(volumes: &[Vec<u8>]) -> Vec<ParsedFile> {
-    volumes
-        .iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes.clone()).unwrap())
-        .collect()
+fn partial(volumes: &[Vec<u8>]) -> Archive<'static> {
+    Archive::open_with_options(volumes, ReadOptions::new().leave_out_incomplete(true)).unwrap()
 }
 
 /// The volumes holding part of each member, read from the complete set.
-fn placement(archives: &[ParsedFile]) -> BTreeMap<Vec<u8>, Range<usize>> {
+fn placement(volumes: &[Vec<u8>]) -> BTreeMap<Vec<u8>, Range<usize>> {
     let mut placement: BTreeMap<Vec<u8>, Range<usize>> = BTreeMap::new();
-    for (index, archive) in archives.iter().enumerate() {
-        for member in archive.members() {
+    for (index, volume) in volumes.iter().enumerate() {
+        let volume = Archive::open(volume.clone()).unwrap();
+        for member in volume.members().unwrap() {
             placement
-                .entry(member.meta.name)
+                .entry(member.meta.name.clone())
                 .and_modify(|range| range.end = index + 1)
                 .or_insert(index..index + 1);
         }
@@ -131,8 +130,7 @@ fn placement(archives: &[ParsedFile]) -> BTreeMap<Vec<u8>, Range<usize>> {
     placement
 }
 
-/// Extracts a run of volumes as the CLI does: a lone volume on its own.
-fn extract(archives: &[ParsedFile]) -> rars::Result<Members> {
+fn extract(archive: &Archive<'_>) -> rars::Result<Members> {
     let outputs = Arc::new(Mutex::new(Members::new()));
     let open = |meta: &rars::ExtractedEntryMeta| {
         outputs
@@ -141,10 +139,7 @@ fn extract(archives: &[ParsedFile]) -> rars::Result<Members> {
             .insert(meta.name.clone(), Vec::new());
         Ok(Box::new(CollectByName(outputs.clone(), meta.name.clone())) as Box<dyn Write>)
     };
-    match archives {
-        [archive] => archive.extract_to(None, open)?,
-        _ => extract_volumes_to_with_options(archives, ArchiveReadOptions::new(), open)?,
-    }
+    archive.extract_to(reading::writers(open))?;
     let members = outputs.lock().unwrap().clone();
     Ok(members)
 }
@@ -154,7 +149,7 @@ fn sets_with_a_volume_missing_read_every_whole_member_and_name_the_split_ones() 
     for (label, members, volumes) in sets() {
         let count = volumes.len();
         assert!(count >= 4, "{label}: {count} volumes");
-        let placement = placement(&parse(&volumes));
+        let placement = placement(&volumes);
         assert!(
             placement.values().any(|range| range.len() > 1),
             "{label}: no member is split"
@@ -168,8 +163,8 @@ fn sets_with_a_volume_missing_read_every_whole_member_and_name_the_split_ones() 
         runs.extend((0..count).map(|volume| volume..volume + 1));
         for run in runs.into_iter().filter(|run| !run.is_empty()) {
             let case = format!("{label}, volumes {run:?} of {count}");
-            let mut archives = parse(&volumes[run.clone()]);
-            let incomplete = drop_incomplete_members(&mut archives);
+            let archive = partial(&volumes[run.clone()]);
+            let incomplete = archive.incomplete_members().unwrap();
 
             let mut whole = Members::new();
             let mut split = Vec::new();
@@ -193,31 +188,16 @@ fn sets_with_a_volume_missing_read_every_whole_member_and_name_the_split_ones() 
             // Reported in archive order, which is also the order of the names.
             split.sort_by_key(|(name, volume, _)| (*volume, name.clone()));
             assert_eq!(reported, split, "{case}");
-            assert_eq!(extract(&archives).unwrap(), whole, "{case}");
+            assert_eq!(extract(&archive).unwrap(), whole, "{case}");
             if run.end == count {
-                // Dropping the fragments volume by volume comes to the same.
-                let mut arriving = parse(&volumes[run.clone()]);
-                let _ = arriving
-                    .iter_mut()
-                    .any(|volume| !drop_leading_fragment(volume));
+                // Leaving the fragments out as the volumes arrive comes to the same.
+                let here = ReadOptions::new().start(VolumeStart::Here);
+                let arriving = Archive::open_with_options(volumes[run.start].clone(), here)
+                    .unwrap()
+                    .arriving(later(&volumes[run.start..]));
                 assert_eq!(extract(&arriving).unwrap(), whole, "{case}");
             }
-            if archives.len() > 1 {
-                let mut tested = Vec::new();
-                rars::test_volumes_with_options_and_callback(
-                    &archives,
-                    ArchiveReadOptions::new(),
-                    |meta| {
-                        tested.push(meta.name.clone());
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                tested.sort();
-                assert_eq!(tested, whole.keys().cloned().collect::<Vec<_>>(), "{case}");
-            } else {
-                archives[0].test(None).unwrap();
-            }
+            archive.test().unwrap();
         }
     }
 }
@@ -225,9 +205,9 @@ fn sets_with_a_volume_missing_read_every_whole_member_and_name_the_split_ones() 
 #[test]
 fn a_complete_set_loses_nothing() {
     for (label, members, volumes) in sets() {
-        let mut archives = parse(&volumes);
-        assert_eq!(drop_incomplete_members(&mut archives), [], "{label}");
-        assert_eq!(extract(&archives).unwrap(), members, "{label}");
+        let archive = partial(&volumes);
+        assert_eq!(archive.incomplete_members().unwrap(), [], "{label}");
+        assert_eq!(extract(&archive).unwrap(), members, "{label}");
     }
 }
 
@@ -238,7 +218,7 @@ fn a_continuation_of_another_member_is_a_break_in_the_set() {
     let mut checked = 0;
     for version in [ArchiveVersion::Rar15, ArchiveVersion::Rar20] {
         let volumes = legacy_set(version, MemberCoding::Stored);
-        let placement = placement(&parse(&volumes));
+        let placement = placement(&volumes);
         let runs_on = |volume: usize| {
             placement
                 .iter()
@@ -259,8 +239,8 @@ fn a_continuation_of_another_member_is_a_break_in_the_set() {
             if ending == starting {
                 continue;
             }
-            let mut archives = parse(&[volumes[before].clone(), volumes[after].clone()]);
-            let incomplete = drop_incomplete_members(&mut archives);
+            let archive = partial(&[volumes[before].clone(), volumes[after].clone()]);
+            let incomplete = archive.incomplete_members().unwrap();
             let reported: Vec<_> = incomplete
                 .iter()
                 .map(|member| (member.name.clone(), member.missing))
@@ -276,7 +256,7 @@ fn a_continuation_of_another_member_is_a_break_in_the_set() {
                     && matches!(missing, MissingPart::Start | MissingPart::Both)),
                 "{case}: {reported:?}"
             );
-            let extracted = extract(&archives).unwrap();
+            let extracted = extract(&archive).unwrap();
             assert!(!extracted.contains_key(&ending), "{case}");
             assert!(!extracted.contains_key(&starting), "{case}");
             checked += 1;

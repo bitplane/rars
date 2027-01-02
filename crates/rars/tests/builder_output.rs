@@ -1,15 +1,15 @@
 #![cfg(feature = "write")]
 
+use crate::reading;
 use crate::scratch;
 
-use rars::{entry_relative_path, ArchiveReader, ArchiveVersion, Builder, EntrySource};
+use rars::{entry_relative_path, Archive, ArchiveVersion, Builder, EntrySource};
 use std::fs;
 
 #[test]
 fn empty_rar50_builder_writes_a_readable_archive() {
-    let archive =
-        ArchiveReader::read_owned(Builder::new(ArchiveVersion::Rar50).to_bytes().unwrap()).unwrap();
-    assert_eq!(archive.members().count(), 0);
+    let archive = Archive::open(Builder::new(ArchiveVersion::Rar50).to_bytes().unwrap()).unwrap();
+    assert_eq!(archive.members().unwrap().len(), 0);
 }
 
 #[test]
@@ -35,9 +35,11 @@ fn legacy_volume_builder_carries_directories_and_refuses_symlinks() {
         .build_volumes(None)
         .unwrap();
     assert!(volumes.len() > 1);
-    let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
+    let first = Archive::open(volumes[0].clone()).unwrap();
     let kinds: Vec<_> = first
         .members()
+        .unwrap()
+        .iter()
         .map(|member| (member.meta.name_bytes().to_vec(), member.meta.is_directory))
         .collect();
     assert_eq!(
@@ -78,8 +80,8 @@ fn legacy_volumes_accept_regular_unix_mode_files() {
             .unwrap();
         let volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 1, "{version:?}");
-        let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
-        let member = first.members().next().unwrap();
+        let first = Archive::open(volumes[0].clone()).unwrap();
+        let member = &first.members().unwrap()[0];
         assert_eq!(member.meta.attr_source(), rars::AttrSource::Unix);
         assert_eq!(member.meta.file_attr & 0o170777, 0o100640);
     }
@@ -186,9 +188,9 @@ fn resource_aware_byte_output_matches_the_standard_builder_path() {
             .to_bytes_with_resources(&rars::WriterResources::default(), None)
             .unwrap();
         assert_eq!(actual, expected, "{version:?}");
-        let archive = ArchiveReader::read_owned(actual).unwrap();
+        let archive = Archive::open(actual).unwrap();
         assert_eq!(
-            archive.read_member(b"file", None).unwrap().unwrap(),
+            reading::read(&archive, b"file").unwrap().unwrap(),
             b"payload"
         );
     }
@@ -206,16 +208,13 @@ fn header_encryption_uses_a_shared_entry_password_without_a_builder_default() {
     builder
         .set_entry_encryption(b"file", Some(b"secret".to_vec()), None)
         .unwrap();
-    let archive = ArchiveReader::read_owned_with_options(
+    let archive = Archive::open_with_options(
         builder.to_bytes().unwrap(),
-        rars::ArchiveReadOptions::with_password(b"secret"),
+        rars::ReadOptions::new().password(b"secret"),
     )
     .unwrap();
     assert_eq!(
-        archive
-            .read_member(b"file", Some(b"secret"))
-            .unwrap()
-            .unwrap(),
+        reading::read(&archive, b"file").unwrap().unwrap(),
         b"payload"
     );
 }
@@ -253,17 +252,19 @@ fn encrypted_headers_take_the_archive_password() {
             assert_eq!(parts.len() > 1, volume_size.is_some());
             for part in &parts {
                 assert_eq!(
-                    ArchiveReader::read(part).unwrap_err().kind(),
+                    Archive::open(part.to_vec()).unwrap_err().kind(),
                     rars::ErrorKind::PasswordRequired
                 );
-                let archive = ArchiveReader::read_with_options(
-                    part,
-                    rars::ArchiveReadOptions::with_password(b"pw"),
+                let archive = Archive::open_with_options(
+                    part.to_vec(),
+                    rars::ReadOptions::new().password(b"pw"),
                 )
                 .unwrap();
                 assert!(
                     archive
                         .members()
+                        .unwrap()
+                        .iter()
                         .all(|member| member.meta.is_encrypted == encrypted),
                     "{volume_size:?}"
                 );
@@ -400,14 +401,10 @@ fn legacy_volume_members_keep_their_own_passwords() {
                     None,
                 )
                 .unwrap();
-            let archives: Vec<_> = volumes
-                .iter()
-                .map(|volume| ArchiveReader::read(volume).unwrap())
-                .collect();
+            let archive = Archive::open(volumes).unwrap();
             for (index, (name, password)) in members.into_iter().enumerate() {
                 assert_eq!(
-                    rars::read_volume_member_at(&archives, index, password)
-                        .unwrap()
+                    reading::read_at(&archive.with(|_| reading::password(password)), index)
                         .unwrap(),
                     data(name),
                     "{format} {store}"
@@ -426,9 +423,7 @@ fn legacy_volume_members_keep_their_own_passwords() {
                 }
                 if password.is_some() {
                     assert_eq!(
-                        rars::read_volume_member_at(&archives, index, None)
-                            .unwrap_err()
-                            .kind(),
+                        reading::read_at(&archive, index).unwrap_err().kind(),
                         rars::ErrorKind::PasswordRequired,
                         "{format} {store}"
                     );
@@ -485,14 +480,16 @@ fn encrypted_legacy_headers_take_the_archive_password() {
             let parts = write(volume_size, member_password).unwrap();
             assert_eq!(parts.len() > 1, volume_size.is_some());
             for part in &parts {
-                let archive = ArchiveReader::read_with_options(
-                    part,
-                    rars::ArchiveReadOptions::with_password(b"pw"),
+                let archive = Archive::open_with_options(
+                    part.to_vec(),
+                    rars::ReadOptions::new().password(b"pw"),
                 )
                 .unwrap();
                 assert!(
                     archive
                         .members()
+                        .unwrap()
+                        .iter()
                         .all(|member| member.meta.is_encrypted == encrypted),
                     "{volume_size:?}"
                 );
@@ -540,9 +537,9 @@ fn builder_publishes_successful_writes_and_cleans_up_failed_renames() {
         .unwrap();
     fs::write(&destination, b"previous archive").unwrap();
     builder.write_to_path(&destination, None).unwrap();
-    let archive = ArchiveReader::read_owned(fs::read(&destination).unwrap()).unwrap();
+    let archive = Archive::open(fs::read(&destination).unwrap()).unwrap();
     assert_eq!(
-        archive.read_member(b"file", None).unwrap().unwrap(),
+        reading::read(&archive, b"file").unwrap().unwrap(),
         b"payload"
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
@@ -756,9 +753,9 @@ fn legacy_builder_materializes_reopenable_sources_once() {
                 None,
             )
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         assert_eq!(
-            archive.read_member(b"source", None).unwrap().unwrap(),
+            reading::read(&archive, b"source").unwrap().unwrap(),
             payload
         );
         assert_eq!(opens.load(Ordering::SeqCst), 1, "{version:?}");

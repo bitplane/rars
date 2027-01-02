@@ -62,10 +62,10 @@ pub struct MappedOptions<'a> {
     /// set has stopped for [`extract_rest`](MappedExtraction::extract_rest), and before that to a
     /// scratch file beside the journals. 256 MiB by default.
     pub hold_budget: u64,
-    /// As [`ExtractDirOptions::restore_times`](crate::ExtractDirOptions::restore_times). On by
+    /// As [`ExtractOptions::restore_times`](crate::ExtractOptions::restore_times). On by
     /// default.
     pub restore_times: bool,
-    /// As [`ExtractDirOptions::restore_modes`](crate::ExtractDirOptions::restore_modes). On by
+    /// As [`ExtractOptions::restore_modes`](crate::ExtractOptions::restore_modes). On by
     /// default. A restart is to be given the same, as an output is created with the mode it is to
     /// have.
     pub restore_modes: bool,
@@ -736,10 +736,10 @@ impl MappedExtraction {
         let placed_in = log.cloned();
         let found_in = log.cloned();
         let volumes: Vec<_> = rest.first.into_iter().map(|(_, archive)| archive).collect();
-        let mut options = shared.extract_options();
+        let mut read = shared.read_options();
         if log.is_some() {
-            options.read.block_log = log;
-            options.read.rar50_buffered_decode_limit = STREAMED_ABOVE;
+            read.block_log = log;
+            read.rar50_buffered_decode_limit = STREAMED_ABOVE;
         }
         let extracted = crate::extract_dir::RestOfSet {
             volumes: &volumes,
@@ -788,7 +788,7 @@ impl MappedExtraction {
                 is_there
             })),
         }
-        .extract_to_dir(&shared.out_dir, &options);
+        .extract_to_dir(&shared.out_dir, read, &shared.extract_options());
         let _ = remove_dir_if_present(&staged);
         let extracted = match extracted {
             Ok(extracted) => extracted,
@@ -1457,12 +1457,17 @@ impl Shared {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn extract_options(&self) -> crate::ExtractDirOptions<'_> {
-        let mut options = crate::ExtractDirOptions::default()
-            .with_restore_times(self.restore_times)
-            .with_restore_modes(self.restore_modes);
-        options.read.password = self.password.as_ref().map(Password::bytes);
-        options
+    fn read_options(&self) -> crate::ArchiveReadOptions<'_> {
+        let password = self.password.as_ref().map(Password::bytes);
+        crate::ArchiveReadOptions::with_optional_password(password)
+    }
+
+    fn extract_options(&self) -> crate::ExtractOptions<'static> {
+        crate::ExtractOptions::new()
+            .keep_broken(true)
+            .restore_times(self.restore_times)
+            .restore_modes(self.restore_modes)
+            .exists_hint("")
     }
 
     // A header is known before the write that brought it has stored it, and that write may be waiting for `linking`.

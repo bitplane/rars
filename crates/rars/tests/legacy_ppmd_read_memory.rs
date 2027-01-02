@@ -17,7 +17,7 @@ use proc_status::status;
 
 use family_writers::rar15_40::{FileEntry, WriterOptions};
 use rars::rar15_40::{FilterPolicy, Rar29Method};
-use rars::{ArchiveReader, ArchiveVersion, FeatureSet};
+use rars::{Archive, ArchiveVersion, FeatureSet};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -51,7 +51,7 @@ fn small_ppmd_members_hold_only_what_their_models_reach() {
         FilterPolicy::None,
     )
     .unwrap();
-    let archive = ArchiveReader::read(&bytes).unwrap();
+    let archive = Archive::open(bytes.clone()).unwrap();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
@@ -61,7 +61,7 @@ fn small_ppmd_members_hold_only_what_their_models_reach() {
     // only overstate what the test used.
     let _ = std::fs::write("/proc/self/clear_refs", "5");
     let before = status("VmRSS:");
-    pool.install(|| archive.test(None)).unwrap();
+    pool.install(|| archive.test()).unwrap();
     let used = status("VmHWM:").saturating_sub(before);
     // Four workers each holding a whole model would be 100 MiB.
     assert!(

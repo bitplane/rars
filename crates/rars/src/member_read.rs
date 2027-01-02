@@ -62,10 +62,6 @@ impl ReadBatch {
         Ok(action)
     }
 
-    fn contains(&self, index: usize) -> bool {
-        self.buffers.contains_key(&index)
-    }
-
     fn writer(&self, index: usize) -> Option<Box<dyn Write>> {
         let buffer = self.buffers.get(&index)?;
         *buffer
@@ -116,82 +112,27 @@ impl ParsedFile {
         }
     }
 
-    /// Reads several members by archive-order index using one decoder session.
-    /// See [`Self::read_members_at_with_options`] for selection and budget rules.
-    pub fn read_members_at(
+    /// `None` for a member without a payload, or for no member.
+    #[cfg(any(feature = "write", all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn read_member_at_with_options(
         &self,
-        indices: &[usize],
-        password: Option<&[u8]>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
-        self.read_members_at_with_options(
-            indices,
-            ArchiveReadOptions::with_optional_password(password),
-        )
-    }
-
-    /// Reads selected payloads in one pass, avoiding repeated solid-prefix decoding.
-    ///
-    /// Results follow the requested order, including duplicate indices. Missing
-    /// members, directories and RAR 5 redirections without a data area return
-    /// `None`. Each selected payload
-    /// is decoded once; repeated results copy its verified bytes. Independent
-    /// unselected payloads are skipped. Solid predecessors are decoded and
-    /// verified once, even when their output is discarded.
-    ///
-    /// Output budgets are shared across this call and include all decoded bytes;
-    /// returning another copy of a selected payload does not decode it again or
-    /// consume logical output quota again. Result buffers are caller output, not
-    /// decoder workspace. No buffers are returned if any selected payload or
-    /// required predecessor fails, unless a
-    /// [member error handler](ArchiveReadOptions::with_member_error_handler)
-    /// carries on past it: a selected member that failed then comes back empty,
-    /// or under [salvage](ArchiveReadOptions::with_salvage) with what was
-    /// delivered of it. Cancellation is checked for empty selections.
-    pub fn read_members_at_with_options(
-        &self,
-        indices: &[usize],
+        index: usize,
         options: ArchiveReadOptions<'_>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
-        self.read_members_at_wrapped(indices, options, |_, writer| writer)
-    }
-
-    /// Reads as [`Self::read_members_at_with_options`] does, passing each selected
-    /// payload's destination through `wrap` before decoding into it, so a caller can
-    /// watch the bytes arrive.
-    ///
-    /// `wrap` is called once per distinct selected payload, in archive order, and the
-    /// writer it returns must pass every byte on to the one it was given. Solid
-    /// predecessors decoded only for their history are not shown to it.
-    pub fn read_members_at_wrapped(
-        &self,
-        indices: &[usize],
-        options: ArchiveReadOptions<'_>,
-        mut wrap: impl FnMut(&crate::ArchiveMember, Box<dyn Write>) -> Box<dyn Write>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
+    ) -> Result<Option<Vec<u8>>> {
         options.check_cancelled()?;
-        let batch = ReadBatch::new(indices);
-        if indices.is_empty() {
-            return Ok(batch.finish());
-        }
-        let Some(mut selector) = IndexSelector::new(self, |index| batch.contains(index)) else {
-            return Ok(batch.finish());
+        let Some(mut selector) = IndexSelector::new(self, |at| at == index) else {
+            return Ok(None);
         };
+        let batch = ReadBatch::new(&[index]);
         let handler = |member: &crate::ArchiveMember, error: &crate::Error| {
             batch.failed(&options, member, error)
         };
-        let read = match options.member_errors {
-            Some(_) => options.with_member_error_handler(&handler),
-            None => options,
-        };
-        self.extract_with_control(read, |member| {
+        self.extract_with_control(options.wrapping_member_errors(&handler), |member| {
             Ok(selector.decide(member, |index| {
-                wrap(
-                    member,
-                    batch.writer(index).expect("only chosen members open"),
-                )
+                batch.writer(index).expect("only the chosen member opens")
             }))
         })?;
-        Ok(batch.finish())
+        Ok(batch.finish().pop().flatten())
     }
 }
 
@@ -253,77 +194,6 @@ pub(crate) fn unchosen(member: &crate::ArchiveMember, solid: bool) -> Extraction
     }
 }
 
-// Redirections have logical indices but open a writer only for a data area,
-// as links read as payloads do. Continuation headers share the logical index
-// of their first fragment.
-pub(crate) fn volume_output_indices(archives: &[ParsedFile]) -> impl Iterator<Item = usize> + '_ {
-    archives
-        .iter()
-        .flat_map(ParsedFile::member_refs)
-        .filter(|member| !member.is_split_before())
-        .enumerate()
-        .filter_map(|(index, member)| {
-            let opened = match member {
-                crate::ArchiveMemberRef::Rar50Plus(file) => {
-                    !file.is_redirection() || file.packed_size() > 0
-                }
-                _ => true,
-            };
-            opened.then_some(index)
-        })
-}
-
-/// Reads several logical volume members in one traversal of the volume set.
-/// See [`read_volume_members_at_with_options`] for budget and selection rules.
-pub fn read_volume_members_at(
-    archives: &[ParsedFile],
-    indices: &[usize],
-    password: Option<&[u8]>,
-) -> Result<Vec<Option<Vec<u8>>>> {
-    read_volume_members_at_with_options(
-        archives,
-        indices,
-        ArchiveReadOptions::with_optional_password(password),
-    )
-}
-
-/// Reads selected logical volume members, preserving order and duplicate indices.
-///
-/// Missing members, directories and RAR 5 redirections without a data area
-/// return `None`. Members up to
-/// the last selected one are visited. Unselected ones are skipped, except in a
-/// solid set, where they are decoded and verified, and discarded output counts
-/// against shared quotas. Each payload is decoded once. Copies returned for
-/// repeated indices do not consume additional logical output quota. No result
-/// buffers escape on failure, unless a handler carries on past it, as in
-/// [`ParsedFile::read_members_at_with_options`].
-pub fn read_volume_members_at_with_options(
-    archives: &[ParsedFile],
-    indices: &[usize],
-    options: ArchiveReadOptions<'_>,
-) -> Result<Vec<Option<Vec<u8>>>> {
-    options.check_cancelled()?;
-    crate::check_volume_set(archives, &[])?;
-    let Some(&last) = indices.iter().max() else {
-        return Ok(Vec::new());
-    };
-    let solid = archives.first().is_some_and(ParsedFile::is_solid);
-    read_selected(indices, options, solid, |read, selector| {
-        crate::extract_volume_set(
-            archives,
-            read,
-            &mut |_| unreachable!("the selector supplies every writer"),
-            crate::extraction_links::Links::AsPayload,
-            Some(selector),
-            crate::volume_extract::VolumeInput::Selected(crate::volume_extract::VolumeSelection {
-                volume: 0,
-                first_file: 0,
-                members: last.saturating_add(1),
-            }),
-        )
-    })
-}
-
 /// In a `solid` archive the members between are decoded too, for their history.
 pub(crate) fn read_selected(
     indices: &[usize],
@@ -337,10 +207,7 @@ pub(crate) fn read_selected(
     let batch = ReadBatch::new(indices);
     let handler =
         |member: &crate::ArchiveMember, error: &crate::Error| batch.failed(&options, member, error);
-    let read = match options.member_errors {
-        Some(_) => options.with_member_error_handler(&handler),
-        None => options,
-    };
+    let read = options.wrapping_member_errors(&handler);
     let mut selector = |member: &crate::ArchiveMember| {
         if member.meta.has_payload() {
             if let Some(writer) = batch.writer(member.index()) {

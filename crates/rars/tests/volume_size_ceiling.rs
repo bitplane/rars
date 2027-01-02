@@ -4,9 +4,10 @@
 //! RAR's own `-v` switch counts it.
 
 use crate::data;
+use crate::reading;
 use data::noise;
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile};
+use rars::{Archive, ArchiveVersion, Builder, Error, ReadOptions};
 
 const LEGACY: [ArchiveVersion; 6] = [
     ArchiveVersion::Rar14,
@@ -98,22 +99,19 @@ fn build(case: Case, volume_size: usize) -> rars::Result<Vec<Vec<u8>>> {
 
 fn read_back(case: Case, volumes: &[Vec<u8>]) -> usize {
     let options = if case.encrypted_headers {
-        ArchiveReadOptions::with_password(PASSWORD)
+        ReadOptions::new().password(PASSWORD)
     } else {
-        ArchiveReadOptions::default()
+        ReadOptions::new()
     };
-    let archives: Vec<ParsedFile> = volumes
-        .iter()
-        .map(|volume| ArchiveReader::read_owned_with_options(volume.clone(), options).unwrap())
-        .collect();
-    let password = case.encrypted_headers.then_some(PASSWORD);
+    let archive = Archive::open_with_options(volumes, options).unwrap();
     let mut extracted = 0;
     // Extraction checks each member's CRC, so a bad split fails here.
-    rars::extract_volumes_to(&archives, password, |_| {
-        extracted += 1;
-        Ok(Box::new(std::io::sink()))
-    })
-    .unwrap_or_else(|error| panic!("{case:?}: {error}"));
+    archive
+        .extract_to(reading::writers(|_| {
+            extracted += 1;
+            Ok(Box::new(std::io::sink()))
+        }))
+        .unwrap_or_else(|error| panic!("{case:?}: {error}"));
     extracted
 }
 

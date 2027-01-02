@@ -1,27 +1,19 @@
 #![cfg(feature = "write")]
 
+use crate::extraction_control::spoil_checksum;
+use crate::fixtures;
+use crate::reading;
 use crate::volume_size;
-use rars::rar50::{self, Archive, Block};
-use rars::{ArchiveReadOptions, Error};
+use rars::{rar50, Archive, Error};
 use std::cell::RefCell;
 use std::io::{self, Write};
-use std::path::Path;
 use std::rc::Rc;
 
 use crate::scratch;
 use crate::sinks;
 use sinks::Capture;
 
-fn options(limit: u64, password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
-    password
-        .map_or_else(
-            ArchiveReadOptions::default,
-            ArchiveReadOptions::with_password,
-        )
-        .with_max_rar50_buffered_member_bytes(limit)
-}
-
-fn fixtures(prefix: &str, count: usize, padded: bool, password: Option<&[u8]>) -> Vec<Archive> {
+fn fixtures(prefix: &str, count: usize, padded: bool) -> Vec<Vec<u8>> {
     (1..=count)
         .map(|index| {
             let number = if padded {
@@ -29,28 +21,28 @@ fn fixtures(prefix: &str, count: usize, padded: bool, password: Option<&[u8]>) -
             } else {
                 index.to_string()
             };
-            Archive::parse_path_with_password(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/fixtures/rar50")
-                    .join(format!("{prefix}.part{number}.rar")),
-                password,
-            )
-            .unwrap()
+            let path = fixtures::fixture(format!("rar50/{prefix}.part{number}.rar"));
+            std::fs::read(path).unwrap()
         })
         .collect()
 }
 
+fn open<'a>(volumes: &[Vec<u8>], limit: u64, password: Option<&'a [u8]>) -> Archive<'a> {
+    let options = reading::password(password).max_rar50_buffered_member_bytes(limit);
+    Archive::open_with_options(volumes, options).unwrap()
+}
+
 fn collect(
-    volumes: &[Archive],
+    volumes: &[Vec<u8>],
     limit: u64,
     password: Option<&[u8]>,
 ) -> Result<Vec<Vec<u8>>, Error> {
     let mut outputs = Vec::new();
-    rar50::extract_volumes_to(volumes, options(limit, password), |_| {
+    open(volumes, limit, password).extract_to(reading::writers(|_| {
         let data = Rc::new(RefCell::new(Vec::new()));
         outputs.push(data.clone());
         Ok(Box::new(Capture(data)))
-    })?;
+    }))?;
     Ok(outputs
         .into_iter()
         .map(|data| data.borrow().clone())
@@ -67,7 +59,7 @@ fn streamed_split_members_match_buffered_plain_encrypted_and_solid_fixtures() {
         if password.is_some() && !cfg!(feature = "encryption") {
             continue;
         }
-        let volumes = fixtures(prefix, count, padded, password);
+        let volumes = fixtures(prefix, count, padded);
         let expected = collect(&volumes, u64::MAX, password).unwrap();
         let streamed = collect(&volumes, 1, password).unwrap();
         assert_eq!(streamed, expected, "{prefix}");
@@ -97,12 +89,9 @@ fn oversized_filtered_split_member_streams_like_unsplit() {
         Ok::<_, rars::Error>(sink.take())
     })
     .unwrap();
-    let volumes: Vec<_> = volumes
-        .into_iter()
-        .map(|bytes| Archive::parse_owned(bytes).unwrap())
-        .collect();
     assert!(volumes.len() > 1);
-    assert!(volumes[0].files().next().unwrap().is_split_after());
+    let first = rar50::Archive::parse(&volumes[0]).unwrap();
+    assert!(first.files().next().unwrap().is_split_after());
     assert_eq!(
         collect(&volumes, payload.len() as u64, None).unwrap(),
         vec![payload.clone()]
@@ -115,24 +104,20 @@ fn oversized_filtered_split_member_streams_like_unsplit() {
 
 #[test]
 fn split_streaming_integrity_failure_can_follow_partial_emission() {
-    let mut volumes = fixtures("multivol", 3, false, None);
+    let mut volumes = fixtures("multivol", 3, false);
     let expected = collect(&volumes, u64::MAX, None).unwrap();
-    for block in &mut volumes.last_mut().unwrap().blocks {
-        if let Block::File(file) = block {
-            file.hash = None;
-            file.data_crc32 = Some(0);
-        }
-    }
+    let name = rar50::Archive::parse(&volumes[2]).unwrap();
+    let name = name.files().next().unwrap().name.clone();
+    spoil_checksum(volumes.last_mut().unwrap(), &name);
     for limit in [1, u64::MAX] {
         let emitted = Rc::new(RefCell::new(Vec::new()));
-        let error = rar50::extract_volumes_to(&volumes, options(limit, None), |_| {
-            Ok(Box::new(Capture(emitted.clone())))
-        })
-        .unwrap_err();
+        let error = open(&volumes, limit, None)
+            .extract_to(reading::writers(|_| Ok(Box::new(Capture(emitted.clone())))))
+            .unwrap_err();
         assert!(
             matches!(
                 error.root_cause(),
-                Error::ChecksumMismatch(rars::ChecksumDetail::Crc32 { .. })
+                Error::ChecksumMismatch(rars::ChecksumDetail::Blake2sp)
             ),
             "{error:?}"
         );
@@ -158,8 +143,9 @@ fn split_streaming_preserves_sink_io_failure() {
             Ok(())
         }
     }
-    let volumes = fixtures("multivol", 3, false, None);
-    let error = rar50::extract_volumes_to(&volumes, options(1, None), |_| Ok(Box::new(Refuse)))
+    let volumes = fixtures("multivol", 3, false);
+    let error = open(&volumes, 1, None)
+        .extract_to(reading::writers(|_| Ok(Box::new(Refuse))))
         .unwrap_err();
     assert!(
         matches!(error.root_cause(), Error::Io(error) if error.kind == io::ErrorKind::PermissionDenied),
@@ -207,11 +193,7 @@ fn stored_split_member_reads_its_source_at_most_twice() {
         &rars::WriterResources::default().with_temp_dir(root.to_path_buf()),
     )
     .unwrap();
-    let volumes: Vec<_> = sink
-        .take()
-        .into_iter()
-        .map(|bytes| Archive::parse_owned(bytes).unwrap())
-        .collect();
+    let volumes = sink.take();
     assert!(volumes.len() > 10);
     assert_eq!(
         collect(&volumes, payload.len() as u64, None).unwrap(),

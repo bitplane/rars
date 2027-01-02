@@ -5067,12 +5067,12 @@ mod hashed_on_copy_tests {
                 seekable, streamed,
                 "headers={header_encryption}, quick_open={quick_open}, recovery={recovery:?}"
             );
-            let archive = crate::ArchiveReader::read_with_options(
-                &seekable,
-                crate::ArchiveReadOptions::with_password(b"secret"),
+            let archive = crate::Archive::open_with_options(
+                seekable,
+                crate::ReadOptions::new().password(&b"secret"[..]),
             )
             .unwrap();
-            archive.test(Some(b"secret")).unwrap();
+            archive.test().unwrap();
         }
     }
 }
@@ -5298,7 +5298,7 @@ mod emission_ledger_tests {
                     CallerOutput::stream(&mut bytes),
                 )
                 .unwrap();
-                let archive = crate::ArchiveReader::read_owned(bytes).unwrap();
+                let archive = crate::Archive::open(bytes).unwrap();
                 let raw = archive.as_rar50().unwrap();
                 assert_eq!(raw.files().count(), count);
                 assert_eq!(
@@ -5308,8 +5308,12 @@ mod emission_ledger_tests {
                 for index in 0..count {
                     assert_eq!(
                         archive
-                            .read_member(format!("file{index}").as_bytes(), None)
-                            .unwrap()
+                            .read(
+                                archive
+                                    .get(format!("file{index}").as_bytes())
+                                    .unwrap()
+                                    .unwrap()
+                            )
                             .unwrap(),
                         b"payload"
                     );
@@ -5448,7 +5452,7 @@ mod emission_ledger_tests {
         )
         .unwrap();
 
-        let archive = crate::ArchiveReader::read_owned(bytes).unwrap();
+        let archive = crate::Archive::open(bytes).unwrap();
         let raw = archive.as_rar50().unwrap();
         assert!(raw.main.locator().unwrap().quick_open_offset.is_some());
         let quick_open = raw
@@ -5480,11 +5484,15 @@ mod emission_ledger_tests {
         // The plain archive comment and file are cached; the attached service is not.
         assert_eq!(records, 2);
         assert_eq!(
-            archive.member_comment_at(0, None).unwrap(),
+            archive
+                .member_comment(&archive.members().unwrap()[0])
+                .unwrap(),
             Some(b"file note".to_vec())
         );
         assert_eq!(
-            archive.read_member(b"file", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"file").unwrap().unwrap())
+                .unwrap(),
             b"payload"
         );
     }
@@ -6778,8 +6786,13 @@ mod stored_pipe_tests {
         // Three blocks and an end-of-source probe per pass.
         let reads = reads.load(Ordering::SeqCst);
         assert!(reads <= 10, "{reads} reads");
-        let archive = crate::ArchiveReader::read_owned(archive).unwrap();
-        assert_eq!(archive.read_member(b"large", None).unwrap().unwrap(), bytes);
+        let archive = crate::Archive::open(archive).unwrap();
+        assert_eq!(
+            archive
+                .read(archive.get(b"large").unwrap().unwrap())
+                .unwrap(),
+            bytes
+        );
     }
 }
 

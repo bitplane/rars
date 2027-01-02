@@ -591,22 +591,24 @@ mod tests {
             allow_rar3_vm: true,
             ..Default::default()
         };
-        let options = args.options();
-        let options = options.as_read();
-        assert_eq!(options.rar50_buffered_decode_limit, Some(0));
-        assert_eq!(options.rar50_decode_workers, Some(3));
-        assert_eq!(options.rar50_dictionary_size_limit, Some(11));
-        assert_eq!(options.max_member_output_bytes, Some(12));
-        assert_eq!(options.max_total_output_bytes, Some(13));
-        assert_eq!(options.max_reader_workspace_bytes, Some(14));
-        assert_eq!(options.max_header_count, Some(15));
-        assert_eq!(options.max_header_bytes, Some(16));
-        assert!(options.rar50_scratch.is_some());
-        assert!(options.allow_rar3_vm_programs);
-        let defaults = ReadOptionsArgs::default().options();
-        let defaults = defaults.as_read();
-        assert!(!defaults.allow_rar3_vm_programs);
-        assert!(defaults.rar50_scratch.is_none());
+        let options = format!("{:?}", args.options());
+        for forwarded in [
+            "rar50_buffered_decode_limit: Some(0)",
+            "rar50_decode_workers: Some(3)",
+            "rar50_dictionary_size_limit: Some(11)",
+            "max_member_output_bytes: Some(12)",
+            "max_total_output_bytes: Some(13)",
+            "max_reader_workspace_bytes: Some(14)",
+            "max_header_count: Some(15)",
+            "max_header_bytes: Some(16)",
+            "has_scratch: true",
+            "allow_rar3_vm_programs: true",
+        ] {
+            assert!(options.contains(forwarded), "{forwarded}: {options}");
+        }
+        let defaults = format!("{:?}", ReadOptionsArgs::default().options());
+        assert!(defaults.contains("allow_rar3_vm_programs: false"));
+        assert!(defaults.contains("has_scratch: false"));
         let with_filter_limit = ReadOptionsArgs {
             rar50_filter_memory_limit: Some(0),
             ..args

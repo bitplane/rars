@@ -23,7 +23,6 @@ pub(crate) fn edit_encrypted_header(
 
 #[test]
 fn plain_readers_and_fixed_key_comments_remain_available() {
-    use crate::ArchiveReader;
     let cases: &[(&[u8], &[&[u8]])] = &[
         (
             include_bytes!("../tests/fixtures/rar13/README.RAR"),
@@ -42,22 +41,18 @@ fn plain_readers_and_fixed_key_comments_remain_available() {
         ),
     ];
     for &(data, expected) in cases {
-        let archive = ArchiveReader::read(data).unwrap();
-        assert_eq!(archive.members().count(), expected.len());
+        let archive = crate::Archive::open(data.to_vec()).unwrap();
+        let members = archive.members().unwrap();
+        assert_eq!(members.len(), expected.len());
         for (index, bytes) in expected.iter().enumerate() {
-            assert_eq!(
-                &archive
-                    .read_member_at(index, None)
-                    .unwrap()
-                    .expect("indexed member"),
-                bytes
-            );
+            assert_eq!(&archive.read(&members[index]).unwrap(), bytes);
         }
     }
     let archive =
-        ArchiveReader::read(include_bytes!("../tests/fixtures/rar13/COMMENT.RAR")).unwrap();
+        crate::Archive::open(include_bytes!("../tests/fixtures/rar13/COMMENT.RAR").to_vec())
+            .unwrap();
     assert_eq!(
-        archive.comment(None).unwrap().unwrap(),
+        archive.comment().unwrap().unwrap(),
         b"This is the archive comment.\r\n"
     );
 }
@@ -74,17 +69,12 @@ fn disabled_crypto_retains_metadata_and_typed_payload_and_header_refusals() {
         include_bytes!("../tests/fixtures/rar50/password_aes.rar").as_slice(),
     ] {
         for password in [None, Some(b"password".as_slice())] {
-            let archive = ArchiveReader::read_with_options(
-                data,
-                ArchiveReadOptions::with_optional_password(password),
-            )
-            .unwrap();
-            let index = archive.members().position(|m| m.meta.is_encrypted).unwrap();
+            let options = crate::ReadOptions::with_optional_password(password);
+            let archive = crate::Archive::open_with_options(data.to_vec(), options).unwrap();
+            let mut members = archive.members().unwrap().iter();
+            let member = members.find(|m| m.meta.is_encrypted).unwrap();
             assert_eq!(
-                archive
-                    .read_member_at(index, password)
-                    .unwrap_err()
-                    .root_cause(),
+                archive.read(member).unwrap_err().root_cause(),
                 &Error::FeatureDisabled {
                     feature: "encryption"
                 }
@@ -127,22 +117,26 @@ fn disabled_recovery_keeps_record_metadata_and_preserves_output() {
         .unwrap()
         .services()
         .any(|s| s.recovery_record().unwrap().is_some()));
-    let mut output = b"untouched".to_vec();
+    let dir = crate::scratch::case("disabled-recovery");
+    let output = dir.join("output.rar");
+    std::fs::write(&output, b"untouched").unwrap();
     assert_eq!(
-        archive
-            .repair_recovery_to(&mut output)
+        crate::repair_to_path(data.to_vec(), &output)
             .unwrap_err()
             .root_cause(),
         &Error::FeatureDisabled {
             feature: "recovery"
         }
     );
-    assert_eq!(output, b"untouched");
+    assert_eq!(std::fs::read(&output).unwrap(), b"untouched");
     let token = ReadCancellation::new();
     token.cancel();
     assert_eq!(
         archive
-            .repair_recovery_with_options(ArchiveReadOptions::new().with_cancellation(&token))
+            .repair_recovery_with_options(ArchiveReadOptions {
+                cancellation: Some(&token),
+                ..Default::default()
+            })
             .unwrap_err()
             .root_cause(),
         &Error::FeatureDisabled {
@@ -259,10 +253,14 @@ fn small_explicit_delta_decodes_without_crypto_or_recovery() {
         .next()
         .unwrap()
         .is_stored());
-    assert_eq!(archive.read_member_at(0, None).unwrap().unwrap(), data);
+    let read = archive.read_member_at_with_options(0, ArchiveReadOptions::new());
+    assert_eq!(read.unwrap().unwrap(), data);
     // The streaming route applies the filter too.
     archive
-        .test_with_options(ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0))
+        .test_with_options(ArchiveReadOptions {
+            rar50_buffered_decode_limit: Some(0),
+            ..Default::default()
+        })
         .unwrap();
     let plain_bytes = Rar50Writer::new(
         WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
@@ -285,9 +283,13 @@ fn small_explicit_delta_decodes_without_crypto_or_recovery() {
         .unwrap()
         .is_stored());
     plain
-        .test_with_options(ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0))
+        .test_with_options(ArchiveReadOptions {
+            rar50_buffered_decode_limit: Some(0),
+            ..Default::default()
+        })
         .unwrap();
-    assert_eq!(plain.read_member_at(0, None).unwrap().unwrap(), data);
+    let read = plain.read_member_at_with_options(0, ArchiveReadOptions::new());
+    assert_eq!(read.unwrap().unwrap(), data);
     // The same bytes without the filter policy pack differently, so the
     // member above carries a filter command.
     assert_ne!(

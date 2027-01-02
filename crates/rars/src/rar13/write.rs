@@ -2800,9 +2800,8 @@ mod tests {
         let archive = Archive::parse(&bytes).unwrap();
         assert!(archive.entries[0].is_encrypted());
         assert!(!archive.entries[0].is_stored());
-        let error = archive
-            .extract_to(Some(b"pw"), |_| Ok(Box::new(FailingWriter)))
-            .unwrap_err();
+        let error =
+            extract_to(&archive, Some(b"pw"), &mut |_| Ok(Box::new(FailingWriter))).unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Io);
         assert!(error.to_string().contains("closed output"));
     }
@@ -2852,7 +2851,6 @@ mod tests {
                     crate::ArchiveReadOptions::with_optional_password(password),
                     &mut |_| Ok(Box::new(std::io::sink())),
                     None,
-                    None,
                     &quota,
                 )
                 .unwrap();
@@ -2897,7 +2895,6 @@ mod tests {
                     crate::ArchiveReadOptions::with_optional_password(password),
                     &mut |_| Ok(Box::new(std::io::sink())),
                     None,
-                    None,
                     &quota,
                 )
                 .unwrap_err();
@@ -2936,7 +2933,10 @@ mod tests {
             128,
             0,
             super::ArchiveSource::Memory(std::sync::Arc::new([])),
-            crate::ArchiveReadOptions::new().with_max_header_bytes(63),
+            crate::ArchiveReadOptions {
+                max_header_bytes: Some(63),
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert!(matches!(
@@ -2952,7 +2952,10 @@ mod tests {
 
     #[test]
     fn limited_header_admission_rejects_malformed_fixed_prefixes() {
-        let options = crate::ArchiveReadOptions::new().with_max_header_count(2);
+        let options = crate::ArchiveReadOptions {
+            max_header_count: Some(2),
+            ..Default::default()
+        };
         let check = |prefix: &[u8], remaining, main| {
             let mut budget = crate::parse_budget::ParseBudget::new(options);
             super::admit_header(prefix, remaining, main, &mut budget, 0).unwrap_err()
@@ -3090,8 +3093,26 @@ mod tests {
         file_attr: u8,
         is_directory: bool,
     }
+
+    fn extract_to(
+        archive: &Archive,
+        password: Option<&[u8]>,
+        open: &mut crate::member_batches::OpenOn<'_, super::super::ExtractedEntryMeta>,
+    ) -> Result<()> {
+        let options = crate::ArchiveReadOptions::with_optional_password(password);
+        crate::member_batches::Sequential::sequential(
+            archive,
+            options,
+            open,
+            crate::extraction_links::Links::Skip,
+            None,
+            None,
+        )
+        .map(|_| ())
+    }
+
     fn collect_extract(archive: &Archive, password: Option<&[u8]>) -> Result<Vec<CollectedEntry>> {
-        let entries = crate::sinks::collect(|open| archive.extract_to(password, open))?;
+        let entries = crate::sinks::collect(|open| extract_to(archive, password, open))?;
         Ok(entries
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
@@ -3108,7 +3129,18 @@ mod tests {
         volumes: &[Archive],
         password: Option<&[u8]>,
     ) -> Result<Vec<CollectedEntry>> {
-        let entries = crate::sinks::collect(|open| extract_volumes_to(volumes, password, open))?;
+        let options = crate::ArchiveReadOptions::with_optional_password(password);
+        let mut volumes = volumes.iter().cloned().map(Ok);
+        let mut feed = crate::volume_extract::VolumeFeed::complete(&mut volumes, options);
+        let entries = crate::sinks::collect(|open| {
+            crate::volume_extract::extract(
+                &mut feed,
+                options,
+                open,
+                crate::extraction_links::Links::Skip,
+                None,
+            )
+        })?;
         Ok(entries
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
@@ -3257,7 +3289,10 @@ mod tests {
         };
         for options in [
             crate::ArchiveReadOptions::new(),
-            crate::ArchiveReadOptions::new().with_max_header_bytes(1 << 20),
+            crate::ArchiveReadOptions {
+                max_header_bytes: Some(1 << 20),
+                ..Default::default()
+            },
         ] {
             assert!(matches!(path(options), Err(Error::TooShort)));
         }
@@ -4228,7 +4263,7 @@ mod tests {
     fn extract_volumes_to_carries_directory_entries_across_volume_array() {
         // A directory entry has zero-length data and gets the open() callback
         // invoked but no payload write. Putting it in a volumes array keeps
-        // the directory branch in extract_volumes_to (rather than extract_to)
+        // the directory branch of the volume walk (rather than a lone archive's)
         // exercised.
         let input = [StoredEntry {
             name: b"docs",
@@ -4554,7 +4589,7 @@ mod tests {
                     family: ArchiveFamily::Rar15To40,
                     ..signature
                 },
-                crate::ArchiveReadOptions::new(),
+                crate::ReadOptions::new(),
             )
             .unwrap_err(),
             Error::UnsupportedSignature

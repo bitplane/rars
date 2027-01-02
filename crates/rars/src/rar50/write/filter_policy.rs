@@ -1330,7 +1330,7 @@ mod run_search_tests {
     #[test]
     fn a_member_too_long_for_one_search_is_filtered_on_both_paths() {
         use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
-        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        use crate::{Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
         const MIB: u64 = 1024 * 1024;
         let root = crate::scratch::case("rar50-large-member-filter-paths");
         let tail = 120 * 1024;
@@ -1377,9 +1377,14 @@ mod run_search_tests {
             at_once.len()
         );
         for filtered in [by_runs, at_once] {
-            let archive = ArchiveReader::read(&filtered).unwrap();
-            archive.test(None).unwrap();
-            assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), data);
+            let archive = Archive::open(filtered.clone()).unwrap();
+            archive.test().unwrap();
+            assert_eq!(
+                archive
+                    .read(archive.get(b"code").unwrap().unwrap())
+                    .unwrap(),
+                data
+            );
             assert!(
                 filtered.len() * 4 < plain.len() * 3,
                 "filters took {} down only to {}",
@@ -1400,7 +1405,7 @@ mod run_search_tests {
     #[test]
     fn a_lazy_member_codes_in_runs_alike_on_any_thread_count() {
         use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
-        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        use crate::{Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
         let root = crate::scratch::case("rar50-lazy-member-runs");
         let data = scripted_code(2 * SEARCH + 100 * 1024);
         let options = encode_options_for_level(Some(2), 128 * 1024).unwrap();
@@ -1456,9 +1461,14 @@ mod run_search_tests {
                 "{threads} threads changed the archive"
             );
         }
-        let archive = ArchiveReader::read(&one).unwrap();
-        archive.test(None).unwrap();
-        assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), data);
+        let archive = Archive::open(one).unwrap();
+        archive.test().unwrap();
+        assert_eq!(
+            archive
+                .read(archive.get(b"code").unwrap().unwrap())
+                .unwrap(),
+            data
+        );
     }
 
     /// Level 1's greedy parse codes its runs on every thread it is given,
@@ -1470,7 +1480,7 @@ mod run_search_tests {
     #[test]
     fn the_greedy_rung_writes_alike_on_any_thread_count() {
         use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
-        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        use crate::{Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
         let root = crate::scratch::case("rar50-greedy-runs");
         let code = scripted_code(3 * SEARCH + 77 * 1024);
         let text: Vec<u8> = (0..40_000u32)
@@ -1516,10 +1526,20 @@ mod run_search_tests {
                 );
             }
             assert!(one.len() < (code.len() + text.len()) / 2, "solid {solid}");
-            let archive = ArchiveReader::read(&one).unwrap();
-            archive.test(None).unwrap();
-            assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), code);
-            assert_eq!(archive.read_member(b"text", None).unwrap().unwrap(), text);
+            let archive = Archive::open(one).unwrap();
+            archive.test().unwrap();
+            assert_eq!(
+                archive
+                    .read(archive.get(b"code").unwrap().unwrap())
+                    .unwrap(),
+                code
+            );
+            assert_eq!(
+                archive
+                    .read(archive.get(b"text").unwrap().unwrap())
+                    .unwrap(),
+                text
+            );
         }
     }
 
@@ -1535,7 +1555,7 @@ mod run_search_tests {
     #[test]
     fn a_filtered_member_in_long_blocks_codes_alike_on_any_thread_count() {
         use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
-        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        use crate::{Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
         let root = crate::scratch::case("rar50-filtered-long-blocks");
         // A run of zeros and then one phrase, 8,191 bytes a period.
         let phrase = b"the quick brown fox jumps over the lazy dog. ";
@@ -1607,9 +1627,14 @@ mod run_search_tests {
                 "{threads} threads changed the archive"
             );
         }
-        let archive = ArchiveReader::read(&one).unwrap();
-        archive.test(None).unwrap();
-        assert_eq!(archive.read_member(b"period", None).unwrap().unwrap(), data);
+        let archive = Archive::open(one).unwrap();
+        archive.test().unwrap();
+        assert_eq!(
+            archive
+                .read(archive.get(b"period").unwrap().unwrap())
+                .unwrap(),
+            data
+        );
     }
 
     /// A table of 16-byte records, delta filtered, whose last field repeats
@@ -1625,7 +1650,7 @@ mod run_search_tests {
     #[test]
     fn a_record_table_packs_no_larger_at_level_two_on_any_thread_count() {
         use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
-        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        use crate::{Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
         let root = crate::scratch::case("rar50-record-table-ladder");
         let data: Vec<u8> = (0..65536u32)
             .flat_map(|i| {
@@ -1673,9 +1698,14 @@ mod run_search_tests {
                 "{threads} threads changed the archive"
             );
         }
-        let archive = ArchiveReader::read(&two).unwrap();
-        archive.test(None).unwrap();
-        assert_eq!(archive.read_member(b"table", None).unwrap().unwrap(), data);
+        let archive = Archive::open(two).unwrap();
+        archive.test().unwrap();
+        assert_eq!(
+            archive
+                .read(archive.get(b"table").unwrap().unwrap())
+                .unwrap(),
+            data
+        );
     }
 
     #[cfg(target_pointer_width = "64")]

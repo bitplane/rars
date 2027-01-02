@@ -1,11 +1,11 @@
 use super::{native, RewriteStaging};
 use crate::atomic64::AtomicU64;
 use crate::scratch;
-use crate::sinks::{self, SyncCapture};
+
 use crate::test_data::xorshift;
 use crate::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, EntrySource, Error, ErrorKind,
-    ExtractionDecision, ParsedFile, Result, WriteProgress,
+    Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, EntrySource, Error,
+    ErrorKind, ExtractionDecision, ParsedFile, Result, WriteProgress,
 };
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::{atomic::Ordering, Arc};
@@ -60,7 +60,7 @@ fn staging_finished_events_require_verified_payloads() {
         .position(|bytes| bytes == b"fault payload")
         .unwrap();
     bytes[offset] ^= 1;
-    let archive = ArchiveReader::read_owned(bytes).unwrap();
+    let archive = ArchiveReader::read(&bytes).unwrap();
     let finished = Arc::new(Mutex::new(Vec::new()));
     let recorded = finished.clone();
     let progress = Arc::new(move |event: WriteProgressEvent<'_>| match event {
@@ -107,7 +107,7 @@ fn staging_finishes_selected_member_before_a_trailing_archive_member() {
             .add_bytes(name.to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
     }
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
     let recorded = events.clone();
     let progress = Arc::new(move |event: WriteProgressEvent<'_>| match event {
@@ -165,7 +165,7 @@ fn staging_progress_cancellation_prevents_source_creation() {
     builder
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
     let staging = RewriteStaging {
         directory: root.to_path_buf(),
         max_staged_bytes: 7,
@@ -219,7 +219,7 @@ fn staging_counts_every_byte_it_decodes_through_a_borrowed_callback() {
             };
             let volumes = bytes
                 .into_iter()
-                .map(|bytes| Arc::new(ArchiveReader::read_owned(bytes).unwrap()));
+                .map(|bytes| Arc::new(ArchiveReader::read(&bytes).unwrap()));
             let volumes: Vec<_> = volumes.collect();
             let (first, later) = volumes.split_first().unwrap();
             assert_eq!(!later.is_empty(), set);
@@ -299,10 +299,13 @@ fn solid_staging_reads_once_and_reopens_without_touching_archive() {
                 .unwrap();
         }
         let count = Arc::new(AtomicU64::new(0));
-        let archive = ArchiveReader::read_reader(Counted {
-            data: Cursor::new(builder.to_bytes().unwrap()),
-            count: count.clone(),
-        })
+        let archive = ArchiveReader::read_reader_with_options(
+            Counted {
+                data: Cursor::new(builder.to_bytes().unwrap()),
+                count: count.clone(),
+            },
+            ArchiveReadOptions::default(),
+        )
         .unwrap();
         count.store(0, Ordering::Relaxed);
         archive
@@ -342,7 +345,7 @@ fn sources_and_independent_readers_own_the_staged_files() {
     builder
         .add_bytes(b"file".to_vec(), b"abcdef".to_vec(), None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
     let sources = archive
         .stage_rewrite_sources(
             &[0],
@@ -389,7 +392,7 @@ fn encrypted_sources_require_password_and_respect_cancellation() {
         builder
             .add_bytes(b"file".to_vec(), b"secret content".to_vec(), None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
         let staging = RewriteStaging {
             directory: root.to_path_buf(),
             max_staged_bytes: 14,
@@ -398,7 +401,7 @@ fn encrypted_sources_require_password_and_respect_cancellation() {
             .stage_rewrite_sources(&[0], ArchiveReadOptions::default(), &staging)
             .is_err());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        let options = ArchiveReadOptions::with_password(b"secret");
+        let options = ArchiveReadOptions::with_optional_password(Some(b"secret"));
         let sources = archive
             .stage_rewrite_sources(&[0], options, &staging)
             .unwrap();
@@ -410,7 +413,14 @@ fn encrypted_sources_require_password_and_respect_cancellation() {
         token.cancel();
         assert_eq!(
             archive
-                .stage_rewrite_sources(&[0], options.with_cancellation(&token), &staging)
+                .stage_rewrite_sources(
+                    &[0],
+                    ArchiveReadOptions {
+                        cancellation: Some(&token),
+                        ..options
+                    },
+                    &staging
+                )
                 .unwrap_err(),
             Error::Cancelled
         );
@@ -427,10 +437,13 @@ fn admission_fails_before_io_and_indices_include_directories() {
         .add_bytes(b"file".to_vec(), b"abc".to_vec(), None, None)
         .unwrap();
     let count = Arc::new(AtomicU64::new(0));
-    let archive = ArchiveReader::read_reader(Counted {
-        data: Cursor::new(builder.to_bytes().unwrap()),
-        count: count.clone(),
-    })
+    let archive = ArchiveReader::read_reader_with_options(
+        Counted {
+            data: Cursor::new(builder.to_bytes().unwrap()),
+            count: count.clone(),
+        },
+        ArchiveReadOptions::default(),
+    )
     .unwrap();
     count.store(0, Ordering::Relaxed);
     let staging = RewriteStaging {
@@ -479,9 +492,11 @@ fn admission_fails_before_io_and_indices_include_directories() {
         .unwrap();
     let path = root.join("output.rar");
     output.write_to_path(&path, None).unwrap();
-    let rewritten = ArchiveReader::read_owned(std::fs::read(path).unwrap()).unwrap();
+    let rewritten = Archive::open(std::fs::read(path).unwrap()).unwrap();
     assert_eq!(
-        rewritten.read_member(b"renamed", None).unwrap().unwrap(),
+        rewritten
+            .read(rewritten.get(b"renamed").unwrap().unwrap())
+            .unwrap(),
         b"abc"
     );
 }
@@ -496,7 +511,7 @@ fn staging_rejects_redirections_and_split_volume_fragments() {
     let mut link = Builder::new(ArchiveVersion::Rar50).store(true);
     link.add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(link.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&link.to_bytes().unwrap()).unwrap();
     assert!(archive.members().next().unwrap().meta.is_redirection);
     assert!(matches!(
         archive.stage_rewrite_sources(&[0], ArchiveReadOptions::default(), &staging),
@@ -512,7 +527,7 @@ fn staging_rejects_redirections_and_split_volume_fragments() {
     let volumes = builder.build_volumes(None).unwrap();
     assert!(volumes.len() >= 2);
     for (index, bytes) in volumes.iter().take(2).enumerate() {
-        let archive = ArchiveReader::read_owned(bytes.clone()).unwrap();
+        let archive = ArchiveReader::read(bytes).unwrap();
         let member = archive.members().next().unwrap();
         assert!(if index == 0 {
             member.meta.is_split_after
@@ -541,7 +556,7 @@ fn solid_staging_skips_directory_and_link_between_payload_dependencies() {
     builder
         .add_bytes(b"last".to_vec(), b"last payload".to_vec(), None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
     let members: Vec<_> = archive.members().collect();
     assert!(members[1].meta.is_directory);
     assert!(members[2].meta.is_redirection);
@@ -580,7 +595,7 @@ fn corrupt_dependencies_fail_cleanly_but_independent_omissions_are_skipped() {
             .rposition(|bytes| bytes == b"fault".repeat(5))
             .unwrap();
         bytes[offset] ^= 1;
-        let archive = ArchiveReader::read_owned(bytes).unwrap();
+        let archive = ArchiveReader::read(&bytes).unwrap();
         let staging = RewriteStaging {
             directory: root.to_path_buf(),
             max_staged_bytes: 75,
@@ -620,7 +635,7 @@ fn incremental_legacy_sources_fit_staging_preparation_windows() {
                     )
                     .unwrap();
             }
-            let archive = ArchiveReader::read_owned(original.to_bytes().unwrap()).unwrap();
+            let archive = ArchiveReader::read(&original.to_bytes().unwrap()).unwrap();
             for format in [
                 ArchiveVersion::Rar13,
                 ArchiveVersion::Rar14,
@@ -650,10 +665,14 @@ fn incremental_legacy_sources_fit_staging_preparation_windows() {
                                 }
                                 output.to_bytes()
                             }).unwrap_or_else(|error| panic!("{format:?} store={store} solid={solid} encrypted={encrypted} quota={max_staged_bytes}: {error}"));
-                        let output = ArchiveReader::read_owned(bytes).unwrap();
+                        let output = crate::Archive::open_with_options(
+                            bytes,
+                            crate::ReadOptions::with_optional_password(password),
+                        )
+                        .unwrap();
                         for (index, size) in sizes.into_iter().enumerate() {
                             assert_eq!(
-                                output.read_member_at(index, password).unwrap().unwrap(),
+                                output.read(&output.members().unwrap()[index]).unwrap(),
                                 vec![b'a' + index as u8; size]
                             );
                         }
@@ -688,7 +707,7 @@ fn incremental_streaming_fallback_fits_one_payload_of_staging() {
             )
             .unwrap();
     }
-    let archive = ArchiveReader::read_owned(original.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&original.to_bytes().unwrap()).unwrap();
     let bytes = archive
         .with_rewrite_sources(
             &[0, 1, 2],
@@ -713,10 +732,10 @@ fn incremental_streaming_fallback_fits_one_payload_of_staging() {
             },
         )
         .unwrap();
-    let output = ArchiveReader::read_owned(bytes).unwrap();
+    let output = Archive::open(bytes).unwrap();
     for index in 0..3 {
         assert_eq!(
-            output.read_member_at(index, None).unwrap().unwrap(),
+            output.read(&output.members().unwrap()[index]).unwrap(),
             vec![b'a' + index as u8; size]
         );
     }
@@ -739,7 +758,7 @@ fn incremental_rar5_sources_fit_one_staged_payload() {
             .add_bytes(format!("f{index}").into_bytes(), bytes.clone(), None, None)
             .unwrap();
     }
-    let archive = ArchiveReader::read_owned(original.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&original.to_bytes().unwrap()).unwrap();
     let staging = RewriteStaging {
         directory: root.to_path_buf(),
         max_staged_bytes: size as u64,
@@ -772,12 +791,10 @@ fn incremental_rar5_sources_fit_one_staged_payload() {
                     },
                 )
                 .unwrap();
-            let output = ArchiveReader::read_owned(bytes).unwrap();
+            let output = Archive::open(bytes).unwrap();
             for (index, expected) in data.iter().enumerate() {
-                assert_eq!(
-                    output.read_member_at(index, None).unwrap().as_ref(),
-                    Some(expected)
-                );
+                let member = &output.members().unwrap()[index];
+                assert_eq!(&output.read(member).unwrap(), expected);
             }
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         }
@@ -808,7 +825,7 @@ fn incremental_sources_for_a_volume_set_fit_one_staged_payload() {
             .add_bytes(format!("f{index}").into_bytes(), bytes.clone(), None, None)
             .unwrap();
     }
-    let archive = ArchiveReader::read_owned(original.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&original.to_bytes().unwrap()).unwrap();
     let run = || {
         for format in [
             ArchiveVersion::Rar15,
@@ -846,15 +863,10 @@ fn incremental_sources_for_a_volume_set_fit_one_staged_payload() {
                         )
                         .unwrap_or_else(|error| panic!("{case}: {error}"));
                     assert!(parts.len() > 2, "{case}");
-                    let volumes: Vec<_> = parts
-                        .into_iter()
-                        .map(|part| ArchiveReader::read_owned(part).unwrap())
-                        .collect();
-                    let written =
-                        sinks::collect(|open| crate::extract_volumes_to(&volumes, None, open))
-                            .unwrap();
+                    let written = Archive::open(parts).unwrap();
+                    let written = written.read_many(written.members().unwrap()).unwrap();
                     for (index, (entry, bytes)) in written.iter().zip(&data).enumerate() {
-                        assert_eq!(&entry.1, bytes, "{case} f{index}");
+                        assert_eq!(entry, bytes, "{case} f{index}");
                     }
                     assert_eq!(written.len(), data.len(), "{case}");
                     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{case}");
@@ -889,10 +901,13 @@ fn incremental_sources_decode_once_and_join_on_early_failure_or_panic() {
             .unwrap();
     }
     let count = Arc::new(AtomicU64::new(0));
-    let archive = ArchiveReader::read_reader(Counted {
-        data: Cursor::new(builder.to_bytes().unwrap()),
-        count: count.clone(),
-    })
+    let archive = ArchiveReader::read_reader_with_options(
+        Counted {
+            data: Cursor::new(builder.to_bytes().unwrap()),
+            count: count.clone(),
+        },
+        ArchiveReadOptions::default(),
+    )
     .unwrap();
     count.store(0, Ordering::Relaxed);
     archive
@@ -929,7 +944,10 @@ fn incremental_sources_decode_once_and_join_on_early_failure_or_panic() {
     let token = crate::ReadCancellation::new();
     let result: crate::Result<()> = archive.with_rewrite_sources(
         &[0, 2],
-        ArchiveReadOptions::default().with_cancellation(&token),
+        ArchiveReadOptions {
+            cancellation: Some(&token),
+            ..Default::default()
+        },
         &staging,
         None,
         |sources| {
@@ -965,7 +983,7 @@ fn incremental_decoder_callback_panic_wakes_the_consumer() {
     builder
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
     let error = archive
         .with_rewrite_sources(
             &[0],
@@ -1003,7 +1021,7 @@ fn incremental_rewrites_match_eager_staging_bytes() {
     input
         .add_bytes(b"b".to_vec(), b"small".to_vec(), None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(input.to_bytes().unwrap()).unwrap();
+    let archive = ArchiveReader::read(&input.to_bytes().unwrap()).unwrap();
     let staging = RewriteStaging {
         directory: root.to_path_buf(),
         max_staged_bytes: 20000,
@@ -1093,7 +1111,7 @@ fn volume_set_staging_follows_split_members_into_later_volumes() {
             .build_volumes(None)
             .unwrap()
             .into_iter()
-            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap());
+            .map(|bytes| ArchiveReader::read(&bytes).unwrap());
         let first = volumes.next().unwrap();
         let later: Vec<_> = volumes.map(Arc::new).collect();
         assert!(later.len() >= 2);
@@ -1140,7 +1158,7 @@ fn volume_set_staging_passes_over_a_damaged_member_that_is_not_wanted() {
     volumes[0][at] ^= 1;
     let mut volumes = volumes
         .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap());
+        .map(|bytes| ArchiveReader::read(&bytes).unwrap());
     let first = volumes.next().unwrap();
     let later: Vec<_> = volumes.map(Arc::new).collect();
     assert_eq!(
@@ -1166,9 +1184,13 @@ fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
             "compressed_multivol_prng_rar300.r03",
         ],
     ] {
-        let mut volumes = names
-            .iter()
-            .map(|name| ArchiveReader::read_path(fixtures.join(name)).unwrap());
+        let mut volumes = names.iter().map(|name| {
+            ArchiveReader::read_path_with_options(
+                fixtures.join(name),
+                ArchiveReadOptions::default(),
+            )
+            .unwrap()
+        });
         let first = volumes.next().unwrap();
         let later: Vec<_> = volumes.map(Arc::new).collect();
         let members = first.volume_set_members(&later).unwrap();
@@ -1177,23 +1199,9 @@ fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
             "{names:?}"
         );
 
-        let expected = std::cell::RefCell::new(Vec::<Arc<std::sync::Mutex<Vec<u8>>>>::new());
-        first
-            .extract_with_volumes(
-                later.iter().map(|volume| Ok(ParsedFile::clone(volume))),
-                ArchiveReadOptions::default(),
-                |_| {
-                    let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
-                    expected.borrow_mut().push(buffer.clone());
-                    Ok(Box::new(SyncCapture(buffer)))
-                },
-            )
-            .unwrap();
-        let expected: Vec<_> = expected
-            .into_inner()
-            .iter()
-            .map(|b| b.lock().unwrap().clone())
-            .collect();
+        let paths: Vec<_> = names.iter().map(|name| fixtures.join(name)).collect();
+        let archive = Archive::open(paths).unwrap();
+        let expected = archive.read_many(archive.members().unwrap()).unwrap();
         let indices: Vec<_> = (0..members.len()).collect();
         assert_eq!(
             stage_from_set(&first, &later, &indices),

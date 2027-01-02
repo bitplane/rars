@@ -12,7 +12,7 @@ mod family_writers;
 mod scratch;
 #[cfg(unix)]
 use closed_pipe::{into_closed_pipe, write_archive_with_long_output};
-use rars::{ArchiveVersion, Builder};
+use rars::{Archive, ArchiveVersion, Builder, ReadOptions, VolumeStart};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1387,8 +1387,9 @@ fn a_later_volume_starting_with_a_whole_member_is_read_from_there() {
         for (index, bytes) in volumes.iter().enumerate() {
             fs::write(dir.join(format!("set.part{}.rar", index + 1)), bytes).unwrap();
         }
-        let second = rars::ArchiveReader::read_path(dir.join("set.part2.rar")).unwrap();
-        if second.members().next().unwrap().meta.is_split_before {
+        let only_this = ReadOptions::new().start(VolumeStart::OnlyThis);
+        let second = Archive::open_with_options(dir.join("set.part2.rar"), only_this).unwrap();
+        if second.members().unwrap()[0].meta.is_split_before {
             continue;
         }
         let output = unrars(&dir, &["x", "set.part2.rar", "out/"]);
@@ -1450,8 +1451,9 @@ fn a_member_that_starts_in_a_missing_volume_is_passed_over() {
         fs::remove_file(dir.join(name(1))).unwrap();
         // More of the member follows in the volume after this one.
         let named = name(2);
-        let third = rars::ArchiveReader::read_path(dir.join(&named)).unwrap();
-        assert!(third.members().next().unwrap().meta.is_split_after);
+        let only_this = ReadOptions::new().start(VolumeStart::OnlyThis);
+        let third = Archive::open_with_options(dir.join(&named), only_this).unwrap();
+        assert!(third.members().unwrap()[0].meta.is_split_after);
 
         for command in ["x", "e"] {
             let out = format!("{command}/");

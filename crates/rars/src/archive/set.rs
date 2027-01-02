@@ -133,11 +133,6 @@ impl VolumeSet {
         Self::find_from(first, &mut session, options)
     }
 
-    pub(super) fn from_parsed(file: ParsedFile, options: &ReadOptions<'_>) -> Result<Self> {
-        let mut session = ReadSession::continuing(&file, options.as_read());
-        Self::find_from(file, &mut session, options)
-    }
-
     /// The set `given` is of, whose other volumes are found by name.
     fn find_from(
         given: ParsedFile,
@@ -205,6 +200,10 @@ impl VolumeSet {
     /// Whether it is read as volumes, rather than as one plain archive.
     pub(super) fn is_set(&self) -> bool {
         self.start_volume.is_volume() || matches!(self.rest, Rest::Given)
+    }
+
+    pub(super) fn starts_late(&self) -> bool {
+        self.starts_late
     }
 
     /// Whether the members that a missing volume cuts are left out, not errors.
@@ -403,11 +402,11 @@ impl VolumeSet {
             if self.is_partial() {
                 (incomplete, left_out) = self.cut_in(&volumes);
             }
-            let mut set = VolumeMembers::from_any_volume();
+            let mut set = VolumeMembers::default();
             for (index, volume) in volumes.iter().enumerate() {
                 let here = left_out.iter().filter(|place| place.volume == index);
                 let here: Vec<_> = here.map(|place| place.file).collect();
-                set.push_without(volume, &here)
+                set.push(volume, &here)
                     .map_err(|error| error.in_volume(index))?;
             }
             missing = missing.or(set.is_pending().then_some(count));

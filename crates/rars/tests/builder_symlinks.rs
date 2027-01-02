@@ -1,9 +1,16 @@
 #![cfg(feature = "write")]
 
-use crate::rewriting::Rewriting;
+use crate::extraction_links::{corrupt_checksum, edit_rar50, redirection_record};
+use crate::reading;
+use crate::rewriting::kept_settings;
+use rars::{Archive, ArchiveVersion, Builder, EntrySource, ErrorKind, Result, RewriteMode};
 #[cfg(feature = "encryption")]
-use rars::{ArchiveReadOptions, ErrorKind, ReadCancellation};
-use rars::{ArchiveReader, ArchiveVersion, Builder, EntrySource, RewriteMode};
+use rars::{ReadCancellation, ReadOptions};
+
+fn link_targets(archive: &Archive<'_>) -> Result<Vec<Option<Vec<u8>>>> {
+    let members = archive.members()?.iter();
+    members.map(|member| archive.read_link(member)).collect()
+}
 
 #[test]
 fn unix_symlinks_round_trip_without_resolving_targets() {
@@ -35,9 +42,9 @@ fn unix_symlinks_round_trip_without_resolving_targets() {
                 .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
                 .unwrap();
             builder.rename(b"link", b"renamed".to_vec()).unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            assert!(archive.rewrite_issues().is_empty());
-            let members: Vec<_> = archive.members().collect();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+            assert!(archive.rewrite_preservation_issues().is_empty());
+            let members = archive.members().unwrap();
             assert_eq!(
                 members[0].unix_symlink().unwrap().target_name,
                 b"../missing"
@@ -49,17 +56,17 @@ fn unix_symlinks_round_trip_without_resolving_targets() {
             );
             assert_eq!(members[1].unix_symlink().unwrap().flags, 1);
             assert!(!members[1].meta.is_directory);
-            assert_eq!(archive.read_member_at(0, None).unwrap(), None);
             assert_eq!(
-                archive.read_member_at(2, None).unwrap().unwrap(),
-                b"payload"
+                archive.read_link(&members[0]).unwrap().unwrap(),
+                b"../missing"
             );
+            assert_eq!(reading::read_at(&archive, 2).unwrap(), b"payload");
             assert_eq!(
-                archive.member_comment_at(0, None).unwrap(),
+                archive.member_comment(&members[0]).unwrap(),
                 Some(b"note".to_vec())
             );
             assert_eq!(
-                archive.read_member(b"file", None).unwrap().unwrap(),
+                reading::read(&archive, b"file").unwrap().unwrap(),
                 b"payload"
             );
         }
@@ -77,12 +84,12 @@ fn archive_redirection_retains_unix_symlink_attributes() {
         Some(0o750),
     )
     .unwrap();
-    let source = ArchiveReader::read_owned(seed.to_bytes().unwrap()).unwrap();
-    let member = source.members().next().unwrap();
+    let source = Archive::open(seed.to_bytes().unwrap()).unwrap();
+    let member = &source.members().unwrap()[0];
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
-    builder.add_archive_redirection(&member).unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let link = archive.members().next().unwrap();
+    builder.add_archive_redirection(member).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    let link = &archive.members().unwrap()[0];
     assert_eq!(link.unix_symlink().unwrap().target_name, b"missing");
     assert_eq!(link.meta.host_os, Some(1));
     assert_eq!(link.meta.file_attr, 0o120750);
@@ -122,11 +129,11 @@ fn rar5_volume_sets_hold_links() {
     let mut seed = Builder::new(ArchiveVersion::Rar50).store(true);
     seed.add_unix_symlink(b"hard".to_vec(), b"file".to_vec(), false, None, None)
         .unwrap();
-    let mut hard = ArchiveReader::read_owned(seed.to_bytes().unwrap())
+    let mut hard = Archive::open(seed.to_bytes().unwrap())
         .unwrap()
         .members()
-        .next()
-        .unwrap();
+        .unwrap()[0]
+        .clone();
     hard.meta.file_attr = 0o100644;
     hard.meta.unpacked_size = 9000;
     if let rars::ArchiveMemberDetail::Rar50Plus {
@@ -171,26 +178,19 @@ fn rar5_volume_sets_hold_links() {
         links
             .add_bytes(b"last".to_vec(), vec![b'y'; 5000], None, None)
             .unwrap();
-        let mut options = rars::ArchiveReadOptions::new();
-        options.password = password;
-        let volumes: Vec<_> = links
-            .build_volumes(None)
-            .unwrap()
-            .into_iter()
-            .map(|volume| ArchiveReader::read_owned_with_options(volume, options).unwrap())
-            .collect();
+        let volumes = links.build_volumes(None).unwrap();
         assert!(volumes.len() > 3);
         let mut found = Vec::new();
-        rars::extract_volumes_with_links(
-            &volumes,
-            options,
-            |_| Ok(Box::new(std::io::sink())),
-            |meta, link| {
-                found.push((meta.name.clone(), link.target().to_vec()));
-                Ok(())
-            },
-        )
-        .unwrap();
+        let archive = Archive::open_with_options(volumes, reading::password(password)).unwrap();
+        archive
+            .extract_to(reading::with_links(
+                |_| Ok(Box::new(std::io::sink())),
+                |meta, link| {
+                    found.push((meta.name.clone(), link.target().to_vec()));
+                    Ok(())
+                },
+            ))
+            .unwrap();
         assert_eq!(
             found,
             [
@@ -199,11 +199,7 @@ fn rar5_volume_sets_hold_links() {
             ]
         );
         for (name, size) in [(b"soft", 12), (b"hard", 9000)] {
-            let link = volumes
-                .iter()
-                .flat_map(|volume| volume.members())
-                .find(|member| member.meta.name == name)
-                .unwrap();
+            let link = archive.get(name).unwrap().unwrap();
             assert_eq!(link.meta.unpacked_size, size);
             assert_eq!(link.meta.packed_size, 0);
         }
@@ -220,30 +216,23 @@ fn preflight_rejects_unsupported_redirections_and_inconsistent_link_headers() {
     builder
         .add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .unwrap();
-    let original = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let original = builder.to_bytes().unwrap();
     for damage in 0..6 {
-        let mut archive = original.clone();
-        let rars::ParsedFile::Rar50Plus(a) = &mut archive else {
-            unreachable!()
-        };
-        let file = a
-            .blocks
-            .iter_mut()
-            .find_map(|block| match block {
-                rars::rar50::Block::File(file) => Some(file),
-                _ => None,
-            })
-            .unwrap();
-        match damage {
-            0 => file.redirection.as_mut().unwrap().redirection_type = 4,
-            1 => file.redirection.as_mut().unwrap().flags = 2,
-            2 => file.host_os = 0,
-            3 => file.attributes = 0o100644,
-            4 => file.unpacked_size = 1,
-            _ => file.file_flags |= 1,
-        }
-        assert!(archive.members().next().unwrap().unix_symlink().is_none());
-        assert!(!archive.rewrite_issues().is_empty());
+        let mut bytes = original.clone();
+        edit_rar50(&mut bytes, b"link", |file| {
+            assert_eq!(file.extra, redirection_record(1, 0, b"target"));
+            match damage {
+                0 => file.extra = redirection_record(4, 0, b"target"),
+                1 => file.extra = redirection_record(1, 2, b"target"),
+                2 => file.host_os = 0,
+                3 => file.attributes = 0o100644,
+                4 => file.unpacked_size = 1,
+                _ => file.file_flags |= 1,
+            }
+        });
+        let archive = Archive::open(bytes).unwrap();
+        assert!(archive.members().unwrap()[0].unix_symlink().is_none());
+        assert!(!archive.rewrite_preservation_issues().is_empty());
     }
 }
 
@@ -253,31 +242,18 @@ fn zero_size_rar5_unix_link_header_preserves_its_target() {
     builder
         .add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .unwrap();
-    let mut source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let rars::ParsedFile::Rar50Plus(archive) = &mut source else {
-        unreachable!()
-    };
-    let file = archive
-        .blocks
-        .iter_mut()
-        .find_map(|block| match block {
-            rars::rar50::Block::File(file) => Some(file),
-            _ => None,
-        })
-        .unwrap();
-    file.unpacked_size = 0;
+    let mut bytes = builder.to_bytes().unwrap();
+    edit_rar50(&mut bytes, b"link", |file| file.unpacked_size = 0);
+    let source = Archive::open(bytes).unwrap();
 
-    let member = source.members().next().unwrap();
+    let member = &source.members().unwrap()[0];
     assert_eq!(member.unix_symlink().unwrap().target_name, b"target");
-    assert!(source.rewrite_issues().is_empty());
-    let mut rewritten = source.kept_settings(None).unwrap();
-    rewritten.add_archive_redirection(&member).unwrap();
-    let output = ArchiveReader::read_owned(rewritten.to_bytes().unwrap()).unwrap();
+    assert!(source.rewrite_preservation_issues().is_empty());
+    let mut rewritten = kept_settings(&source).unwrap();
+    rewritten.add_archive_redirection(member).unwrap();
+    let output = Archive::open(rewritten.to_bytes().unwrap()).unwrap();
     assert_eq!(
-        output
-            .members()
-            .next()
-            .unwrap()
+        output.members().unwrap()[0]
             .unix_symlink()
             .unwrap()
             .target_name,
@@ -299,12 +275,12 @@ fn links_survive_solid_and_encrypted_output_and_unix_byte_mapping() {
         builder
             .add_bytes(b"file".to_vec(), b"payload".repeat(100), None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let member = archive.members().next().unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let member = &archive.members().unwrap()[0];
         assert_eq!(member.unix_symlink().unwrap().target_name, target);
         assert_eq!(member.meta.unpacked_size, 8);
         assert_eq!(
-            archive.read_member_at(1, Some(b"secret")).unwrap().unwrap(),
+            reading::read_at(&archive.with(|options| options.password(b"secret")), 1).unwrap(),
             b"payload".repeat(100)
         );
     }
@@ -315,11 +291,11 @@ fn retains_windows_links_and_file_copy_records() {
     let mut seed = Builder::new(ArchiveVersion::Rar50).store(true);
     seed.add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .unwrap();
-    let seed = ArchiveReader::read_owned(seed.to_bytes().unwrap())
+    let seed = Archive::open(seed.to_bytes().unwrap())
         .unwrap()
         .members()
-        .next()
-        .unwrap();
+        .unwrap()[0]
+        .clone();
     for kind in [2, 3, 4, 5] {
         let mut member = seed.clone();
         member.meta.host_os = Some(0);
@@ -343,13 +319,14 @@ fn retains_windows_links_and_file_copy_records() {
             .add_bytes(b"target".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
         builder.add_archive_redirection(&member).unwrap();
-        let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let bytes = builder.to_bytes().unwrap();
+        let output = Archive::open(bytes.clone()).unwrap();
         assert!(
-            output.rewrite_issues().is_empty(),
+            output.rewrite_preservation_issues().is_empty(),
             "{kind}: {:?}",
-            output.rewrite_issues()
+            output.rewrite_preservation_issues()
         );
-        let actual = output.members().nth(1).unwrap();
+        let actual = &output.members().unwrap()[1];
         assert_eq!(
             actual.supported_redirection(),
             member.supported_redirection()
@@ -357,32 +334,22 @@ fn retains_windows_links_and_file_copy_records() {
         assert_eq!(actual.meta.unpacked_size, member.meta.unpacked_size);
         assert_eq!(actual.meta.file_attr, member.meta.file_attr);
         if kind >= 4 {
-            let mut broken = output.clone();
-            if let rars::ParsedFile::Rar50Plus(archive) = &mut broken {
-                if let rars::rar50::Block::File(file) = archive
-                    .blocks
-                    .iter_mut()
-                    .filter(|block| matches!(block, rars::rar50::Block::File(_)))
-                    .nth(1)
-                    .unwrap()
-                {
-                    file.redirection.as_mut().unwrap().target_name = b"missing".to_vec();
-                }
-            }
+            let mut broken = bytes;
+            edit_rar50(&mut broken, b"link", |file| {
+                file.extra = redirection_record(kind, 0, b"missing");
+            });
+            let broken = Archive::open(broken).unwrap();
             assert!(
                 broken
-                    .rewrite_issues()
+                    .rewrite_preservation_issues()
                     .iter()
                     .any(|issue| issue
                         .contains("missing, forward or inconsistent redirection target"))
             );
             builder.rename(b"target", b"renamed".to_vec()).unwrap();
-            let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let output = Archive::open(builder.to_bytes().unwrap()).unwrap();
             assert_eq!(
-                output
-                    .members()
-                    .nth(1)
-                    .unwrap()
+                output.members().unwrap()[1]
                     .supported_redirection()
                     .unwrap()
                     .target_name,
@@ -418,10 +385,10 @@ fn link_setters_refuse_shapes_the_target_format_cannot_write() {
     let mut seed = Builder::new(ArchiveVersion::Rar50).store(true);
     seed.add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(seed.to_bytes().unwrap()).unwrap();
-    let member = archive.members().next().unwrap();
+    let archive = Archive::open(seed.to_bytes().unwrap()).unwrap();
+    let member = &archive.members().unwrap()[0];
     let mut builder = Builder::new(ArchiveVersion::Rar20);
-    assert!(builder.add_archive_redirection(&member).is_err());
+    assert!(builder.add_archive_redirection(member).is_err());
     assert!(builder.is_empty());
 }
 
@@ -441,28 +408,15 @@ fn legacy_link_payloads_are_decoded_with_integrity_and_password_checks() {
         builder
             .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, Some(0o100644))
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        assert!(archive.legacy_symlink_targets(None).is_err());
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        assert!(link_targets(&archive).is_err());
+        let members = archive.members().unwrap();
+        assert!(archive.read_link(&members[0]).is_err());
+        let archive = archive.with(|options| options.password(b"secret"));
         assert_eq!(
-            archive.legacy_symlink_targets(Some(b"secret")).unwrap(),
-            vec![Some(b"missing-\xff".to_vec()), None]
+            link_targets(&archive).unwrap(),
+            [Some(b"missing-\xff".to_vec()), None]
         );
-        assert!(archive.legacy_symlink_target_at(0, None).is_err());
-        assert_eq!(
-            archive
-                .legacy_symlink_target_at(0, Some(b"secret"))
-                .unwrap(),
-            Some(b"missing-\xff".to_vec())
-        );
-        assert_eq!(
-            archive
-                .legacy_symlink_target_at(1, Some(b"secret"))
-                .unwrap(),
-            None
-        );
-        assert!(archive
-            .legacy_symlink_target_at(2, Some(b"secret"))
-            .is_err());
     }
 }
 
@@ -493,9 +447,9 @@ fn batch_link_targets_keep_member_order_and_raw_bytes() {
             builder
                 .add_unix_symlink(b"link2".to_vec(), b"/absolute".to_vec(), false, None, None)
                 .unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
             assert_eq!(
-                archive.legacy_symlink_targets(None).unwrap(),
+                link_targets(&archive).unwrap(),
                 vec![
                     None,
                     Some(b"../raw-\xff".to_vec()),
@@ -532,24 +486,23 @@ fn rar15_writes_a_symlink_mode_as_an_ordinary_file() {
         };
         let linked = write(Some(0o120777));
         assert_eq!(linked, write(None), "solid={solid}");
-        let archive = ArchiveReader::read_owned(linked).unwrap();
+        let archive = Archive::open(linked).unwrap();
         for (index, (_, data)) in members.into_iter().enumerate() {
-            let read = archive.read_member_at(index, None).unwrap();
-            assert_eq!(read.unwrap(), data, "solid={solid} member {index}");
+            let read = reading::read_at(&archive, index).unwrap();
+            assert_eq!(read, data, "solid={solid} member {index}");
         }
     }
 }
 
 #[test]
 fn batch_link_targets_reject_invalid_targets_and_corrupt_dependencies() {
-    use rars::ErrorKind;
     for target in [b"".as_slice(), b"bad\0target"] {
         let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
         builder
             .add_bytes(b"link".to_vec(), target.to_vec(), None, Some(0o120777))
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let error = archive.legacy_symlink_targets(None).unwrap_err();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let error = link_targets(&archive).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert_eq!(error.entry_context().unwrap().0, b"link");
     }
@@ -576,22 +529,10 @@ fn batch_link_targets_reject_invalid_targets_and_corrupt_dependencies() {
                 Some(0o120777),
             )
             .unwrap();
-        let data = builder.to_bytes().unwrap();
-        let mut archive = ArchiveReader::read_owned(data).unwrap();
-        // Alter the parsed expected CRC to isolate integrity failure from decoding.
-        if let rars::ParsedFile::Rar15To40(legacy) = &mut archive {
-            if let rars::rar15_40::Block::File(file) = legacy
-                .blocks
-                .iter_mut()
-                .find(|block| matches!(block, rars::rar15_40::Block::File(_)))
-                .unwrap()
-            {
-                file.file_crc ^= 1;
-            } else {
-                panic!("expected first file");
-            }
-        }
-        let result = archive.legacy_symlink_targets(None);
+        let mut bytes = builder.to_bytes().unwrap();
+        corrupt_checksum(&mut bytes, b"first");
+        let archive = Archive::open(bytes).unwrap();
+        let result = link_targets(&archive);
         if solid {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::ChecksumMismatch);
         } else {
@@ -615,14 +556,13 @@ fn legacy_link_targets_over_64_kib_are_refused_before_decoding() {
         builder
             .add_bytes(b"link".to_vec(), vec![b'a'; size], None, Some(0o120777))
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
         for result in [
-            archive.legacy_symlink_target_at(0, None).map(drop),
-            archive.legacy_symlink_targets(None).map(drop),
+            archive.read_link(&archive.members().unwrap()[0]).map(drop),
             archive
-                .rewrite(None, RewriteMode::Convert(ArchiveVersion::Rar50))
+                .rewrite(RewriteMode::Convert(ArchiveVersion::Rar50))
                 .map(drop),
-            archive.rewrite(None, RewriteMode::Recompress).map(drop),
+            archive.rewrite(RewriteMode::Recompress).map(drop),
         ] {
             match result {
                 Ok(()) => assert!(accepted),
@@ -644,28 +584,23 @@ fn legacy_link_targets_apply_per_call_password_limits_and_cancellation() {
     builder
         .add_bytes(b"link".to_vec(), b"target".to_vec(), None, Some(0o120750))
         .unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let password = ArchiveReadOptions::with_password(b"secret");
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    let link = &archive.members().unwrap()[0];
+    let password = ReadOptions::new().password(b"secret");
+    let limited = |limit| archive.with(|_| password.clone().max_member_output_bytes(limit));
     assert_eq!(
-        archive
-            .legacy_symlink_target_at_with_options(0, password.with_max_member_output_bytes(6))
-            .unwrap(),
+        limited(6).read_link(link).unwrap(),
         Some(b"target".to_vec())
     );
     assert_eq!(
-        archive
-            .legacy_symlink_target_at_with_options(0, password.with_max_member_output_bytes(5))
-            .unwrap_err()
-            .kind(),
+        limited(5).read_link(link).unwrap_err().kind(),
         ErrorKind::ResourceLimit
     );
     let token = ReadCancellation::new();
     token.cancel();
+    let cancelled = archive.with(|_| password.clone().cancellation(&token));
     assert_eq!(
-        archive
-            .legacy_symlink_target_at_with_options(0, password.with_cancellation(&token))
-            .unwrap_err()
-            .kind(),
+        cancelled.read_link(link).unwrap_err().kind(),
         ErrorKind::Cancelled
     );
 }

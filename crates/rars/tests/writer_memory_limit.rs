@@ -1,7 +1,7 @@
 #![cfg(feature = "write")]
 
 use crate::scratch;
-use rars::{ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind, WriterResources};
+use rars::{Archive, ArchiveVersion, Builder, Error, ErrorKind, WriterResources};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -105,7 +105,7 @@ fn a_ceiling_keeps_the_archive_and_survives_failed_writes() {
                     output, expected,
                     "{target:?}, store={store}, solid={solid}, recovery={recovery}"
                 );
-                ArchiveReader::read(&output).unwrap().test(None).unwrap();
+                Archive::open(output.clone()).unwrap().test().unwrap();
             }
             assert_eq!(limited.managed_memory_in_use(), 0);
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);

@@ -2,7 +2,9 @@
 
 use crate::scratch;
 
-use rars::{detect_archive_family, find_archive_start, rar15_40, rar50, ArchiveReadOptions, Error};
+use rars::{
+    detect_archive_family, find_archive_start, rar15_40, rar50, Archive, Error, Input, ReadOptions,
+};
 
 #[test]
 fn rar5_path_parser_reports_missing_files_and_missing_signatures() {
@@ -20,10 +22,7 @@ fn rar5_path_parser_reports_missing_files_and_missing_signatures() {
     let cancelled = rars::ReadCancellation::new();
     cancelled.cancel();
     assert!(matches!(
-        rar50::Archive::parse_path_with_options(
-            &path,
-            ArchiveReadOptions::new().with_cancellation(&cancelled)
-        ),
+        rar50::Archive::parse_path_with_options(&path, ReadOptions::new().cancellation(&cancelled)),
         Err(Error::Cancelled)
     ));
     let signature = detect_archive_family(b"Rar!\x1a\x07\x01\0").unwrap();
@@ -31,7 +30,7 @@ fn rar5_path_parser_reports_missing_files_and_missing_signatures() {
         rar50::Archive::parse_path_with_signature(
             &path,
             signature,
-            ArchiveReadOptions::new().with_cancellation(&cancelled)
+            ReadOptions::new().cancellation(&cancelled)
         ),
         Err(Error::Cancelled)
     ));
@@ -50,7 +49,7 @@ fn rar5_path_parser_rejects_sparse_archives_above_native_size() {
     let signature = detect_archive_family(b"Rar!\x1a\x07\x01\0").unwrap();
     for result in [
         rar50::Archive::parse_path(&path),
-        rar50::Archive::parse_path_with_signature(&path, signature, ArchiveReadOptions::new()),
+        rar50::Archive::parse_path_with_signature(&path, signature, ReadOptions::new()),
     ] {
         assert!(matches!(
             result,
@@ -95,7 +94,7 @@ fn typed_path_parsers_validate_explicit_signatures_and_sfx_offsets() {
             ));
             let wrong = detect_archive_family(legacy).unwrap();
             assert!(matches!(
-                rar50::Archive::parse_path_with_signature(&path, wrong, ArchiveReadOptions::new()),
+                rar50::Archive::parse_path_with_signature(&path, wrong, ReadOptions::new()),
                 Err(Error::UnsupportedSignature)
             ));
         } else {
@@ -113,11 +112,7 @@ fn typed_path_parsers_validate_explicit_signatures_and_sfx_offsets() {
             ));
             let wrong = detect_archive_family(modern).unwrap();
             assert!(matches!(
-                rar15_40::Archive::parse_path_with_signature(
-                    &path,
-                    wrong,
-                    ArchiveReadOptions::new()
-                ),
+                rar15_40::Archive::parse_path_with_signature(&path, wrong, ReadOptions::new()),
                 Err(Error::UnsupportedSignature)
             ));
         }
@@ -125,15 +120,11 @@ fn typed_path_parsers_validate_explicit_signatures_and_sfx_offsets() {
             let mut invalid = signature;
             invalid.offset = offset;
             let result = if is_modern {
-                rar50::Archive::parse_path_with_signature(&path, invalid, ArchiveReadOptions::new())
+                rar50::Archive::parse_path_with_signature(&path, invalid, ReadOptions::new())
                     .map(|_| ())
             } else {
-                rar15_40::Archive::parse_path_with_signature(
-                    &path,
-                    invalid,
-                    ArchiveReadOptions::new(),
-                )
-                .map(|_| ())
+                rar15_40::Archive::parse_path_with_signature(&path, invalid, ReadOptions::new())
+                    .map(|_| ())
             };
             assert!(result.is_err(), "offset {offset}");
         }
@@ -193,12 +184,9 @@ fn explicit_legacy_signatures_still_require_the_exact_marker_block() {
     wrong_size.push(0);
     for bytes in [legacy[7..20].to_vec(), wrong_size] {
         std::fs::write(&path, bytes).unwrap();
-        let error = rar15_40::Archive::parse_path_with_signature(
-            &path,
-            signature,
-            ArchiveReadOptions::new(),
-        )
-        .unwrap_err();
+        let error =
+            rar15_40::Archive::parse_path_with_signature(&path, signature, ReadOptions::new())
+                .unwrap_err();
         assert!(matches!(
             error,
             Error::InvalidHeader("RAR 1.5 marker block is invalid")
@@ -253,10 +241,10 @@ fn source_failure_while_reading_legacy_main_header_stays_an_io_error() {
     builder
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
-    let error = rars::ArchiveReader::read_reader(Reader {
+    let error = Archive::open(Input::reader(Reader {
         bytes: std::io::Cursor::new(builder.to_bytes().unwrap()),
         main_reads: 0,
-    })
+    }))
     .unwrap_err();
     assert_eq!(error.kind(), rars::ErrorKind::Io);
     assert!(error.to_string().contains("main header read failed"));
@@ -265,7 +253,7 @@ fn source_failure_while_reading_legacy_main_header_stays_an_io_error() {
 /// A signature may start at the scan limit, so a scan has to read past it.
 #[test]
 fn an_sfx_stub_up_to_the_scan_limit_opens_from_memory_a_path_and_a_reader() {
-    use rars::{ArchiveReader, SFX_SCAN_LIMIT};
+    use rars::SFX_SCAN_LIMIT;
     let archive = include_bytes!("fixtures/rar50/stored.rar");
     let root = scratch::case("reader-sfx-scan-limit");
     let path = root.join("sfx.rar");
@@ -278,17 +266,20 @@ fn an_sfx_stub_up_to_the_scan_limit_opens_from_memory_a_path_and_a_reader() {
         image.extend_from_slice(archive);
         std::fs::write(&path, &image).unwrap();
         for (input, result) in [
-            ("memory", ArchiveReader::read(&image)),
-            ("path", ArchiveReader::read_path(&path)),
+            ("memory", Archive::open(image.clone())),
+            ("path", Archive::open(&path)),
             (
                 "reader",
-                ArchiveReader::read_reader(std::io::Cursor::new(image.clone())),
+                Archive::open(Input::reader(std::io::Cursor::new(image.clone()))),
             ),
         ] {
             match result {
                 Ok(archive) => {
                     assert!(opens, "{input} stub={stub}");
-                    assert!(archive.members().count() > 0, "{input} stub={stub}");
+                    assert!(
+                        !archive.members().unwrap().is_empty(),
+                        "{input} stub={stub}"
+                    );
                 }
                 Err(error) => {
                     assert!(!opens, "{input} stub={stub}: {error}");

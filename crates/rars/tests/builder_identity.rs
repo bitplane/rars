@@ -1,14 +1,14 @@
 #![cfg(feature = "write")]
 
-use crate::rewriting::Rewriting;
-use rars::{ArchiveReader, ArchiveVersion, Builder, EntrySource};
+use crate::reading;
+use rars::{Archive, ArchiveVersion, Builder, EntrySource};
 
 fn file_copy_member(name: &[u8], target: &[u8]) -> rars::ArchiveMember {
     let mut seed = Builder::new(ArchiveVersion::Rar50).store(true);
     seed.add_unix_symlink(name.to_vec(), target.to_vec(), false, None, None)
         .unwrap();
-    let archive = ArchiveReader::read_owned(seed.to_bytes().unwrap()).unwrap();
-    let mut copy = archive.members().next().unwrap();
+    let archive = Archive::open(seed.to_bytes().unwrap()).unwrap();
+    let mut copy = archive.members().unwrap()[0].clone();
     copy.meta.host_os = Some(0);
     copy.meta.file_attr = 0x20;
     copy.meta.unpacked_size = 7;
@@ -51,12 +51,12 @@ fn duplicate_payloads_and_metadata_follow_ids_in_every_family() {
         assert_eq!(builder.member_ids().collect::<Vec<_>>(), [0, 2]);
         assert!(builder.remove_by_id(1).is_err());
         let bytes = builder.to_bytes().unwrap();
-        let archive = ArchiveReader::read_owned(bytes).unwrap();
-        let members: Vec<_> = archive.members().collect();
+        let archive = Archive::open(bytes).unwrap();
+        let members = archive.members().unwrap();
         assert_eq!(members[0].meta.name, b"first");
         assert_eq!(members[1].meta.name, b"second");
-        assert_eq!(archive.read_member_at(0, None).unwrap().unwrap(), b"first");
-        assert_eq!(archive.read_member_at(1, None).unwrap().unwrap(), b"second");
+        assert_eq!(reading::read_at(&archive, 0).unwrap(), b"first");
+        assert_eq!(reading::read_at(&archive, 1).unwrap(), b"second");
         assert_eq!(members[0].meta.unpacked_size, 5);
         assert_eq!(members[1].meta.unpacked_size, 6);
     }
@@ -89,9 +89,9 @@ fn removing_a_duplicate_cannot_retarget_a_file_copy() {
     ));
     assert_eq!(builder.member_ids().collect::<Vec<_>>(), [0, 1, 2]);
     builder.remove_by_id(2).unwrap();
-    let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(output.rewrite_issues().is_empty());
-    assert_eq!(output.read_member_at(0, None).unwrap().unwrap(), b"payload");
+    let output = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    assert!(output.rewrite_preservation_issues().is_empty());
+    assert_eq!(reading::read_at(&output, 0).unwrap(), b"payload");
 
     let mut shadowed = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -103,9 +103,9 @@ fn removing_a_duplicate_cannot_retarget_a_file_copy() {
     }
     shadowed.add_archive_redirection(&copy).unwrap();
     shadowed.remove_by_id(0).unwrap();
-    let output = ArchiveReader::read_owned(shadowed.to_bytes().unwrap()).unwrap();
-    assert!(output.rewrite_issues().is_empty());
-    assert_eq!(output.read_member_at(0, None).unwrap().unwrap(), b"another");
+    let output = Archive::open(shadowed.to_bytes().unwrap()).unwrap();
+    assert!(output.rewrite_preservation_issues().is_empty());
+    assert_eq!(reading::read_at(&output, 0).unwrap(), b"another");
 }
 
 #[test]
@@ -128,20 +128,19 @@ fn removing_a_duplicate_ignores_directories_and_unrelated_copies() {
         .unwrap();
 
     builder.remove_by_id(0).unwrap();
-    let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let output = Archive::open(builder.to_bytes().unwrap()).unwrap();
     let copy = output
         .members()
+        .unwrap()
+        .iter()
         .find(|member| member.meta.name == b"copy")
         .unwrap();
     assert_eq!(copy.supported_redirection().unwrap().target_name, b"other");
     assert_eq!(
-        output.read_member(b"other", None).unwrap().unwrap(),
+        reading::read(&output, b"other").unwrap().unwrap(),
         b"payload"
     );
-    assert_eq!(
-        output.read_member(b"same", None).unwrap().unwrap(),
-        b"second"
-    );
+    assert_eq!(reading::read(&output, b"same").unwrap().unwrap(), b"second");
 }
 
 #[test]
@@ -174,7 +173,7 @@ fn renaming_a_duplicate_updates_only_copies_of_that_identity() {
     builder.add_archive_redirection(&copy).unwrap();
 
     builder.rename_by_id(0, b"first".to_vec()).unwrap();
-    let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let output = Archive::open(builder.to_bytes().unwrap()).unwrap();
     for (name, target) in [
         (b"copy".as_slice(), b"first".as_slice()),
         (b"later-copy".as_slice(), b"same".as_slice()),
@@ -182,6 +181,8 @@ fn renaming_a_duplicate_updates_only_copies_of_that_identity() {
     ] {
         let member = output
             .members()
+            .unwrap()
+            .iter()
             .find(|member| member.meta.name == name)
             .unwrap();
         assert_eq!(member.supported_redirection().unwrap().target_name, target);
@@ -200,12 +201,12 @@ fn file_copy_validation_ignores_interleaved_unix_symlink() {
         .unwrap();
     builder.add_archive_redirection(&copy).unwrap();
 
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     assert_eq!(
-        archive.read_member(b"other", None).unwrap().unwrap(),
+        reading::read(&archive, b"other").unwrap().unwrap(),
         b"payload"
     );
-    let members: Vec<_> = archive.members().collect();
+    let members = archive.members().unwrap();
     assert_eq!(members[1].unix_symlink().unwrap().target_name, b"other");
     assert_eq!(
         members[2].supported_redirection().unwrap().target_name,
@@ -229,19 +230,16 @@ fn removing_duplicate_does_not_treat_unix_symlink_as_file_copy() {
         .unwrap();
 
     builder.remove_by_id(0).unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
     assert_eq!(
-        archive
-            .members()
-            .next()
-            .unwrap()
+        archive.members().unwrap()[0]
             .unix_symlink()
             .unwrap()
             .target_name,
         b"same"
     );
     assert_eq!(
-        archive.read_member(b"same", None).unwrap().unwrap(),
+        reading::read(&archive, b"same").unwrap().unwrap(),
         b"second"
     );
 }
@@ -277,12 +275,17 @@ fn moving_a_member_changes_only_its_place_in_every_family() {
         }
         builder.rename_by_id(0, b"first".to_vec()).unwrap();
         builder.remove_by_id(2).unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let members: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let members: Vec<_> = archive
+            .members()
+            .unwrap()
+            .iter()
+            .map(|member| member.meta.name.clone())
+            .collect();
         assert_eq!(members, [&b"d"[..], b"b", b"first"], "{format:?}");
         for (index, data) in [b"3", b"1", b"0"].iter().enumerate() {
             assert_eq!(
-                archive.read_member_at(index, None).unwrap().unwrap(),
+                reading::read_at(&archive, index).unwrap(),
                 *data,
                 "{format:?}"
             );
@@ -318,18 +321,17 @@ fn moving_a_member_cannot_retarget_a_file_copy() {
     // Neither the target nor the copy changes by moving another member.
     builder.move_before_by_id(3, 0).unwrap();
     builder.move_before_by_id(2, 3).unwrap();
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(archive.rewrite_issues().is_empty());
-    let members: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    assert!(archive.rewrite_preservation_issues().is_empty());
+    let members: Vec<_> = archive
+        .members()
+        .unwrap()
+        .iter()
+        .map(|member| member.meta.name.clone())
+        .collect();
     assert_eq!(members, [&b"same"[..], b"other", b"same", b"copy"]);
-    assert_eq!(
-        archive.read_member_at(0, None).unwrap().unwrap(),
-        b"another"
-    );
-    assert_eq!(
-        archive.read_member_at(2, None).unwrap().unwrap(),
-        b"payload"
-    );
+    assert_eq!(reading::read_at(&archive, 0).unwrap(), b"another");
+    assert_eq!(reading::read_at(&archive, 2).unwrap(), b"payload");
 }
 
 /// What `replace_by_ids` replaces: each replacement moved before the first of
@@ -397,18 +399,19 @@ fn replacing_members_in_one_pass_matches_one_at_a_time_in_every_family() {
                 .set_source_by_id(id, EntrySource::from_bytes(vec![b'0' + id as u8]))
                 .unwrap();
         }
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let members: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+        let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let members: Vec<_> = archive
+            .members()
+            .unwrap()
+            .iter()
+            .map(|member| member.meta.name.clone())
+            .collect();
         assert_eq!(
             members,
             [&b"a"[..], b"b", b"c", b"d", b"e", b"x"],
             "{format:?}"
         );
-        assert_eq!(
-            archive.read_member_at(0, None).unwrap().unwrap(),
-            b"8",
-            "{format:?}"
-        );
+        assert_eq!(reading::read_at(&archive, 0).unwrap(), b"8", "{format:?}");
     }
 }
 
@@ -463,10 +466,10 @@ fn replacing_members_is_refused_whole_and_cannot_retarget_a_file_copy() {
     // Replacing a member that no link resolves to leaves the copy alone.
     builder.replace_by_ids(&[(4, vec![2])]).unwrap();
     assert_eq!(builder.member_ids().collect::<Vec<_>>(), [0, 1, 4, 3]);
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    assert!(archive.rewrite_issues().is_empty());
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    assert!(archive.rewrite_preservation_issues().is_empty());
     for (index, data) in [(0, b"payload"), (2, b"another")] {
-        assert_eq!(archive.read_member_at(index, None).unwrap().unwrap(), data);
+        assert_eq!(reading::read_at(&archive, index).unwrap(), data);
     }
 }
 
@@ -504,7 +507,12 @@ fn removing_members_in_one_pass_is_refused_whole() {
     // The copy goes with the member it copies, and the rest keep their order.
     builder.remove_by_ids(&[3, 1, 0]).unwrap();
     assert_eq!(builder.member_ids().collect::<Vec<_>>(), [2, 4]);
-    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let names: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+    let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+    let names: Vec<_> = archive
+        .members()
+        .unwrap()
+        .iter()
+        .map(|member| member.meta.name.clone())
+        .collect();
     assert_eq!(names, [&b"other"[..], b"last"]);
 }

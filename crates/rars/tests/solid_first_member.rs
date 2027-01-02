@@ -1,6 +1,7 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReader, ArchiveVersion, Builder, ParsedFile};
+use crate::reading;
+use rars::{Archive, ArchiveVersion, Builder};
 
 const SOLID: u64 = 0x40;
 
@@ -15,11 +16,10 @@ fn text(seed: u32, len: usize) -> Vec<u8> {
 }
 
 fn solid_flags(bytes: Vec<u8>) -> Vec<(String, bool)> {
-    let archive = ArchiveReader::read_owned(bytes).unwrap();
-    let ParsedFile::Rar50Plus(indexed) = &archive else {
-        panic!("not a RAR 5 archive");
-    };
-    indexed
+    let archive = Archive::open(bytes).unwrap();
+    archive
+        .as_rar50()
+        .expect("a RAR 5 archive")
         .files()
         .map(|file| {
             (
@@ -59,9 +59,9 @@ fn a_solid_stream_starts_at_the_first_member_with_data() {
         assert!(flag("dir/later-empty.txt"), "level {level}");
         assert!(flag("dir/second.txt"), "level {level}");
 
-        let archive = ArchiveReader::read_owned(bytes).unwrap();
+        let archive = Archive::open(bytes).unwrap();
         for (name, seed) in [("dir/first.txt", 1), ("dir/second.txt", 2)] {
-            let data = archive.read_member(name.as_bytes(), None).unwrap().unwrap();
+            let data = reading::read(&archive, name.as_bytes()).unwrap().unwrap();
             assert_eq!(data, text(seed, 64 * 1024), "level {level} {name}");
         }
     }

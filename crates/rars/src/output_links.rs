@@ -98,52 +98,25 @@ pub fn is_legacy_symlink_member(meta: &crate::ArchiveMemberMeta) -> bool {
         })
 }
 
-/// Extracts a RAR 5 archive as [`crate::ParsedFile::extract_with_links`] does,
-/// except that outputs are `Send`: a member's output can be written and closed
-/// on a worker thread, and members after it opened before it is verified.
-///
-/// `settled(meta, verified)` follows every call to `open`, on the calling
-/// thread and in archive order: `true` once that member is written, verified
-/// and its output dropped, `false` when the open or the member failed, before
-/// the member error handler hears of it. An error from `settled` is the
-/// member's own. A link is reported once every member opened before it has
-/// settled, and before any member after it is opened. Only a member that has
-/// settled `true` is verified; when the call fails, those opened and not
-/// settled are not.
-pub fn extract_rar50_settled_with_links<F, L, S>(
-    archive: &crate::rar50::Archive,
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-    mut link: L,
-    mut settled: S,
-) -> Result<()>
-where
-    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
-    L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
-    S: FnMut(&crate::ExtractedEntryMeta, bool) -> Result<()>,
-{
-    let _cap = crate::parallel::ThreadCap::set(options.threads);
-    options.check_cancelled()?;
-    crate::member_batches::ReadFamily::settled(archive, options, &mut open, &mut link, &mut settled)
-}
-
-/// How a member [`extract_settled`] opened ended.
+/// How a member that was opened ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settled {
     /// Written, verified, and its writer dropped.
     Verified,
     /// Its open or the member failed; what it delivered isn't its own.
     Failed,
-    /// Failed under [`crate::ArchiveReadOptions::salvage`], and the member
+    /// Failed under [`crate::ReadOptions::salvage`], and the member
     /// error handler carried on past it: keep what it delivered.
     KeptBroken,
 }
 
 /// Chooses members by index in archive order.
-pub type Select<'a> = dyn Fn(usize, &crate::ArchiveMember) -> bool + 'a;
+pub(crate) type Select<'a> = dyn Fn(usize, &crate::ArchiveMember) -> bool + 'a;
 
-/// [`extract_rar50_settled_with_links`] for every family, so outputs need only the settle protocol; under salvage a member settles once the handler has answered.
-pub fn extract_settled<F, L, S>(
+/// Extracts with links, telling `settled` how each member opened ended, in archive order and before
+/// a link after it is made. An error from `settled` is the member's own. Under salvage a member
+/// settles once the handler has answered.
+pub(crate) fn extract_settled<F, L, S>(
     archive: &crate::ParsedFile,
     options: crate::ArchiveReadOptions<'_>,
     select: Option<&Select<'_>>,
@@ -176,12 +149,13 @@ where
     )
 }
 
-pub type OpenOutput<'a> =
+pub(crate) type OpenOutput<'a> =
     dyn FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>> + 'a;
-pub type MakeLink<'a> = dyn FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()> + 'a;
+pub(crate) type MakeLink<'a> =
+    dyn FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()> + 'a;
 
 /// [`extract_settled`]'s settling for a walk it doesn't drive, such as a volume set; members open one at a time, as writing in place needs.
-pub fn settle_in_order<F, L, S, R>(
+pub(crate) fn settle_in_order<F, L, S, R>(
     options: crate::ArchiveReadOptions<'_>,
     mut open: F,
     mut link: L,
@@ -352,7 +326,6 @@ fn extract_selected(
             &mut |_| unreachable!("the selector supplies every writer"),
             crate::extraction_links::Links::EmitChosen(link, &emitting),
             Some(&mut selector),
-            None,
         )
         .map(|_| ())
 }
@@ -829,6 +802,14 @@ fn prepare_link_destination(path: &Path, overwrite: OverwritePolicy) -> std::io:
         Err(error) => Err(error),
     }
 }
+
+#[cfg(all(test, feature = "write"))]
+#[path = "extract_settled_tests.rs"]
+mod extract_settled_tests;
+
+#[cfg(all(test, feature = "write"))]
+#[path = "extraction_links_tests.rs"]
+mod extraction_links_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

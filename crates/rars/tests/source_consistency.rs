@@ -1,9 +1,9 @@
 #![cfg(feature = "write")]
 
-use crate::{scratch, sinks};
+use crate::{reading, scratch, sinks};
 use sinks::SyncCapture;
 
-use rars::{rar50, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+use rars::{rar50, Archive, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 use std::io::Cursor;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -108,20 +108,14 @@ fn rar50_volume_set_reads_a_stored_member_through_one_open() {
         let volumes = write_rar50(changing_source(4096, 1, 4096), encrypted, true, 0).unwrap();
         assert!(volumes.len() > 3, "{} volumes", volumes.len());
         let password = encrypted.then_some(b"secret".as_slice());
-        let archives: Vec<_> = volumes
-            .into_iter()
-            .map(|bytes| rar50::Archive::parse_owned_with_password(bytes, password).unwrap())
-            .collect();
-        let options = match password {
-            Some(password) => rars::ArchiveReadOptions::with_password(password),
-            None => rars::ArchiveReadOptions::new(),
-        };
+        let archive = Archive::open_with_options(volumes, reading::password(password)).unwrap();
         let extracted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let into = extracted.clone();
-        rar50::extract_volumes_to(&archives, options, move |_| {
-            Ok(Box::new(SyncCapture(into.clone())))
-        })
-        .unwrap();
+        archive
+            .extract_to(reading::writers(move |_| {
+                Ok(Box::new(SyncCapture(into.clone())))
+            }))
+            .unwrap();
         assert_eq!(*extracted.lock().unwrap(), vec![b'A'; 4096]);
     }
 }
@@ -207,16 +201,11 @@ fn unchanged_rar50_sources_produce_identical_plain_archive_and_volume_bytes() {
 fn unchanged_encrypted_sources_pass_extraction_integrity_checks() {
     for volumes in [false, true] {
         let bytes = write_rar50(changing_source(4096, usize::MAX, 4096), true, volumes, 0).unwrap();
-        let archives: Vec<_> = bytes
-            .into_iter()
-            .map(|bytes| rar50::Archive::parse_owned(bytes).unwrap())
-            .collect();
-        rar50::extract_volumes_to(
-            &archives,
-            rars::ArchiveReadOptions::with_password(b"secret"),
-            |_| Ok(Box::new(std::io::sink())),
-        )
-        .unwrap();
+        Archive::open(bytes)
+            .unwrap()
+            .with(|options| options.password(&b"secret"[..]))
+            .extract_to(reading::writers(|_| Ok(Box::new(std::io::sink()))))
+            .unwrap();
     }
 }
 
@@ -568,16 +557,15 @@ fn interrupted_reads_are_retried_by_every_writer() {
         let source = halting_source(len, Arc::clone(&data), None);
         write_every_way(len, &source, &mut |case, result| {
             let volumes = result.unwrap_or_else(|error| panic!("{case}: {error}"));
-            let archives: Vec<_> = volumes
-                .into_iter()
-                .map(|bytes| rars::ArchiveReader::read_owned(bytes).unwrap())
-                .collect();
+            let archive = Archive::open(volumes).unwrap();
             let extracted = Arc::new(std::sync::Mutex::new(Vec::new()));
             let into = Arc::clone(&extracted);
-            rars::extract_volumes_to(&archives, Some(b"secret"), move |_| {
-                Ok(Box::new(SyncCapture(into.clone())))
-            })
-            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            archive
+                .with(|options| options.password(&b"secret"[..]))
+                .extract_to(reading::writers(move |_| {
+                    Ok(Box::new(SyncCapture(into.clone())))
+                }))
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
             assert!(*extracted.lock().unwrap() == *data, "{case}");
         });
     }

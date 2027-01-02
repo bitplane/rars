@@ -2,7 +2,6 @@
 
 use crate::{rar13, rar15_40, rar50, ArchiveMember, ParsedFile, Result};
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 /// A member header borrowed from its archive, including all format metadata.
 ///
@@ -35,11 +34,6 @@ impl<'a> ArchiveMemberRef<'a> {
             Self::Rar15To40(file) => file.is_directory(),
             Self::Rar50Plus(file) => file.is_directory(),
         }
-    }
-
-    /// Whether the member carries a RAR5 redirection record.
-    pub fn is_redirection(self) -> bool {
-        matches!(self, Self::Rar50Plus(file) if file.is_redirection())
     }
 
     /// Whether reading the member gives bytes: a file, or a RAR 5 redirection that stores data.
@@ -95,6 +89,11 @@ impl<'a> ArchiveMemberRef<'a> {
         encoding: Option<crate::filename::LegacyNameEncoding>,
     ) -> Result<Cow<'a, [u8]>> {
         crate::filename::decoded_name(self.name_bytes(), self.name_is_unicode(), encoding)
+    }
+
+    /// Whether the member carries a RAR5 redirection record.
+    pub fn is_redirection(self) -> bool {
+        matches!(self, Self::Rar50Plus(file) if file.is_redirection())
     }
 
     /// The stored CRC-32 of the unpacked data. `None` for RAR 1.3/1.4, whose
@@ -180,71 +179,6 @@ impl<'a> Iterator for ArchiveMemberRefs<'a> {
     }
 }
 
-/// An optional index borrowing immutable archive headers and name bytes.
-///
-/// Construction traverses headers once and allocates caller-owned index storage.
-/// Indexed metadata lookup does not allocate or traverse preceding members.
-/// Duplicate entries retain their archive-order indices. Name lookup selects the
-/// last entry, while payload lookup excludes directories and redirections.
-/// Payload decoding still uses the archive's extraction policies.
-#[derive(Debug)]
-pub struct ArchiveIndex<'a> {
-    members: Vec<ArchiveMemberRef<'a>>,
-    names: HashMap<&'a [u8], NameIndices>,
-}
-
-#[derive(Debug, Default)]
-struct NameIndices {
-    last: usize,
-    payload: Option<usize>,
-}
-
-impl<'a> ArchiveIndex<'a> {
-    pub(crate) fn new(archive: &'a ParsedFile) -> Self {
-        let members: Vec<_> = archive.member_refs().collect();
-        let mut names: HashMap<&[u8], NameIndices> = HashMap::new();
-        for (index, member) in members.iter().enumerate() {
-            let indices = names.entry(member.name_bytes()).or_default();
-            indices.last = index;
-            if !member.is_directory() && !member.is_redirection() {
-                indices.payload = Some(index);
-            }
-        }
-        Self { members, names }
-    }
-
-    /// Number of members, including directories and redirections.
-    pub fn len(&self) -> usize {
-        self.members.len()
-    }
-
-    /// Whether the archive contains no members.
-    pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
-    }
-
-    /// Borrows metadata for an archive-order index without copying it.
-    pub fn get(&self, index: usize) -> Option<ArchiveMemberRef<'a>> {
-        self.members.get(index).copied()
-    }
-
-    /// Archive-order index of the last entry with this exact stored name.
-    pub fn index_of(&self, name: &[u8]) -> Option<usize> {
-        self.names.get(name).map(|indices| indices.last)
-    }
-
-    /// Last payload index, matching [`ParsedFile::read_member`] selection.
-    /// A later directory or redirection with the same name does not hide a file.
-    pub fn payload_index_of(&self, name: &[u8]) -> Option<usize> {
-        self.names.get(name).and_then(|indices| indices.payload)
-    }
-
-    /// All borrowed member headers in archive order.
-    pub fn members(&self) -> &[ArchiveMemberRef<'a>] {
-        &self.members
-    }
-}
-
 /// Tells one opened archive from another.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ArchiveId(std::sync::Arc<()>);
@@ -292,7 +226,7 @@ impl Eq for Place {}
 
 #[cfg(all(test, feature = "write"))]
 mod tests {
-    use crate::{ArchiveReader, ArchiveVersion, Builder};
+    use crate::{Archive, ArchiveReader, ArchiveVersion, Builder};
 
     #[test]
     fn borrowed_members_preserve_metadata_and_archive_order_across_families() {
@@ -302,7 +236,7 @@ mod tests {
             builder
                 .add_bytes(b"dir/file".to_vec(), b"payload".to_vec(), None, None)
                 .unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
             let members: Vec<_> = archive.member_refs().collect();
             assert_eq!(members.len(), 2, "{version}");
             assert!(members[0].is_directory());
@@ -330,10 +264,9 @@ mod tests {
             let mut owned = archive.members();
             assert_eq!(owned.nth(1).unwrap().meta.name, b"dir/file");
             assert_eq!(owned.next(), None);
-            assert_eq!(
-                archive.read_member_at(1, None).unwrap().unwrap(),
-                b"payload"
-            );
+            let options = crate::ArchiveReadOptions::default();
+            let read = archive.read_member_at_with_options(1, options);
+            assert_eq!(read.unwrap().unwrap(), b"payload");
         }
     }
 
@@ -349,22 +282,19 @@ mod tests {
                     .unwrap();
             }
             builder.add_directory(b"same".to_vec(), None, None).unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            let index = archive.index();
-            assert_eq!(index.len(), 3, "{version}");
-            assert!(!index.is_empty());
-            assert_eq!(index.index_of(b"same"), Some(2));
-            assert_eq!(index.payload_index_of(b"same"), Some(1));
-            assert_eq!(index.index_of(b"missing"), None);
-            assert_eq!(index.payload_index_of(b"missing"), None);
-            assert_eq!(index.get(0).unwrap().to_owned().meta.unpacked_size, 5);
-            assert_eq!(index.get(1).unwrap().to_owned().meta.unpacked_size, 6);
-            assert!(index.get(2).unwrap().is_directory());
-            assert!(index.get(3).is_none());
-            assert_eq!(index.members().len(), 3);
+            let archive = Archive::open(builder.to_bytes().unwrap()).unwrap();
+            let members = archive.members().unwrap();
+            assert_eq!(members.len(), 3, "{version}");
+            let last = archive.get(b"same").unwrap().unwrap();
+            assert_eq!(last.index(), 2);
+            assert!(archive.get(b"missing").unwrap().is_none());
+            assert_eq!(members[0].meta.unpacked_size, 5);
+            assert_eq!(members[1].meta.unpacked_size, 6);
+            assert!(members[2].meta.is_directory);
+            let payloads = [&members[0], &members[1]];
             assert_eq!(
-                archive.read_member(b"same", None).unwrap().unwrap(),
-                b"second"
+                archive.read_many(payloads).unwrap(),
+                [&b"first"[..], b"second"]
             );
         }
     }

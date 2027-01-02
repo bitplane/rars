@@ -4,12 +4,13 @@
 //! asked for, and runs that start mid-member convert x86 addresses from their
 //! own offset.
 
+use crate::reading;
 use crate::scratch;
 
 use crate::family_writers::rar50::ArchiveExtras;
 use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
-    ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, FilterKind, FilterSpec, WriterResources,
+    Archive, ArchiveVersion, EntrySource, FeatureSet, FilterKind, FilterSpec, WriterResources,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -84,9 +85,9 @@ fn runs_of_a_large_member_choose_their_own_filters() {
         };
         let filtered = write(&data, FilterPolicy::Auto, &resources);
 
-        let archive = ArchiveReader::read(&filtered).unwrap();
-        archive.test(None).unwrap();
-        assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), data);
+        let archive = Archive::open(filtered.clone()).unwrap();
+        archive.test().unwrap();
+        assert_eq!(reading::read(&archive, b"code").unwrap().unwrap(), data);
         assert!(
             filtered.len() * 4 < plain.len() * 3,
             "filters took {} down only to {}",
@@ -110,9 +111,9 @@ fn an_explicit_filter_too_large_to_apply_whole_is_applied_run_by_run() {
         };
         let filtered = write(&data, FilterPolicy::Explicit(spec), &resources);
 
-        let archive = ArchiveReader::read(&filtered).unwrap();
-        archive.test(None).unwrap();
-        assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), data);
+        let archive = Archive::open(filtered.clone()).unwrap();
+        archive.test().unwrap();
+        assert_eq!(reading::read(&archive, b"code").unwrap().unwrap(), data);
         let covered = range.as_ref().map_or(MEMBER, |range| range.len());
         let saved = plain.len() - filtered.len();
         // Do the size math in 64 bits: plain.len() * covered is ~1.6e12 and
@@ -151,7 +152,7 @@ fn a_filtered_member_codes_alike_run_by_run_and_whole() {
         by_runs.len(),
         at_once.len()
     );
-    let archive = ArchiveReader::read(&by_runs).unwrap();
-    archive.test(None).unwrap();
-    assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), data);
+    let archive = Archive::open(by_runs.clone()).unwrap();
+    archive.test().unwrap();
+    assert_eq!(reading::read(&archive, b"code").unwrap().unwrap(), data);
 }

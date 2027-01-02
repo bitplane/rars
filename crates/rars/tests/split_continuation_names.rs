@@ -1,14 +1,14 @@
 #![cfg(feature = "write")]
 
 use crate::data;
+use crate::reading;
 use crate::sinks;
 use crate::vint;
 use data::noise;
 use sinks::{CollectLast, Outputs};
 use vint::{read_vint, vint};
 
-use rars::{ArchiveReader, ArchiveVersion, Builder, ExtractedEntryMeta, ParsedFile};
-use std::io::Write;
+use rars::{Archive, ArchiveVersion, Builder};
 use std::sync::Arc;
 
 const VERSIONS: [ArchiveVersion; 4] = [
@@ -29,18 +29,15 @@ fn build_set(version: ArchiveVersion, stored: bool, name: &[u8], data: &[u8]) ->
 }
 
 fn rename_continuation(volume: &mut Vec<u8>, name: &[u8]) {
-    match ArchiveReader::read(volume).unwrap() {
-        ParsedFile::Rar15To40(archive) => {
-            let file = archive.files().next().unwrap();
-            assert!(file.is_split_before());
-            rename_rar15_header(volume, file, name);
-        }
-        ParsedFile::Rar50Plus(archive) => {
-            let file = archive.files().next().unwrap();
-            assert!(file.is_split_before());
-            rename_rar5_header(volume, file.block.offset, name);
-        }
-        _ => unreachable!("only RAR 1.5 and later are under test"),
+    let archive = Archive::open(volume.to_vec()).unwrap();
+    if let Some(archive) = archive.as_rar15_40() {
+        let file = archive.files().next().unwrap();
+        assert!(file.is_split_before());
+        rename_rar15_header(volume, file, name);
+    } else {
+        let file = archive.as_rar50().unwrap().files().next().unwrap();
+        assert!(file.is_split_before());
+        rename_rar5_header(volume, file.block.offset, name);
     }
 }
 
@@ -110,36 +107,21 @@ fn rename_rar5_header(volume: &mut Vec<u8>, start: usize, name: &[u8]) {
 }
 
 fn extract(volumes: &[Vec<u8>]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let archives: Vec<ParsedFile> = volumes
-        .iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes.clone()))
-        .collect::<rars::Result<_>>()?;
     let outputs: Outputs = Arc::default();
     let sink = outputs.clone();
-    rars::extract_volumes_to(&archives, None, move |meta: &ExtractedEntryMeta| {
+    Archive::open(volumes)?.extract_to(reading::writers(move |meta| {
         sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
-        Ok(Box::new(CollectLast(sink.clone())) as Box<dyn Write>)
-    })?;
+        Ok(Box::new(CollectLast(sink.clone())))
+    }))?;
     let outputs = outputs.lock().unwrap().clone();
     Ok(outputs)
 }
 
-/// Each member's name and size as [`rars::volume_members`] lists the set,
-/// with the volumes given at once or one at a time.
 fn list(volumes: &[Vec<u8>]) -> rars::Result<Vec<(Vec<u8>, u64)>> {
-    let archives: Vec<ParsedFile> = volumes
-        .iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes.clone()))
-        .collect::<rars::Result<_>>()?;
-    let members = rars::volume_members(&archives)?;
-    let mut fold = rars::VolumeMembers::new();
-    for archive in &archives {
-        fold.push(archive)?;
-    }
-    assert_eq!(fold.finish()?, members);
+    let archive = Archive::open(volumes)?;
+    let members = archive.members()?.iter();
     Ok(members
-        .into_iter()
-        .map(|member| (member.meta.name, member.meta.unpacked_size))
+        .map(|member| (member.meta.name.clone(), member.meta.unpacked_size))
         .collect())
 }
 

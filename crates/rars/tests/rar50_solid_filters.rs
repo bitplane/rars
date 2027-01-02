@@ -3,13 +3,13 @@
 //! A solid archive chooses filters too: for each run of each member, with x86
 //! addresses converted from the member's own offset and not the stream's.
 
+use crate::reading;
 use crate::scratch;
 
 use crate::family_writers::rar50::ArchiveExtras;
 use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, Rar50Scratch,
-    WriterResources,
+    Archive, ArchiveVersion, EntrySource, FeatureSet, Rar50Scratch, ReadOptions, WriterResources,
 };
 
 const KIB: usize = 1024;
@@ -97,11 +97,11 @@ fn a_solid_archive_filters_each_member_from_its_own_offset() {
     let filtered = write(FilterPolicy::Auto, true, &resources);
     let plain = write(FilterPolicy::None, true, &resources);
 
-    let archive = ArchiveReader::read(&filtered).unwrap();
-    archive.test(None).unwrap();
+    let archive = Archive::open(filtered.clone()).unwrap();
+    archive.test().unwrap();
     for (name, data) in members() {
         assert_eq!(
-            archive.read_member(name.as_bytes(), None).unwrap().unwrap(),
+            reading::read(&archive, name.as_bytes()).unwrap().unwrap(),
             data,
             "{name}"
         );
@@ -133,11 +133,14 @@ fn a_solid_archive_reads_within_the_filter_memory_of_a_plain_one() {
     let resources = WriterResources::default().with_temp_dir(&root);
     let read = |archive: &[u8], limit| {
         let policy = Rar50Scratch::new(&*root, 16 * 1024 * 1024).with_filter_memory_limit(limit);
-        ArchiveReader::read(archive).unwrap().test_with_options(
-            ArchiveReadOptions::new()
-                .with_max_rar50_buffered_member_bytes(1024)
-                .with_rar50_scratch(&policy),
-        )
+        Archive::open(archive.to_vec())
+            .unwrap()
+            .with(|_| {
+                ReadOptions::new()
+                    .max_rar50_buffered_member_bytes(1024)
+                    .rar50_scratch(policy.clone())
+            })
+            .test()
     };
     for solid in [false, true] {
         let archive = write(FilterPolicy::Auto, solid, &resources);

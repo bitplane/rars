@@ -5,9 +5,10 @@
 //! several, runs of the same member share. The archive must not change.
 
 use crate::family_writers::rar50::ArchiveExtras;
+use crate::reading;
 use rars::rar50::{ArchiveEntry, FilterPolicy, WriterOptions};
 use rars::{
-    ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, FilterKind, FilterSpec, WriterResources,
+    Archive, ArchiveVersion, EntrySource, FeatureSet, FilterKind, FilterSpec, WriterResources,
 };
 
 const KIB: usize = 1024;
@@ -185,10 +186,10 @@ fn same_archive_shared_or_alone(
     let shared = write(members(), policy.clone(), solid, threads);
     assert!(alone == shared, "{policy:?}: sharing changed the archive");
 
-    let archive = ArchiveReader::read(&shared).unwrap();
-    archive.test(None).unwrap();
+    let archive = Archive::open(shared.clone()).unwrap();
+    archive.test().unwrap();
     for (name, data) in members() {
-        assert!(archive.read_member(name.as_bytes(), None).unwrap().unwrap() == data);
+        assert!(reading::read(&archive, name.as_bytes()).unwrap().unwrap() == data);
     }
     shared
 }

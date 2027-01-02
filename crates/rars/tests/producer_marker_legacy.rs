@@ -1,13 +1,15 @@
 #![cfg(feature = "write")]
 
-use crate::rewriting::Rewriting;
+use crate::rewriting::kept_settings;
 use crate::volume_size;
-use rars::rar15_40::{Archive, Block, NewSubHeader, NewSubKind};
-use rars::{ArchiveReader, ArchiveVersion, Builder};
+use rars::rar15_40::{self, Block, NewSubHeader, NewSubKind};
+#[cfg(feature = "encryption")]
+use rars::ReadOptions;
+use rars::{Archive, ArchiveVersion, Builder};
 
 const DATA: &[u8] = concat!("rars/", env!("CARGO_PKG_VERSION"), "\nmarker-schema=1\n").as_bytes();
 
-fn marker(archive: &Archive) {
+fn marker(archive: &rar15_40::Archive) {
     let index = usize::from(matches!(
         archive.blocks.first(),
         Some(Block::Comment(_))
@@ -25,7 +27,7 @@ fn marker(archive: &Archive) {
 
 /// Later volumes start with their split member, as RAR writes them, and carry
 /// the producer after it.
-fn volume_marker(archive: &Archive, index: usize) {
+fn volume_marker(archive: &rar15_40::Archive, index: usize) {
     if index == 0 {
         return marker(archive);
     }
@@ -41,7 +43,7 @@ fn volume_marker(archive: &Archive, index: usize) {
     check_marker(archive, at);
 }
 
-fn check_marker(archive: &Archive, at: usize) {
+fn check_marker(archive: &rar15_40::Archive, at: usize) {
     let Block::NewSub(sub) = &archive.blocks[at] else {
         unreachable!("checked by the caller");
     };
@@ -78,7 +80,7 @@ fn legacy_producer_preserves_members_comments_and_format_requirement() {
                     .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
                     .unwrap();
                 let bytes = builder.to_bytes().unwrap();
-                let archive = ArchiveReader::read_owned(bytes).unwrap();
+                let archive = Archive::open(bytes).unwrap();
                 marker(archive.as_rar15_40().unwrap());
                 let expected_unp_ver = match version {
                     ArchiveVersion::Rar15 => 15,
@@ -96,18 +98,15 @@ fn legacy_producer_preserves_members_comments_and_format_requirement() {
                         .unp_ver,
                     expected_unp_ver
                 );
-                assert_eq!(archive.members().count(), 1);
-                assert_eq!(archive.comment(None).unwrap(), comment);
-                archive.test(None).unwrap();
-                let mut rewrite = archive
-                    .kept_settings(None)
-                    .unwrap()
-                    .comment(comment.clone());
+                assert_eq!(archive.members().unwrap().len(), 1);
+                assert_eq!(archive.comment().unwrap(), comment);
+                archive.test().unwrap();
+                let mut rewrite = kept_settings(&archive).unwrap().comment(comment.clone());
                 rewrite
                     .add_bytes(b"new".to_vec(), b"new data".to_vec(), None, None)
                     .unwrap();
                 let rewritten = rewrite.to_bytes().unwrap();
-                let parsed = Archive::parse(&rewritten).unwrap();
+                let parsed = rar15_40::Archive::parse(&rewritten).unwrap();
                 marker(&parsed);
                 assert_eq!(parsed.archive_comment().unwrap(), comment);
                 if matches!(
@@ -151,7 +150,7 @@ fn each_legacy_volume_has_a_producer() {
             .unwrap();
             assert!(volumes.len() > 1);
             for (index, volume) in volumes.iter().enumerate() {
-                volume_marker(&Archive::parse(volume).unwrap(), index);
+                volume_marker(&rar15_40::Archive::parse(volume).unwrap(), index);
             }
         }
     }
@@ -178,11 +177,10 @@ fn encrypted_legacy_headers_leave_only_producer_payload_public() {
         assert!(!bytes
             .windows(b"private-name".len())
             .any(|part| part == b"private-name"));
-        let raw = Archive::parse_with_password(&bytes, Some(b"secret")).unwrap();
-        marker(&raw);
-        assert!(rars::ParsedFile::Rar15To40(raw)
-            .kept_settings(Some(b"secret"))
-            .is_ok());
+        let archive =
+            Archive::open_with_options(bytes, ReadOptions::new().password(b"secret")).unwrap();
+        marker(archive.as_rar15_40().unwrap());
+        assert!(kept_settings(&archive).is_ok());
         for (index, volume) in volume_size::sized_for_payload_probed(
             16,
             |size| probe.clone().volume_size(Some(size)).build_volumes(None),
@@ -193,7 +191,7 @@ fn encrypted_legacy_headers_leave_only_producer_payload_public() {
         .enumerate()
         {
             volume_marker(
-                &Archive::parse_with_password(volume, Some(b"secret")).unwrap(),
+                &rar15_40::Archive::parse_with_password(volume, Some(b"secret")).unwrap(),
                 index,
             );
         }
@@ -201,7 +199,7 @@ fn encrypted_legacy_headers_leave_only_producer_payload_public() {
 }
 
 fn mutate_payload(mut bytes: Vec<u8>, change: impl FnOnce(&mut [u8])) -> Vec<u8> {
-    let archive = Archive::parse(&bytes).unwrap();
+    let archive = rar15_40::Archive::parse(&bytes).unwrap();
     let file = &archive
         .new_subs()
         .find(|sub| sub.file.name == b"RARS")
@@ -237,22 +235,19 @@ fn legacy_rewrite_replaces_known_producer_and_refuses_ambiguous_records() {
                 }
             }
         });
-        let archive = ArchiveReader::read_owned(old).unwrap();
-        let mut rewrite = archive.kept_settings(None).unwrap();
+        let archive = Archive::open(old).unwrap();
+        let mut rewrite = kept_settings(&archive).unwrap();
         rewrite
             .add_bytes(b"new".to_vec(), b"new data".to_vec(), None, None)
             .unwrap();
-        marker(&Archive::parse(&rewrite.to_bytes().unwrap()).unwrap());
+        marker(&rar15_40::Archive::parse(&rewrite.to_bytes().unwrap()).unwrap());
         let unknown = mutate_payload(bytes.clone(), |data| {
             let end = data.len();
             data[end - 2] = b'2';
         });
-        assert!(ArchiveReader::read_owned(unknown)
-            .unwrap()
-            .kept_settings(None)
-            .is_err());
+        assert!(kept_settings(&Archive::open(unknown).unwrap()).is_err());
         let mut damaged = bytes.clone();
-        let offset = Archive::parse(&bytes)
+        let offset = rar15_40::Archive::parse(&bytes)
             .unwrap()
             .new_subs()
             .next()
@@ -261,35 +256,39 @@ fn legacy_rewrite_replaces_known_producer_and_refuses_ambiguous_records() {
             .packed_range
             .start;
         damaged[offset] ^= 1;
-        assert!(ArchiveReader::read_owned(damaged)
-            .unwrap()
-            .kept_settings(None)
-            .is_err());
-        for change in 0..8 {
-            let mut archive = Archive::parse(&bytes).unwrap();
+        assert!(kept_settings(&Archive::open(damaged).unwrap()).is_err());
+        let parsed = rar15_40::Archive::parse(&bytes).unwrap();
+        let producer = &parsed.new_subs().next().unwrap().file;
+        let start = producer.block.offset;
+        let head_size = usize::from(producer.block.head_size);
+        let end = producer.packed_range.end;
+        let file_end = parsed.files().next().unwrap().packed_range.end;
+        for change in 0..7 {
+            let mut bytes = bytes.clone();
+            let mut header = bytes[start..start + head_size].to_vec();
             match change {
-                0 => archive.blocks.insert(0, archive.blocks[0].clone()),
-                1 => archive.blocks.swap(0, 1),
+                0 => {
+                    bytes.splice(start..start, bytes[start..end].to_vec());
+                }
+                1 => bytes[start..file_end].rotate_left(end - start),
                 _ => {
-                    let Block::NewSub(sub) = &mut archive.blocks[0] else {
-                        unreachable!()
-                    };
                     match change {
-                        2 => sub.file.block.head_size += 1,
-                        3 => sub.file.unp_size = 129,
-                        4 => sub.file.block.flags |= 8,
-                        5 => sub.file.file_crc ^= 1,
-                        6 => sub.kind = NewSubKind::ArchiveComment,
-                        _ => sub.file.unp_ver = 26,
+                        2 => {
+                            header.push(0);
+                            header[5] += 1;
+                        }
+                        3 => header[11..15].copy_from_slice(&129u32.to_le_bytes()),
+                        4 => header[3] |= 8,
+                        5 => header[16] ^= 1,
+                        _ => header[24] = 26,
                     }
+                    let crc = rars::crc32::crc32(&header[2..]) as u16;
+                    header[..2].copy_from_slice(&crc.to_le_bytes());
+                    bytes.splice(start..start + head_size, header);
                 }
             }
-            assert!(
-                rars::ParsedFile::Rar15To40(archive)
-                    .kept_settings(None)
-                    .is_err(),
-                "mutation {change}"
-            );
+            let archive = Archive::open(bytes).unwrap();
+            assert!(kept_settings(&archive).is_err(), "mutation {change}");
         }
     }
 }

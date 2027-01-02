@@ -297,7 +297,7 @@ pub enum Error {
     /// returns this: a solid member decodes on from what the failed one left.
     BrokenSolidChain,
     /// A RAR 2.9-4.x member defines a filter program other than the six
-    /// standard ones, and `ArchiveReadOptions::allow_rar3_vm_programs` is off.
+    /// standard ones, and `ReadOptions::rar3_vm_programs` is off.
     Rar3VmProgramRefused,
     /// Something about an archive of this family that rars doesn't read or write.
     UnsupportedFeature {
@@ -343,20 +343,20 @@ pub enum Error {
     ChecksumMismatch(ChecksumDetail),
     /// A member's stream ended before its declared size, and the bytes it
     /// did produce match its checksum. Reported only under
-    /// `ArchiveReadOptions::strict_member_sizes`; otherwise such a member passes.
+    /// `ReadOptions::strict_member_sizes`; otherwise such a member passes.
     MemberEndedEarly {
         declared: u64,
         decoded: u64,
     },
     /// A member's stream decodes to more than its declared size. Reported
-    /// only under `ArchiveReadOptions::salvage`, after the member's declared
+    /// only under `ReadOptions::salvage`, after the member's declared
     /// bytes were delivered; otherwise the member fails as invalid data, or
     /// in RAR 1.3 to 2.0, which have no end-of-file marker, its checksum.
     MemberRanPastDeclaredSize {
         declared: u64,
     },
     /// The archive's file ends `present` bytes into a member's `packed`
-    /// bytes of data. Reported only under `ArchiveReadOptions::salvage`,
+    /// bytes of data. Reported only under `ReadOptions::salvage`,
     /// after what decoded from those bytes was delivered; otherwise parsing
     /// ends before the member.
     MemberCutShort {
@@ -366,7 +366,7 @@ pub enum Error {
     /// A solid member that follows header damage a salvaging parse resynced
     /// past: members of its solid stream before it were lost, so it decodes
     /// without the history it refers to. Reported only under
-    /// `ArchiveReadOptions::salvage`, after what decoded was delivered, and
+    /// `ReadOptions::salvage`, after what decoded was delivered, and
     /// whether or not that passed its checksum: those bytes are never taken
     /// as verified.
     SolidHistoryLost,
@@ -590,7 +590,7 @@ impl Error {
     /// included, or a password not known to open anything in the archive. A
     /// name or symbolic link the file system refuses isn't: it is an I/O
     /// error, but the next member may do. A
-    /// [member error handler](crate::ArchiveReadOptions::with_member_error_handler)
+    /// [member error handler](crate::ReadOptions::on_member_error)
     /// can abort on it.
     pub fn ends_extraction(&self) -> bool {
         match self.kind() {

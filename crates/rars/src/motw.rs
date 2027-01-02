@@ -25,8 +25,7 @@
 use std::path::Path;
 
 /// What of the source archive's Mark of the Web is stamped on extracted
-/// files, by [`crate::ParsedFile::extract_to_dir`] and
-/// [`crate::extract_volumes_to_dir`].
+/// files, as [`crate::ExtractOptions::mark_of_the_web`] chooses.
 ///
 /// The stream's security zone is what makes Windows treat a file as coming
 /// from the internet; the download URLs stored beside it say where it came

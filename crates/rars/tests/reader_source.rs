@@ -1,10 +1,9 @@
 #![cfg(feature = "write")]
 
-#[cfg(unix)]
-use crate::rewriting::Rewriting;
+use crate::reading;
 use crate::scratch;
 use crate::sinks;
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
+use rars::{Archive, ArchiveVersion, Builder, Input, ReadOptions};
 use sinks::SyncCapture;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{
@@ -93,32 +92,30 @@ fn seekable_sources_cover_families_encryption_sfx_and_parallel_extraction() {
             }
             let mut bytes = vec![0; 31];
             bytes.extend(builder.to_bytes().unwrap());
-            let mut options = ArchiveReadOptions::new();
-            options.password = password;
-            let parsed = ArchiveReader::read_with_options(&bytes, options).unwrap();
+            let options = reading::password(password);
+            let parsed = Archive::open_with_options(bytes.clone(), options.clone()).unwrap();
             let source = tracked(bytes);
             let dropped = source.dropped.clone();
-            let archive = ArchiveReader::read_reader_with_options(source, options).unwrap();
+            let archive = Archive::open_with_options(Input::reader(source), options).unwrap();
             // Both parsers bound the walk by where the archive ends, so they
             // agree on what a rewrite would lose.
             assert_eq!(
-                archive.rewrite_issues(),
-                parsed.rewrite_issues(),
+                archive.rewrite_preservation_issues(),
+                parsed.rewrite_preservation_issues(),
                 "{version:?} stored={stored} encrypted={encrypted}"
             );
             let clone = archive.clone();
             drop(archive);
             assert!(!dropped.load(Ordering::Relaxed));
-            for parallel in [false, true] {
+            for threads in [1, 4] {
                 let output = Arc::new(Mutex::new(Vec::new()));
                 let open = |_: &rars::ExtractedEntryMeta| {
                     Ok(Box::new(SyncCapture(output.clone())) as Box<dyn Write>)
                 };
-                if parallel {
-                    clone.extract_to_parallel_buffered(password, open).unwrap();
-                } else {
-                    clone.extract_to(password, open).unwrap();
-                }
+                clone
+                    .with(|options| options.threads(threads))
+                    .extract_to(reading::writers(open))
+                    .unwrap();
                 assert_eq!(*output.lock().unwrap(), expected);
             }
             drop(clone);
@@ -153,31 +150,33 @@ fn unencrypted_rar5_behind_a_prefix_reads_as_the_byte_parser_does() {
                 let mut bytes = vec![0; prefix];
                 bytes.extend(builder.to_bytes().unwrap());
                 let case = format!("{version:?} stored={stored} prefix={prefix}");
-                let expected = ArchiveReader::read(&bytes).unwrap();
-                let archive = ArchiveReader::read_reader(tracked(bytes.clone()))
+                let expected = Archive::open(bytes.clone()).unwrap();
+                let archive = Archive::open(Input::reader(tracked(bytes.clone())))
                     .unwrap_or_else(|error| panic!("{case}: {error:?}"));
 
                 assert_eq!(archive.sfx_offset(), prefix, "{case}");
                 assert_eq!(
-                    archive.members().collect::<Vec<_>>(),
-                    expected.members().collect::<Vec<_>>(),
+                    archive.members().unwrap(),
+                    expected.members().unwrap(),
                     "{case}"
                 );
                 assert_eq!(
-                    archive.comment(None).unwrap().as_deref(),
+                    archive.comment().unwrap().as_deref(),
                     Some(b"archive comment".as_slice()),
                     "{case}"
                 );
-                archive.test(None).unwrap();
+                archive.test().unwrap();
                 assert_eq!(
-                    archive.read_member(b"2", None).unwrap().unwrap(),
+                    reading::read(&archive, b"2").unwrap().unwrap(),
                     vec![2; 2050],
                     "{case}"
                 );
-                let extracted = |archive: &rars::ParsedFile| {
+                let extracted = |archive: &rars::Archive<'static>| {
                     let output = Arc::new(Mutex::new(Vec::new()));
                     archive
-                        .extract_to(None, |_| Ok(Box::new(SyncCapture(output.clone()))))
+                        .extract_to(reading::writers(|_| {
+                            Ok(Box::new(SyncCapture(output.clone())))
+                        }))
                         .unwrap();
                     let output = output.lock().unwrap().clone();
                     output
@@ -186,8 +185,10 @@ fn unencrypted_rar5_behind_a_prefix_reads_as_the_byte_parser_does() {
                 if cfg!(feature = "recovery") {
                     // The record protects the archive past the prefix, and an
                     // intact one repairs to the same bytes.
-                    assert_eq!(archive.repair_recovery().unwrap(), bytes, "{case}");
-                    assert_eq!(expected.repair_recovery().unwrap(), bytes, "{case}");
+                    let source = Input::reader(tracked(bytes.clone()));
+                    assert_eq!(rars::repair(source).unwrap().data, bytes, "{case}");
+                    let repaired = rars::repair(bytes.clone()).unwrap();
+                    assert_eq!(repaired.data, bytes, "{case}");
                 }
             }
         }
@@ -209,7 +210,7 @@ fn parsing_skips_large_payloads_and_keeps_the_source_for_later_reads() {
         let source = tracked(builder.to_bytes().unwrap());
         let reads = source.reads.clone();
         let fail = source.fail.clone();
-        let archive = ArchiveReader::read_reader(source).unwrap();
+        let archive = Archive::open(Input::reader(source)).unwrap();
         assert!(reads.load(Ordering::Relaxed) < data.len());
         if version != ArchiveVersion::Rar14 {
             assert!(
@@ -217,10 +218,10 @@ fn parsing_skips_large_payloads_and_keeps_the_source_for_later_reads() {
                 "standard strong-signature parsing reads headers, not the payload scan"
             );
         }
-        assert_eq!(archive.read_member(b"file", None).unwrap().unwrap(), data);
+        assert_eq!(reading::read(&archive, b"file").unwrap().unwrap(), data);
         fail.store(true, Ordering::Relaxed);
         let error = archive
-            .extract_to(None, |_| Ok(Box::new(io::sink())))
+            .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
             .unwrap_err();
         assert_eq!(error.kind(), rars::ErrorKind::Io);
     }
@@ -233,9 +234,9 @@ fn caller_sources_observe_parse_limits_and_precancellation() {
         .add_bytes(b"file".to_vec(), vec![42; 128], None, None)
         .unwrap();
     let bytes = builder.to_bytes().unwrap();
-    let error = ArchiveReader::read_reader_with_options(
-        Cursor::new(bytes.clone()),
-        ArchiveReadOptions::new().with_max_header_count(0),
+    let error = Archive::open_with_options(
+        Input::reader(Cursor::new(bytes.clone())),
+        ReadOptions::new().max_header_count(0),
     )
     .unwrap_err();
     assert_eq!(error.kind(), rars::ErrorKind::ResourceLimit);
@@ -243,9 +244,9 @@ fn caller_sources_observe_parse_limits_and_precancellation() {
     let reads = source.reads.clone();
     let token = rars::ReadCancellation::new();
     token.cancel();
-    let error = ArchiveReader::read_reader_with_options(
-        source,
-        ArchiveReadOptions::new().with_cancellation(&token),
+    let error = Archive::open_with_options(
+        Input::reader(source),
+        ReadOptions::new().cancellation(&token),
     )
     .unwrap_err();
     assert_eq!(error.kind(), rars::ErrorKind::Cancelled);
@@ -273,15 +274,17 @@ fn split_members_can_read_from_multiple_caller_owned_sources() {
                 // An SFX stub sits in front of the first volume only.
                 let mut bytes = vec![0; if index == 0 { 31 } else { 0 }];
                 bytes.extend(volume);
-                ArchiveReader::read_reader(tracked(bytes)).unwrap()
+                Input::reader(tracked(bytes))
             })
             .collect();
         assert!(volumes.len() > 1);
         let output = Arc::new(Mutex::new(Vec::new()));
-        rars::extract_volumes_to(&volumes, None, |_| {
-            Ok(Box::new(SyncCapture(output.clone())))
-        })
-        .unwrap();
+        Archive::open(volumes)
+            .unwrap()
+            .extract_to(reading::writers(|_| {
+                Ok(Box::new(SyncCapture(output.clone())))
+            }))
+            .unwrap();
         assert_eq!(*output.lock().unwrap(), data);
     }
 }
@@ -296,10 +299,10 @@ fn owned_file_handle_remains_usable_after_its_path_is_removed() {
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
     std::fs::write(&path, builder.to_bytes().unwrap()).unwrap();
-    let archive = ArchiveReader::read_reader(std::fs::File::open(&path).unwrap()).unwrap();
+    let archive = Archive::open(Input::reader(std::fs::File::open(&path).unwrap())).unwrap();
     std::fs::remove_file(path).unwrap();
     assert_eq!(
-        archive.read_member(b"file", None).unwrap().unwrap(),
+        reading::read(&archive, b"file").unwrap().unwrap(),
         b"payload"
     );
 }

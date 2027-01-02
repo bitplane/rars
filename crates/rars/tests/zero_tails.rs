@@ -1,12 +1,11 @@
 #![cfg(feature = "write")]
 
 use crate::data::lcg;
+#[cfg(feature = "encryption")]
+use crate::reading;
 use crate::scratch;
 
-use rars::{
-    Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile,
-    TruncatedBlock,
-};
+use rars::{Archive, ArchiveVersion, Builder, Error, Input, ReadOptions, TruncatedBlock};
 use std::io::Cursor;
 use std::path::Path;
 
@@ -41,17 +40,17 @@ fn with_tail(archive: &[u8], tail: &[u8]) -> Vec<u8> {
     [archive, tail].concat()
 }
 
-fn read_every_way(
+fn read_every_way<'a>(
     bytes: &[u8],
     dir: &Path,
-    options: ArchiveReadOptions<'_>,
-) -> [rars::Result<ParsedFile>; 3] {
+    options: ReadOptions<'a>,
+) -> [rars::Result<Archive<'a>>; 3] {
     let path = dir.join("tail.rar");
     std::fs::write(&path, bytes).unwrap();
     [
-        ArchiveReader::read_with_options(bytes, options),
-        ArchiveReader::read_path_with_options(&path, options),
-        ArchiveReader::read_reader_with_options(Cursor::new(bytes.to_vec()), options),
+        Archive::open_with_options(bytes.to_vec(), options.clone()),
+        Archive::open_with_options(&path, options.clone()),
+        Archive::open_with_options(Input::reader(Cursor::new(bytes.to_vec())), options),
     ]
 }
 
@@ -69,12 +68,12 @@ fn zeros_after_the_last_member_end_an_archive_with_no_end_block() {
         let archive = without_end_block(version);
         for len in [1, 6, 7, 20, 21, 92, 16_384, 200_000] {
             let bytes = with_tail(&archive, &vec![0; len]);
-            for read in read_every_way(&bytes, &dir, ArchiveReadOptions::new()) {
+            for read in read_every_way(&bytes, &dir, ReadOptions::new()) {
                 let case = format!("{version:?}, {len} zeros");
                 let read = read.expect(&case);
-                assert_eq!(read.truncation(), None, "{case}");
-                assert_eq!(read.members().count(), 2, "{case}");
-                read.test(None).expect(&case);
+                assert_eq!(read.truncation().unwrap(), None, "{case}");
+                assert_eq!(read.members().unwrap().len(), 2, "{case}");
+                read.test().expect(&case);
             }
         }
     }
@@ -94,12 +93,12 @@ fn zeros_after_encrypted_headers_end_an_archive_with_no_end_block() {
     archive.truncate(archive.len() - 24);
     for len in [1, 7, 24, 92] {
         let bytes = with_tail(&archive, &vec![0; len]);
-        let options = ArchiveReadOptions::with_optional_password(password);
+        let options = reading::password(password);
         for read in read_every_way(&bytes, &dir, options) {
             let read = read.unwrap();
-            assert_eq!(read.truncation(), None, "{len}");
-            assert_eq!(read.members().count(), 2, "{len}");
-            read.test(password).unwrap();
+            assert_eq!(read.truncation().unwrap(), None, "{len}");
+            assert_eq!(read.members().unwrap().len(), 2, "{len}");
+            read.test().unwrap();
         }
     }
 }
@@ -120,11 +119,11 @@ fn a_tail_with_any_other_byte_is_no_end() {
         ] {
             let tail = [&vec![0; before][..], &[1], &vec![0; after]].concat();
             let bytes = with_tail(&archive, &tail);
-            for read in read_every_way(&bytes, &dir, ArchiveReadOptions::new()) {
+            for read in read_every_way(&bytes, &dir, ReadOptions::new()) {
                 let case = format!("{version:?}, 1 after {before} zeros and before {after}");
                 if tail.len() < 7 {
                     let read = read.expect(&case);
-                    let cut = read.truncation().expect(&case);
+                    let (_, cut) = read.truncation().unwrap().expect(&case);
                     assert_eq!(cut.block, TruncatedBlock::Unknown, "{case}");
                     assert_eq!(cut.offset, archive.len() as u64, "{case}");
                 } else {
@@ -146,11 +145,11 @@ fn zeros_with_no_member_before_them_are_no_end() {
         };
         let size = u16::from_le_bytes([archive[size_at], archive[size_at + 1]]);
         let empty = &archive[..start + usize::from(size)];
-        for read in read_every_way(empty, &dir, ArchiveReadOptions::new()) {
-            assert_eq!(read.unwrap().truncation(), None, "{version:?}");
+        for read in read_every_way(empty, &dir, ReadOptions::new()) {
+            assert_eq!(read.unwrap().truncation().unwrap(), None, "{version:?}");
         }
         let bytes = with_tail(empty, &[0; 92]);
-        for read in read_every_way(&bytes, &dir, ArchiveReadOptions::new()) {
+        for read in read_every_way(&bytes, &dir, ReadOptions::new()) {
             assert_eq!(read.unwrap_err(), malformed(version), "{version:?}");
         }
     }
@@ -164,12 +163,17 @@ fn salvage_reports_zeros_after_the_last_member_as_damage() {
         for len in [1, 6, 7, 92] {
             let case = format!("{version:?}, {len} zeros");
             let bytes = with_tail(&archive, &vec![0; len]);
-            let options = ArchiveReadOptions::new().with_salvage(true);
+            let options = ReadOptions::new().salvage(true);
             for read in read_every_way(&bytes, &dir, options) {
                 let read = read.expect(&case);
-                assert_eq!(read.truncation(), None, "{case}");
-                assert_eq!(read.members().count(), 2, "{case}");
-                let damage: Vec<_> = read.header_damage().iter().map(|at| at.offset).collect();
+                assert_eq!(read.truncation().unwrap(), None, "{case}");
+                assert_eq!(read.members().unwrap().len(), 2, "{case}");
+                let damage: Vec<_> = read
+                    .header_damage()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, at)| at.offset)
+                    .collect();
                 // No block that a RAR 1.3 archive could have is missing.
                 let expected = (version != ArchiveVersion::Rar13).then_some(archive.len() as u64);
                 assert_eq!(damage, Vec::from_iter(expected), "{case}");
@@ -182,19 +186,25 @@ fn salvage_reports_zeros_after_the_last_member_as_damage() {
 fn salvage_finds_the_members_a_damaged_size_hid_by_reaching_into_the_zeros() {
     let builder = Builder::new(ArchiveVersion::Rar20).store(true);
     let archive = add_members(builder, &[300, 400, 500]).to_bytes().unwrap();
-    let ParsedFile::Rar15To40(parsed) = ArchiveReader::read(&archive).unwrap() else {
-        panic!("RAR 2.0 archive");
-    };
+    let parsed = rars::rar15_40::Archive::parse(&archive).unwrap();
     let first = parsed.files().next().unwrap();
     let (header, data) = (first.block.offset, first.packed_range.start);
     for left in [1, 6, 7, 5000] {
         let mut bytes = with_tail(&archive, &[0; 10_000]);
         let pack_size = (bytes.len() - left - data) as u32;
         bytes[header + 7..header + 11].copy_from_slice(&pack_size.to_le_bytes());
-        let options = ArchiveReadOptions::new().with_salvage(true);
-        let read = ArchiveReader::read_with_options(&bytes, options).unwrap();
-        let names: Vec<_> = read.members().map(|member| member.meta.name).collect();
-        assert!(names.ends_with(&[b"m1".to_vec(), b"m2".to_vec()]), "{left}");
+        let options = ReadOptions::new().salvage(true);
+        let read = Archive::open_with_options(bytes.clone(), options).unwrap();
+        let names: Vec<_> = read
+            .members()
+            .unwrap()
+            .iter()
+            .map(|member| &member.meta.name)
+            .collect();
+        assert!(
+            names.ends_with(&[&b"m1".to_vec(), &b"m2".to_vec()]),
+            "{left}"
+        );
     }
 }
 

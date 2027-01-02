@@ -3,11 +3,12 @@
 //! beside it only when asked for, the hash rar's `-htb` writes.
 
 use crate::data;
+use crate::reading;
 use crate::scratch;
 use data::xorshift;
 
-use rars::rar50::{Archive, Block};
-use rars::{ArchiveReader, ArchiveVersion, Builder, Error};
+use rars::rar50::{self, Block};
+use rars::{Archive, ArchiveVersion, Builder, Error};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -103,21 +104,14 @@ impl Write for Capture {
 }
 
 fn extract(volumes: &[Vec<u8>], password: Option<&[u8]>) -> rars::Result<Members> {
-    let archives = volumes
-        .iter()
-        .map(|volume| ArchiveReader::read_owned(volume.clone()))
-        .collect::<rars::Result<Vec<_>>>()?;
+    let archive = Archive::open_with_options(volumes, reading::password(password))?;
     let output = Arc::new(Mutex::new(Vec::new()));
     let capture = Capture(output.clone());
     let open = |meta: &rars::ExtractedEntryMeta| -> rars::Result<Box<dyn Write>> {
         output.lock().unwrap().push((meta.name.clone(), Vec::new()));
         Ok(Box::new(capture.clone()))
     };
-    if archives.len() == 1 {
-        archives[0].extract_to(password, open)?;
-    } else {
-        rars::extract_volumes_to(&archives, password, open)?;
-    }
+    archive.extract_to(reading::writers(open))?;
     let extracted = output.lock().unwrap().clone();
     Ok(extracted)
 }
@@ -133,7 +127,7 @@ fn expected() -> Members {
 fn assert_checksums(volumes: &[Vec<u8>], case: Case) {
     let mut files = 0;
     for volume in volumes {
-        let archive = Archive::parse_with_password(volume, password(case)).unwrap();
+        let archive = rar50::Archive::parse_with_password(volume, password(case)).unwrap();
         for block in &archive.blocks {
             let Block::File(file) = block else { continue };
             files += 1;
@@ -163,7 +157,7 @@ fn a_default_member_has_no_hash_record_and_the_plain_crc32() {
     builder
         .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
         .unwrap();
-    let archive = Archive::parse(&builder.to_bytes().unwrap()).unwrap();
+    let archive = rar50::Archive::parse(&builder.to_bytes().unwrap()).unwrap();
     let file = archive.files().next().unwrap();
     assert_eq!(file.hash, None);
     assert_eq!(file.data_crc32, Some(rars::crc32::crc32(b"hello\n")));
@@ -192,7 +186,7 @@ fn blake2sp_is_refused_below_rar5() {
 fn corrupt(volumes: &mut [Vec<u8>], case: Case) {
     let mut largest = (0, 0..0);
     for (index, volume) in volumes.iter().enumerate() {
-        let archive = Archive::parse_with_password(volume, password(case)).unwrap();
+        let archive = rar50::Archive::parse_with_password(volume, password(case)).unwrap();
         for file in archive.files() {
             let range = file.block.data_range.clone();
             if range.len() > largest.1.len() {

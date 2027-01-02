@@ -6,10 +6,10 @@ use std::fmt;
 ///
 /// Every member listed before the cut is whole and can be tested and
 /// extracted. A cut through a file header or member data is an error instead,
-/// unless the archive was read with a member error handler (see
-/// [`crate::ArchiveReadOptions::with_member_error_handler`]); then it ends the
+/// unless the archive was opened with a member error handler (see
+/// [`crate::ReadOptions::on_member_error`]); then it ends the
 /// archive here as [`TruncatedBlock::Member`]. Under
-/// [`crate::ArchiveReadOptions::with_salvage`] that member is listed too, with
+/// [`crate::ReadOptions::salvage`] that member is listed too, with
 /// the part of its data the file holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

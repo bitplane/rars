@@ -120,7 +120,7 @@ impl Shared {
                 placing: None,
                 already_there: None,
             }
-            .extract_to_dir(dir, &self.extract_options())
+            .extract_to_dir(dir, self.read_options(), &self.extract_options())
             .map(|extracted| extracted.paths.into_iter().next())
         };
         if let Some((name, stored)) = stored {

@@ -2509,7 +2509,7 @@ mod tests {
         builder
             .set_legacy_extended_times(b"file", Some(vec![0x00, 0x90, 0x01]))
             .unwrap();
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
         assert!(archive
             .members()
             .next()
@@ -2720,7 +2720,7 @@ mod tests {
 
     #[test]
     fn renaming_a_member_to_its_existing_name_preserves_its_identity() {
-        use crate::{ArchiveReader, ArchiveVersion, Builder};
+        use crate::{ArchiveVersion, Builder};
 
         let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
         builder
@@ -2728,9 +2728,11 @@ mod tests {
             .unwrap();
         let id = builder.entry_id(b"file").unwrap();
         builder.rename_by_id(id, b"file".to_vec()).unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
         assert_eq!(
-            archive.read_member(b"file", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"file").unwrap().unwrap())
+                .unwrap(),
             b"payload"
         );
     }
@@ -2777,7 +2779,7 @@ mod tests {
     #[test]
     #[cfg(feature = "encryption")]
     fn rar13_entry_encryption_override_can_clear_the_builder_password() {
-        use crate::{ArchiveReader, ArchiveVersion, Builder};
+        use crate::{ArchiveVersion, Builder};
 
         for store in [false, true] {
             let mut builder = Builder::new(ArchiveVersion::Rar13)
@@ -2787,9 +2789,11 @@ mod tests {
                 .add_bytes(b"plain".to_vec(), b"payload".to_vec(), None, None)
                 .unwrap();
             builder.set_entry_encryption(b"plain", None, None).unwrap();
-            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
             assert_eq!(
-                archive.read_member(b"plain", None).unwrap().unwrap(),
+                archive
+                    .read(archive.get(b"plain").unwrap().unwrap())
+                    .unwrap(),
                 b"payload"
             );
         }
@@ -2797,7 +2801,7 @@ mod tests {
 
     #[test]
     fn legacy_builder_combines_inline_and_source_members() {
-        use crate::{ArchiveReader, ArchiveVersion, Builder, EntrySource};
+        use crate::{ArchiveVersion, Builder, EntrySource};
 
         let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
         builder
@@ -2811,13 +2815,17 @@ mod tests {
                 None,
             )
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
         assert_eq!(
-            archive.read_member(b"bytes", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"bytes").unwrap().unwrap())
+                .unwrap(),
             b"in memory"
         );
         assert_eq!(
-            archive.read_member(b"source", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"source").unwrap().unwrap())
+                .unwrap(),
             b"from source"
         );
     }
@@ -2843,7 +2851,7 @@ mod tests {
 
     #[test]
     fn replacing_source_keeps_metadata_and_refuses_entry_kind_changes() {
-        use crate::{ArchiveReader, ArchiveVersion, Builder, EntrySource, ErrorKind};
+        use crate::{ArchiveVersion, Builder, EntrySource, ErrorKind};
         let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
         builder
             .add_bytes(
@@ -2879,17 +2887,21 @@ mod tests {
         builder
             .set_source(b"file", EntrySource::from_bytes(b"replacement".as_slice()))
             .unwrap();
-        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        let members: Vec<_> = archive.members().collect();
+        let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let members: Vec<_> = archive.members().unwrap().iter().collect();
         assert_eq!(members[0].meta.name, b"file");
         assert_eq!(members[0].meta.file_time, Some(123));
         assert_eq!(members[0].meta.file_attr & 0o7777, 0o640);
         assert_eq!(
-            archive.member_comment_at(0, None).unwrap(),
+            archive
+                .member_comment(&archive.members().unwrap()[0])
+                .unwrap(),
             Some(b"comment".to_vec())
         );
         assert_eq!(
-            archive.read_member(b"file", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"file").unwrap().unwrap())
+                .unwrap(),
             b"replacement"
         );
         assert!(members[1].meta.is_directory);
@@ -2919,7 +2931,8 @@ mod tests {
         builder
             .add_bytes(b"last".to_vec(), b"payload".repeat(100), None, None)
             .unwrap();
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
+        let members = archive.members().unwrap();
         assert!(archive.rewrite_preservation_issues().is_empty());
         let files: Vec<_> = archive.as_rar15_40().unwrap().files().collect();
         assert!(files[1].is_directory());
@@ -2927,18 +2940,15 @@ mod tests {
         assert_eq!(files[1].pack_size, 0);
         assert_eq!(files[1].ext_time, [0, 0xb0, 1, 2, 3]);
         assert_eq!(
-            archive.member_comment_at(1, None).unwrap(),
+            archive.member_comment(&members[1]).unwrap(),
             Some(b"comment".to_vec())
         );
         assert!(files[2].is_stored());
         assert_eq!(
-            archive.legacy_symlink_target_at(2, None).unwrap(),
+            archive.read_link(&members[2]).unwrap(),
             Some(b"file".to_vec())
         );
-        assert_eq!(
-            archive.read_member(b"last", None).unwrap().unwrap(),
-            b"payload".repeat(100)
-        );
+        assert_eq!(archive.read(&members[3]).unwrap(), b"payload".repeat(100));
         assert!(builder.volume_size(Some(128)).build_volumes(None).is_err());
     }
 
@@ -2967,7 +2977,7 @@ mod tests {
             builder
                 .add_bytes(b"second/b".to_vec(), text.clone(), None, None)
                 .unwrap();
-            let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
             let flags: Vec<_> = archive
                 .as_rar15_40()
                 .unwrap()
@@ -2982,7 +2992,9 @@ mod tests {
                 "{target:?}"
             );
             assert_eq!(
-                archive.read_member(b"second/b", None).unwrap().unwrap(),
+                archive
+                    .read(archive.get(b"second/b").unwrap().unwrap())
+                    .unwrap(),
                 text,
                 "{target:?}"
             );
@@ -3004,16 +3016,21 @@ mod tests {
         builder
             .set_legacy_extended_times(b"file", Some(vec![0, 0xb0, 1, 2, 3]))
             .unwrap();
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::Archive::open_with_options(
+            builder.to_bytes().unwrap(),
+            crate::ReadOptions::new().password(&b"secret"[..]),
+        )
+        .unwrap();
         assert!(archive.rewrite_preservation_issues().is_empty());
         assert_eq!(
-            archive.member_comment_at(0, Some(b"secret")).unwrap(),
+            archive
+                .member_comment(&archive.members().unwrap()[0])
+                .unwrap(),
             Some(b"comment".to_vec())
         );
         assert_eq!(
             archive
-                .read_member(b"file", Some(b"secret"))
-                .unwrap()
+                .read(archive.get(b"file").unwrap().unwrap())
                 .unwrap(),
             b"payload"
         );
@@ -3055,9 +3072,9 @@ mod tests {
                 crate::ArchiveReader::read(&data),
                 Err(Error::NeedPassword)
             ));
-            let archive = crate::ArchiveReader::read_owned_with_options(
+            let archive = crate::Archive::open_with_options(
                 data,
-                crate::ArchiveReadOptions::with_password(b"secret"),
+                crate::ReadOptions::new().password(&b"secret"[..]),
             )
             .unwrap();
             assert!(archive.rewrite_preservation_issues().is_empty());
@@ -3069,18 +3086,14 @@ mod tests {
                 .next()
                 .unwrap()
                 .is_encrypted());
-            assert_eq!(
-                archive
-                    .read_member(b"plain", if remove { None } else { Some(b"secret") })
-                    .unwrap()
-                    .unwrap(),
-                b"public"
-            );
+            let password = (!remove).then_some(&b"secret"[..]);
+            let reading = archive.with(|_| crate::ReadOptions::with_optional_password(password));
+            let plain = archive.get(b"plain").unwrap().unwrap();
+            assert_eq!(reading.read(plain).unwrap(), b"public");
             if !remove {
                 assert_eq!(
                     archive
-                        .read_member(b"encrypted", Some(b"secret"))
-                        .unwrap()
+                        .read(archive.get(b"encrypted").unwrap().unwrap())
                         .unwrap(),
                     b"private"
                 );
@@ -3124,7 +3137,7 @@ mod tests {
                 .set_legacy_extended_times(b"file", Some(vec![0, 0xf0]))
                 .is_err());
             assert_eq!(builder.to_bytes().unwrap(), before);
-            let archive = crate::ArchiveReader::read_owned(before).unwrap();
+            let archive = crate::ArchiveReader::read(&before).unwrap();
             assert_eq!(
                 archive
                     .as_rar15_40()
@@ -3142,7 +3155,7 @@ mod tests {
                 .build_volumes(None)
                 .is_err());
             builder.set_legacy_extended_times(b"file", None).unwrap();
-            let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
             assert!(!archive
                 .as_rar15_40()
                 .unwrap()
@@ -3161,7 +3174,7 @@ mod tests {
         builder
             .add_bytes(b"source".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
-        let source = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let source = crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
         assert!(source.rewrite_preservation_issues().is_empty());
 
         let mut preserving = source.preserving_builder(None).unwrap();
@@ -3174,17 +3187,14 @@ mod tests {
                 "retained archive comment metadata requires a CMT archive comment"
             ))
         ));
-        let output = crate::ArchiveReader::read_owned(
+        let output = crate::Archive::open(
             preserving
                 .comment(Some(b"archive note".to_vec()))
                 .to_bytes()
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            output.comment(None).unwrap(),
-            Some(b"archive note".to_vec())
-        );
+        assert_eq!(output.comment().unwrap(), Some(b"archive note".to_vec()));
     }
 
     #[test]
@@ -3202,11 +3212,9 @@ mod tests {
                     password,
                     ..Default::default()
                 };
-                let archive = crate::ArchiveReader::read_owned_with_options(
-                    builder.to_bytes().unwrap(),
-                    options,
-                )
-                .unwrap();
+                let archive =
+                    crate::ArchiveReader::read_with_options(&builder.to_bytes().unwrap(), options)
+                        .unwrap();
                 assert!(archive.rewrite_preservation_issues().is_empty());
                 let rewritten = archive
                     .preserving_builder(password)
@@ -3214,8 +3222,7 @@ mod tests {
                     .comment(Some(b"comment".to_vec()))
                     .to_bytes()
                     .unwrap();
-                let output =
-                    crate::ArchiveReader::read_owned_with_options(rewritten, options).unwrap();
+                let output = crate::ArchiveReader::read_with_options(&rewritten, options).unwrap();
                 let raw = output.as_rar50().unwrap();
                 assert!(raw.main.is_solid());
                 assert_eq!(raw.main.has_recovery_record(), cfg!(feature = "recovery"));
@@ -3236,16 +3243,18 @@ mod tests {
             .add_bytes(b"plain".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
         builder.set_entry_encryption(b"plain", None, None).unwrap();
-        let archive = crate::ArchiveReader::read_owned_with_options(
+        let archive = crate::Archive::open_with_options(
             builder.to_bytes().unwrap(),
-            crate::ArchiveReadOptions::with_password(b"secret"),
+            crate::ReadOptions::new().password(&b"secret"[..]),
         )
         .unwrap();
         let raw = archive.as_rar50().unwrap();
         assert!(raw.main.encrypted_headers);
         assert!(!raw.files().next().unwrap().encrypted);
         assert_eq!(
-            archive.read_member(b"plain", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"plain").unwrap().unwrap())
+                .unwrap(),
             b"payload"
         );
         assert!(archive.rewrite_preservation_issues().is_empty());
@@ -3296,9 +3305,9 @@ mod tests {
             } else {
                 native_archive_name
             };
-            let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
             assert_eq!(
-                archive.read_member(&name, None).unwrap().unwrap(),
+                archive.read(archive.get(&name).unwrap().unwrap()).unwrap(),
                 b"payload"
             );
             // The same native source can also have an explicit archive name.
@@ -3337,7 +3346,7 @@ mod tests {
                 ],
                 "{format:?}"
             );
-            let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = crate::ArchiveReader::read(&builder.to_bytes().unwrap()).unwrap();
             assert_eq!(archive.members().count(), 5, "{format:?}");
         }
         let mut builder = Builder::new(ArchiveVersion::Rar50);
@@ -3357,13 +3366,12 @@ mod tests {
         }
         let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
         builder.add_path(&root, b"root").unwrap();
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
         for name in ["日本語", "кириллица", "replacement-\u{fffd}"] {
             let member_name = format!("root/日本語/{name}");
             assert_eq!(
                 archive
-                    .read_member(member_name.as_bytes(), None)
-                    .unwrap()
+                    .read(archive.get(member_name.as_bytes()).unwrap().unwrap())
                     .unwrap(),
                 name.as_bytes()
             );
@@ -3388,7 +3396,7 @@ mod tests {
     fn writes_every_family() {
         for format in ArchiveVersion::ALL {
             let archive = builder_with(format).to_bytes().unwrap();
-            let read = crate::ArchiveReader::read_owned(archive).unwrap();
+            let read = crate::ArchiveReader::read(&archive).unwrap();
             let names: Vec<_> = read
                 .members()
                 .map(|member| member.meta.name_bytes().to_vec())
@@ -3408,8 +3416,8 @@ mod tests {
                 .store(store)
                 .to_bytes()
                 .unwrap();
-            let read = crate::ArchiveReader::read_owned(archive).unwrap();
-            let data = read.read_member(b"a.txt", None).unwrap().unwrap();
+            let read = crate::Archive::open(archive).unwrap();
+            let data = read.read(read.get(b"a.txt").unwrap().unwrap()).unwrap();
             assert_eq!(data, b"hello world".repeat(64));
         }
     }
@@ -3441,9 +3449,11 @@ mod tests {
         builder.rename(b"a.txt", b"a.txt".to_vec()).unwrap();
         assert_eq!(builder.to_bytes().unwrap(), before);
         builder.rename(b"a.txt", b"renamed.txt".to_vec()).unwrap();
-        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
         assert_eq!(
-            archive.read_member(b"renamed.txt", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"renamed.txt").unwrap().unwrap())
+                .unwrap(),
             b"hello world".repeat(64)
         );
     }
@@ -3459,9 +3469,11 @@ mod tests {
                 .add_bytes(b"old-\xff".to_vec(), b"payload".to_vec(), None, None)
                 .unwrap();
             builder.rename(b"old-\xff", b"new-\xfe".to_vec()).unwrap();
-            let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let archive = crate::Archive::open(builder.to_bytes().unwrap()).unwrap();
             assert_eq!(
-                archive.read_member(b"new-\xfe", None).unwrap().unwrap(),
+                archive
+                    .read(archive.get(b"new-\xfe").unwrap().unwrap())
+                    .unwrap(),
                 b"payload"
             );
             builder.remove(b"new-\xfe").unwrap();
@@ -3534,9 +3546,10 @@ mod tests {
     }
 
     fn round_trips(archive: Vec<u8>, data: &[u8]) {
-        let read = crate::ArchiveReader::read_owned(archive).unwrap();
+        let read = crate::Archive::open(archive).unwrap();
         assert_eq!(
-            read.read_member(b"member.bin", None).unwrap().unwrap(),
+            read.read(read.get(b"member.bin").unwrap().unwrap())
+                .unwrap(),
             data
         );
     }
@@ -3795,10 +3808,11 @@ fn parentless_output_path_uses_default_resources_and_publishes_readable_archives
             .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
         builder.write_to_path(&destination.0, None).unwrap();
-        let archive =
-            crate::ArchiveReader::read_owned(std::fs::read(&destination.0).unwrap()).unwrap();
+        let archive = crate::Archive::open(std::fs::read(&destination.0).unwrap()).unwrap();
         assert_eq!(
-            archive.read_member(b"file", None).unwrap().unwrap(),
+            archive
+                .read(archive.get(b"file").unwrap().unwrap())
+                .unwrap(),
             b"payload"
         );
     }
@@ -3840,7 +3854,7 @@ fn converted_redirections_charge_targets_and_preserve_them_in_output() {
     drop(converted);
     assert_eq!(resources.managed_memory_in_use(), 0);
     let bytes = builder.to_bytes_with_resources(&resources, None).unwrap();
-    let archive = crate::ArchiveReader::read_owned(bytes).unwrap();
+    let archive = crate::ArchiveReader::read(&bytes).unwrap();
     let member = archive.members().next().unwrap();
     assert_eq!(member.unix_symlink().unwrap().target_name, target);
     assert_eq!(resources.managed_memory_in_use(), 0);

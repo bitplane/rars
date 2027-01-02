@@ -1,11 +1,11 @@
 #![cfg(feature = "write")]
 
+use crate::reading;
 #[cfg(feature = "encryption")]
-use crate::rewriting::Rewriting;
-use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile,
-    ReadCancellation,
-};
+use crate::rewriting::kept_settings;
+use crate::vint::{read_vint, vint};
+use rars::rar50::Block;
+use rars::{Archive, ArchiveVersion, Builder, ErrorKind, Input, ReadCancellation, ReadOptions};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -82,19 +82,38 @@ fn bytes(format: ArchiveVersion, comment: Option<&[u8]>, encrypted: bool) -> Vec
     builder.to_bytes().unwrap()
 }
 
+fn edit_header(bytes: &mut [u8], offset: usize, edit: impl FnOnce(&mut [u8])) {
+    let mut start = offset + 4;
+    let size = read_vint(bytes, &mut start);
+    let end = start + usize::try_from(size).unwrap();
+    edit(&mut bytes[start..end]);
+    let crc = rars::crc32::crc32(&bytes[offset + 4..end]);
+    bytes[offset..offset + 4].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn member_to_service(bytes: &mut [u8]) {
+    let archive = Archive::open(bytes.to_vec()).unwrap();
+    let mut blocks = archive.as_rar50().unwrap().blocks.iter();
+    let offset = blocks.find_map(|block| match block {
+        Block::File(file) => Some(file.block.offset),
+        _ => None,
+    });
+    edit_header(bytes, offset.unwrap(), |header| header[0] = 3);
+}
+
 /// Where the archive comment's data lies in a CMT service, and whether it is encrypted.
 #[cfg(feature = "encryption")]
-fn comment_service(archive: &ParsedFile) -> (std::ops::Range<usize>, bool) {
-    match archive {
-        ParsedFile::Rar15To40(archive) => archive
+fn comment_service(archive: &Archive<'_>) -> (std::ops::Range<usize>, bool) {
+    if let Some(archive) = archive.as_rar15_40() {
+        archive
             .new_subs()
             .find(|sub| sub.kind == rars::rar15_40::NewSubKind::ArchiveComment)
-            .map(|sub| (sub.file.packed_range.clone(), sub.file.is_encrypted())),
-        ParsedFile::Rar50Plus(archive) => archive
-            .services()
-            .find(|service| service.name == b"CMT")
-            .map(|service| (service.block.data_range.clone(), service.encrypted)),
-        _ => None,
+            .map(|sub| (sub.file.packed_range.clone(), sub.file.is_encrypted()))
+    } else {
+        archive
+            .as_rar50()
+            .and_then(|archive| archive.services().find(|service| service.name == b"CMT"))
+            .map(|service| (service.block.data_range.clone(), service.encrypted))
     }
     .expect("the archive has a CMT service")
 }
@@ -107,7 +126,7 @@ fn encrypted_headers_encrypt_the_archive_comment() {
     let contains =
         |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|window| window == part);
     let read = |bytes: &[u8]| {
-        ArchiveReader::read_with_options(bytes, ArchiveReadOptions::with_password(b"secret"))
+        Archive::open_with_options(bytes.to_vec(), ReadOptions::new().password(&b"secret"[..]))
             .unwrap()
     };
     for format in [
@@ -127,18 +146,16 @@ fn encrypted_headers_encrypt_the_archive_comment() {
             let archive = read(bytes);
             assert!(comment_service(&archive).1, "{format:?} {label}");
             assert_eq!(
-                archive.comment(password).unwrap().as_deref(),
+                archive.comment().unwrap().as_deref(),
                 Some(COMMENT),
                 "{format:?} {label}"
             );
             assert_eq!(
-                ArchiveReader::read(bytes).unwrap_err().kind(),
+                Archive::open(bytes.to_vec()).unwrap_err().kind(),
                 ErrorKind::PasswordRequired,
                 "{format:?} {label}"
             );
-            archive
-                .test_comment_with_options(ArchiveReadOptions::with_password(b"secret"))
-                .unwrap();
+            archive.test_comment().unwrap();
             archive
         };
         for (label, store, members_encrypted) in [
@@ -159,10 +176,10 @@ fn encrypted_headers_encrypt_the_archive_comment() {
             }
             let archive = check(&builder.to_bytes().unwrap(), label);
 
-            let mut kept = archive.kept_settings(password).unwrap();
+            let mut kept = kept_settings(&archive).unwrap();
             kept.add_bytes(b"other".to_vec(), b"payload".to_vec(), None, None)
                 .unwrap();
-            let kept = kept.comment(archive.comment(password).unwrap());
+            let kept = kept.comment(archive.comment().unwrap());
             check(&kept.to_bytes().unwrap(), &format!("{label}, rewritten"));
         }
 
@@ -202,46 +219,68 @@ fn a_comment_password_wins_over_the_header_password() {
         builder
             .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
-        let archive = ArchiveReader::read_owned_with_options(
+        let archive = Archive::open_with_options(
             builder.to_bytes().unwrap(),
-            ArchiveReadOptions::with_password(b"headers"),
+            ReadOptions::new().password(&b"headers"[..]),
         )
         .unwrap();
         assert_eq!(
-            archive.comment(Some(b"secret")).unwrap().as_deref(),
+            archive
+                .with(|options| options.password(&b"secret"[..]))
+                .comment()
+                .unwrap()
+                .as_deref(),
             Some(b"comment".as_slice())
         );
-        assert!(archive.comment(Some(b"headers")).is_err(), "{format:?}");
+        assert!(
+            archive
+                .with(|options| options.password(&b"headers"[..]))
+                .comment()
+                .is_err(),
+            "{format:?}"
+        );
     }
 }
 
-fn assert_limits(archive: &ParsedFile, expected: &[u8], password: Option<&[u8]>) {
-    let defaults = ArchiveReadOptions::with_optional_password(password);
+fn assert_limits(archive: &Archive<'_>, expected: &[u8], password: Option<&[u8]>) {
+    let defaults = reading::password(password);
     assert_eq!(
-        archive.comment(password).unwrap().as_deref(),
+        archive
+            .with(|_| defaults.clone())
+            .comment()
+            .unwrap()
+            .as_deref(),
         Some(expected)
     );
     for total in [false, true] {
-        let mut options = defaults;
+        let mut options = defaults.clone();
         if total {
-            options.max_total_output_bytes = Some(expected.len() as u64);
+            options = options.max_total_output_bytes(Some(expected.len() as u64));
         } else {
-            options.max_member_output_bytes = Some(expected.len() as u64);
+            options = options.max_member_output_bytes(Some(expected.len() as u64));
         }
         for _ in 0..2 {
             assert_eq!(
-                archive.comment_with_options(options).unwrap().as_deref(),
+                archive
+                    .with(|_| options.clone())
+                    .comment()
+                    .unwrap()
+                    .as_deref(),
                 Some(expected)
             );
         }
         if !expected.is_empty() {
             if total {
-                options.max_total_output_bytes = Some(expected.len() as u64 - 1);
+                options = options.max_total_output_bytes(Some(expected.len() as u64 - 1));
             } else {
-                options.max_member_output_bytes = Some(expected.len() as u64 - 1);
+                options = options.max_member_output_bytes(Some(expected.len() as u64 - 1));
             }
             assert_eq!(
-                archive.comment_with_options(options).unwrap_err().kind(),
+                archive
+                    .with(|_| options.clone())
+                    .comment()
+                    .unwrap_err()
+                    .kind(),
                 ErrorKind::ResourceLimit
             );
         }
@@ -250,13 +289,18 @@ fn assert_limits(archive: &ParsedFile, expected: &[u8], password: Option<&[u8]>)
     token.cancel();
     assert_eq!(
         archive
-            .comment_with_options(defaults.with_cancellation(&token))
+            .with(|_| defaults.clone().cancellation(&token))
+            .comment()
             .unwrap_err()
             .kind(),
         ErrorKind::Cancelled
     );
     assert_eq!(
-        archive.comment(password).unwrap().as_deref(),
+        archive
+            .with(|_| defaults.clone())
+            .comment()
+            .unwrap()
+            .as_deref(),
         Some(expected)
     );
 }
@@ -265,17 +309,18 @@ fn assert_limits(archive: &ParsedFile, expected: &[u8], password: Option<&[u8]>)
 fn comment_limits_cover_all_versions_empty_comments_and_fresh_budgets() {
     for format in FORMATS {
         for comment in [b"archive comment\n".as_slice(), b""] {
-            let archive = ArchiveReader::read_owned(bytes(format, Some(comment), false)).unwrap();
+            let archive = Archive::open(bytes(format, Some(comment), false)).unwrap();
             assert_limits(&archive, comment, None);
         }
-        let archive = ArchiveReader::read_owned(bytes(format, None, false)).unwrap();
-        let options = ArchiveReadOptions::new().with_max_member_output_bytes(0);
-        assert_eq!(archive.comment_with_options(options).unwrap(), None);
+        let archive = Archive::open(bytes(format, None, false)).unwrap();
+        let options = ReadOptions::new().max_member_output_bytes(0);
+        assert_eq!(archive.with(|_| options.clone()).comment().unwrap(), None);
         let token = ReadCancellation::new();
         token.cancel();
         assert_eq!(
             archive
-                .comment_with_options(options.with_cancellation(&token))
+                .with(|_| options.clone().cancellation(&token))
+                .comment()
                 .unwrap_err()
                 .kind(),
             ErrorKind::Cancelled
@@ -292,15 +337,15 @@ fn encrypted_comment_admission_precedes_password_work() {
         ArchiveVersion::Rar50,
         ArchiveVersion::Rar70,
     ] {
-        let archive =
-            ArchiveReader::read_owned(bytes(format, Some(b"encrypted comment"), true)).unwrap();
+        let archive = Archive::open(bytes(format, Some(b"encrypted comment"), true)).unwrap();
         assert_eq!(
-            archive.comment(None).unwrap_err().kind(),
+            archive.comment().unwrap_err().kind(),
             ErrorKind::PasswordRequired
         );
         assert_eq!(
             archive
-                .comment_with_options(ArchiveReadOptions::new().with_max_member_output_bytes(0))
+                .with(|_| ReadOptions::new().max_member_output_bytes(0))
+                .comment()
                 .unwrap_err()
                 .kind(),
             ErrorKind::ResourceLimit
@@ -317,9 +362,9 @@ fn historical_comment_fixtures_keep_their_contents_under_limits() {
         include_bytes!("fixtures/rar15_40/rar300/with_comment_rar300.rar"),
         include_bytes!("fixtures/rar50/with_comment.rar"),
     ] {
-        let archive = ArchiveReader::read(data).unwrap();
+        let archive = Archive::open(data.to_vec()).unwrap();
         let expected = archive
-            .comment(None)
+            .comment()
             .unwrap()
             .expect("fixture has archive comment");
         assert!(!expected.is_empty());
@@ -335,13 +380,13 @@ fn modern_comments_apply_dictionary_and_buffering_policy() {
                 continue;
             }
             let comment = b"repeatable text\n".repeat(100);
-            let stored =
-                ArchiveReader::read_owned(bytes(format, Some(&comment), encrypted)).unwrap();
+            let stored = Archive::open(bytes(format, Some(&comment), encrypted)).unwrap();
             let password = encrypted.then_some(b"secret".as_slice());
-            let defaults = ArchiveReadOptions::with_optional_password(password);
+            let defaults = reading::password(password);
             assert_eq!(
                 stored
-                    .comment_with_options(defaults.with_max_rar50_dictionary_bytes(0))
+                    .with(|_| defaults.clone().max_rar50_dictionary_bytes(0))
+                    .comment()
                     .unwrap(),
                 Some(comment.clone())
             );
@@ -351,38 +396,73 @@ fn modern_comments_apply_dictionary_and_buffering_policy() {
             builder
                 .add_bytes(b"CMT".to_vec(), comment.clone(), None, None)
                 .unwrap();
-            let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-            if let ParsedFile::Rar50Plus(raw) = &mut archive {
-                for block in &mut raw.blocks {
-                    if let rars::rar50::Block::File(file) = block {
-                        assert!(!file.is_stored());
-                        *block = rars::rar50::Block::Service(file.clone());
-                    }
-                }
-            }
+            let mut compressed = builder.to_bytes().unwrap();
+            member_to_service(&mut compressed);
+            let archive = Archive::open(compressed).unwrap();
+            let raw = archive.as_rar50().unwrap();
+            let mut services = raw.services();
+            assert!(services.any(|service| service.name == b"CMT" && !service.is_stored()));
             assert_limits(&archive, &comment, password);
             assert_eq!(
                 archive
-                    .comment_with_options(defaults.with_max_rar50_dictionary_bytes(0))
+                    .with(|_| defaults.clone().max_rar50_dictionary_bytes(0))
+                    .comment()
                     .unwrap_err()
                     .kind(),
                 ErrorKind::ResourceLimit
             );
             assert_eq!(
                 archive
-                    .comment_with_options(defaults.with_max_rar50_dictionary_bytes(u64::MAX))
+                    .with(|_| defaults.clone().max_rar50_dictionary_bytes(u64::MAX))
+                    .comment()
                     .unwrap(),
                 Some(comment.clone())
             );
             let options = defaults
-                .with_max_rar50_buffered_member_bytes(0)
-                .with_max_member_output_bytes(comment.len() as u64);
+                .clone()
+                .max_rar50_buffered_member_bytes(0)
+                .max_member_output_bytes(comment.len() as u64);
             assert_eq!(
-                archive.comment_with_options(options).unwrap(),
+                archive.with(|_| options.clone()).comment().unwrap(),
                 Some(comment)
             );
         }
     }
+}
+
+fn cmt<'a>(archive: &'a Archive<'_>) -> &'a rars::rar50::FileHeader {
+    let mut services = archive.as_rar50().unwrap().services();
+    services.find(|service| service.name == b"CMT").unwrap()
+}
+
+fn pad_comment(bytes: &mut Vec<u8>, padding: usize) {
+    let archive = Archive::open(bytes.clone()).unwrap();
+    let block = &cmt(&archive).block;
+    let (offset, data) = (block.offset, block.data_range.clone());
+    let mut at = offset + 4;
+    read_vint(bytes, &mut at);
+    let start = at;
+    read_vint(bytes, &mut at);
+    let flags = read_vint(bytes, &mut at);
+    if flags & 1 != 0 {
+        read_vint(bytes, &mut at);
+    }
+    let size_at = at;
+    read_vint(bytes, &mut at);
+
+    bytes.resize(bytes.len() + padding, 0);
+    // Encrypted data comes in blocks of 16 bytes.
+    let size = (bytes.len() - data.start) / 16 * 16;
+    bytes.truncate(data.start + size);
+    let header = [
+        &bytes[start..size_at],
+        &vint(size as u64),
+        &bytes[at..data.start],
+    ]
+    .concat();
+    let body = [vint(header.len() as u64), header].concat();
+    let crc = rars::crc32::crc32(&body).to_le_bytes();
+    bytes.splice(offset..data.start, [&crc[..], &body].concat());
 }
 
 #[test]
@@ -400,23 +480,14 @@ fn packed_data_past_the_end_of_a_modern_comment_is_not_held() {
                 .add_bytes(b"CMT".to_vec(), comment.clone(), None, None)
                 .unwrap();
             let mut bytes = builder.to_bytes().unwrap();
-            let end = bytes.len() + (17 << 20);
-            bytes.resize(end, 0);
-            let mut archive = ArchiveReader::read_owned(bytes).unwrap();
-            let ParsedFile::Rar50Plus(raw) = &mut archive else {
-                unreachable!()
-            };
-            for block in &mut raw.blocks {
-                if let rars::rar50::Block::File(file) = block {
-                    let range = &mut file.block.data_range;
-                    range.end = end - (end - range.start) % 16;
-                    file.block.data_size = Some(range.len() as u64);
-                    *block = rars::rar50::Block::Service(file.clone());
-                }
-            }
-            let options = ArchiveReadOptions::with_optional_password(password.as_deref())
-                .with_max_reader_workspace_bytes(8 << 20);
-            let read = archive.comment_with_options(options);
+            member_to_service(&mut bytes);
+            pad_comment(&mut bytes, 17 << 20);
+            let archive = Archive::open(bytes).unwrap();
+            assert!(cmt(&archive).block.data_range.len() > 16 << 20);
+            let options = reading::password(password.as_deref());
+            let read = archive
+                .with(|_| options.max_reader_workspace_bytes(8 << 20))
+                .comment();
             if store && password.is_none() {
                 assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidArchive);
             } else {
@@ -428,29 +499,25 @@ fn packed_data_past_the_end_of_a_modern_comment_is_not_held() {
 
 #[test]
 fn unknown_size_modern_comments_reject_limits_before_decoding() {
-    let mut archive = ArchiveReader::read_owned(bytes(
-        ArchiveVersion::Rar50,
-        Some(b"unknown-size comment"),
-        false,
-    ))
-    .unwrap();
-    let ParsedFile::Rar50Plus(raw) = &mut archive else {
-        unreachable!()
-    };
-    for block in &mut raw.blocks {
-        if let rars::rar50::Block::Service(file) = block {
-            if file.name == b"CMT" {
-                file.file_flags |= 0x8;
-                assert_eq!(file.known_unpacked_size(), None);
+    let mut data = bytes(ArchiveVersion::Rar50, Some(b"unknown-size comment"), false);
+    let archive = Archive::open(data.clone()).unwrap();
+    let comment = cmt(&archive);
+    edit_header(&mut data, comment.block.offset, |header| {
+        let mut at = 1;
+        let flags = read_vint(header, &mut at);
+        for size in [1, 2] {
+            if flags & size != 0 {
+                read_vint(header, &mut at);
             }
         }
-    }
-    assert_eq!(
-        archive.comment(None).unwrap().unwrap(),
-        b"unknown-size comment"
-    );
+        header[at] |= 0x8;
+    });
+    let archive = Archive::open(data).unwrap();
+    assert_eq!(cmt(&archive).known_unpacked_size(), None);
+    assert_eq!(archive.comment().unwrap().unwrap(), b"unknown-size comment");
     let error = archive
-        .comment_with_options(ArchiveReadOptions::new().with_max_member_output_bytes(100))
+        .with(|_| ReadOptions::new().max_member_output_bytes(100))
+        .comment()
         .unwrap_err();
     assert!(matches!(
         error.root_cause(),
@@ -494,17 +561,18 @@ fn admission_precedes_source_reads_and_cancellation_survives_decoder_adapters() 
         let token = ReadCancellation::new();
         let armed = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(AtomicUsize::new(0));
-        let archive = ArchiveReader::read_reader(ObservedReader {
+        let archive = Archive::open(Input::reader(ObservedReader {
             data: Cursor::new(bytes(format, Some(b"comment"), false)),
             armed: armed.clone(),
             reads: reads.clone(),
             cancellation: Some(token.clone()),
-        })
+        }))
         .unwrap();
         armed.store(true, Ordering::Relaxed);
         assert_eq!(
             archive
-                .comment_with_options(ArchiveReadOptions::new().with_max_total_output_bytes(0))
+                .with(|_| ReadOptions::new().max_total_output_bytes(0))
+                .comment()
                 .unwrap_err()
                 .kind(),
             ErrorKind::ResourceLimit
@@ -512,7 +580,8 @@ fn admission_precedes_source_reads_and_cancellation_survives_decoder_adapters() 
         assert_eq!(reads.load(Ordering::Relaxed), 0);
         assert_eq!(
             archive
-                .comment_with_options(ArchiveReadOptions::new().with_cancellation(&token))
+                .with(|_| ReadOptions::new().cancellation(&token))
+                .comment()
                 .unwrap_err()
                 .kind(),
             ErrorKind::Cancelled
@@ -524,16 +593,17 @@ fn admission_precedes_source_reads_and_cancellation_survives_decoder_adapters() 
 #[test]
 fn unpacked_rar13_comment_uses_the_same_output_policy() {
     let comment = b"plain legacy comment";
-    let mut archive =
-        ArchiveReader::read_owned(bytes(ArchiveVersion::Rar13, Some(comment), false)).unwrap();
-    if let ParsedFile::Rar13(raw) = &mut archive {
-        // The writer chooses packed comments; construct the alternate plain
-        // comment representation in the parsed main header.
-        raw.main.flags &= !0x10;
-        raw.main.extra = (comment.len() as u16).to_le_bytes().to_vec();
-        raw.main.extra.extend_from_slice(comment);
-        assert!(!raw.main.has_packed_comment());
-    }
+    // The writer chooses packed comments.
+    let mut data = b"RE~^".to_vec();
+    data.extend_from_slice(&(9 + comment.len() as u16).to_le_bytes());
+    data.push(0x82);
+    data.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+    data.extend_from_slice(comment);
+    let plain = bytes(ArchiveVersion::Rar13, None, false);
+    let main_size = usize::from(u16::from_le_bytes([plain[4], plain[5]]));
+    data.extend_from_slice(&plain[main_size..]);
+    let archive = Archive::open(data).unwrap();
+    assert!(!archive.as_rar13().unwrap().main.has_packed_comment());
     assert_limits(&archive, comment, None);
 }
 
@@ -546,7 +616,7 @@ fn filtered_comment_uses_bounded_scratch_and_cleans_up() {
     use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions};
     use rars::{EntrySource, FeatureSet, FilterKind, FilterPolicy, Rar50Scratch};
     let comment: Vec<u8> = [0xe8, 1, 0, 0, 0, 0xe9, 3, 0, 0, 0].repeat(1000);
-    let data = Rar50Writer::new(WriterOptions::new(
+    let mut data = Rar50Writer::new(WriterOptions::new(
         ArchiveVersion::Rar50,
         FeatureSet::store_only(),
     ))
@@ -557,26 +627,21 @@ fn filtered_comment_uses_bounded_scratch_and_cleans_up() {
     .filter_policy(FilterPolicy::explicit(FilterKind::E8E9))
     .finish()
     .unwrap();
-    let mut archive = ArchiveReader::read_owned(data).unwrap();
-    if let ParsedFile::Rar50Plus(raw) = &mut archive {
-        for block in &mut raw.blocks {
-            if let rars::rar50::Block::File(file) = block {
-                *block = rars::rar50::Block::Service(file.clone());
-            }
-        }
-    }
-    let options = ArchiveReadOptions::new()
-        .with_max_rar50_buffered_member_bytes(0)
-        .with_max_total_output_bytes(comment.len() as u64);
+    member_to_service(&mut data);
+    let archive = Archive::open(data).unwrap();
+    let options = ReadOptions::new()
+        .max_rar50_buffered_member_bytes(0)
+        .max_total_output_bytes(comment.len() as u64);
     assert_eq!(
-        archive.comment_with_options(options).unwrap(),
+        archive.with(|_| options.clone()).comment().unwrap(),
         Some(comment.clone())
     );
     let dir = scratch::case("comment-scratch");
     let policy = Rar50Scratch::new(&*dir, 100_000).with_filter_memory_limit(64 * 1024);
     assert_eq!(
         archive
-            .comment_with_options(options.with_rar50_scratch(&policy))
+            .with(|_| options.clone().rar50_scratch(policy.clone()))
+            .comment()
             .unwrap(),
         Some(comment)
     );
@@ -584,7 +649,8 @@ fn filtered_comment_uses_bounded_scratch_and_cleans_up() {
     let refused = Rar50Scratch::new(&*dir, 1);
     assert_eq!(
         archive
-            .comment_with_options(options.with_rar50_scratch(&refused))
+            .with(|_| options.clone().rar50_scratch(refused.clone()))
+            .comment()
             .unwrap_err()
             .kind(),
         ErrorKind::ResourceLimit

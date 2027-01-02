@@ -5,14 +5,16 @@
 //! volumes by name, so they would take them for part of the new one.
 
 use crate::output_staging::FileIdentity;
+use crate::read_session::ReadSession;
 use crate::volume_name;
-use crate::{ArchiveReadOptions, ArchiveReader, ParsedFile, Result};
+use crate::{ArchiveReadOptions, Input, ParsedFile, Result};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::hash::Hash;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The folder a volume set is written in, as [`leftover_volumes_in`] sees it.
 pub trait SetFolder {
@@ -28,8 +30,8 @@ pub trait SetFolder {
     /// The files named as volumes of the set `volume` belongs to.
     fn set_of(&self, volume: &Path) -> Vec<PathBuf>;
 
-    /// The volume's headers, or `None` if they can't be read.
-    fn read(&self, path: &Path, options: ArchiveReadOptions<'_>) -> Option<ParsedFile>;
+    /// The volume, or `None` if it can't be read.
+    fn open(&self, path: &Path) -> Option<Input>;
 }
 
 struct OnDisk;
@@ -53,8 +55,8 @@ impl SetFolder for OnDisk {
         volume_name::find_set(volume)
     }
 
-    fn read(&self, path: &Path, options: ArchiveReadOptions<'_>) -> Option<ParsedFile> {
-        ArchiveReader::read_path_with_options(path, options).ok()
+    fn open(&self, path: &Path) -> Option<Input> {
+        Some(path.into())
     }
 }
 
@@ -148,8 +150,9 @@ pub fn leftover_volumes_in<F: SetFolder>(
     if leftovers.is_empty() {
         return Ok(replaced);
     }
-    let read =
-        |path: &Path| folder.read(path, ArchiveReadOptions::with_optional_password(password));
+    let options = ArchiveReadOptions::with_optional_password(password);
+    let mut session = ReadSession::sharing(Arc::default(), options);
+    let mut read = |path: &Path| folder.open(path)?.parse(&mut session).ok();
     let mut previous = total
         .checked_sub(1)
         .and_then(&name)

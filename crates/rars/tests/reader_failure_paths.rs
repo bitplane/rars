@@ -1,11 +1,12 @@
 #![cfg(feature = "write")]
 
 use crate::data;
+use crate::reading;
 use crate::scratch;
 use crate::sinks;
 use crate::volume_size;
 use data::xorshift;
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile};
+use rars::{Archive, ArchiveVersion, Builder, ErrorKind, Input, ReadOptions};
 use sinks::SyncCapture;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
@@ -85,16 +86,16 @@ fn images() -> Vec<(ArchiveVersion, bool, Vec<u8>)> {
     }
     cases
 }
-fn parse(
+fn parse<'a>(
     bytes: &[u8],
     fault: &Arc<Mutex<Fault>>,
-    options: ArchiveReadOptions<'_>,
-) -> rars::Result<ParsedFile> {
-    ArchiveReader::read_reader_with_options(
-        Source {
+    options: ReadOptions<'a>,
+) -> rars::Result<Archive<'a>> {
+    Archive::open_with_options(
+        Input::reader(Source {
             bytes: Cursor::new(bytes.to_vec()),
             fault: fault.clone(),
-        },
+        }),
         options,
     )
 }
@@ -102,15 +103,14 @@ fn parse(
 #[test]
 fn every_seekable_parser_source_failure_is_reported_without_a_partial_archive() {
     for (version, encrypted, bytes) in images() {
-        let options =
-            ArchiveReadOptions::with_optional_password(encrypted.then_some(b"secret".as_slice()));
+        let options = reading::password(encrypted.then_some(b"secret".as_slice()));
         let fault = Arc::new(Mutex::new(Fault::default()));
-        parse(&bytes, &fault, options).unwrap();
+        parse(&bytes, &fault, options.clone()).unwrap();
         let operations = fault.lock().unwrap().operations;
         assert!(operations > 0);
         for fail_at in 1..=operations {
             fault.lock().unwrap().arm(Some(fail_at));
-            let error = parse(&bytes, &fault, options).unwrap_err();
+            let error = parse(&bytes, &fault, options.clone()).unwrap_err();
             assert_eq!(
                 error.kind(),
                 ErrorKind::Io,
@@ -126,18 +126,18 @@ fn source_failures_abort_member_publication_and_the_archive_can_be_retried() {
     let expected = b"repeatable member payload\n".repeat(16);
     for (version, encrypted, bytes) in images() {
         for streaming in [false, true] {
-            let mut options = ArchiveReadOptions::with_optional_password(
-                encrypted.then_some(b"secret".as_slice()),
-            );
+            let mut options = reading::password(encrypted.then_some(b"secret".as_slice()));
             if streaming {
-                options = options.with_max_rar50_buffered_member_bytes(0);
+                options = options.max_rar50_buffered_member_bytes(0);
             }
             let fault = Arc::new(Mutex::new(Fault::default()));
             let archive = parse(&bytes, &fault, options).unwrap();
             let output = Arc::new(Mutex::new(Vec::new()));
             fault.lock().unwrap().arm(None);
             archive
-                .extract_to_with_options(options, |_| Ok(Box::new(SyncCapture(output.clone()))))
+                .extract_to(reading::writers(|_| {
+                    Ok(Box::new(SyncCapture(output.clone())))
+                }))
                 .unwrap();
             assert_eq!(*output.lock().unwrap(), expected);
             let operations = fault.lock().unwrap().operations;
@@ -145,7 +145,9 @@ fn source_failures_abort_member_publication_and_the_archive_can_be_retried() {
                 output.lock().unwrap().clear();
                 fault.lock().unwrap().arm(Some(fail_at));
                 let error = archive
-                    .extract_to_with_options(options, |_| Ok(Box::new(SyncCapture(output.clone()))))
+                    .extract_to(reading::writers(|_| {
+                        Ok(Box::new(SyncCapture(output.clone())))
+                    }))
                     .unwrap_err();
                 assert!(
                     matches!(error.kind(), ErrorKind::Io),
@@ -166,7 +168,9 @@ fn source_failures_abort_member_publication_and_the_archive_can_be_retried() {
             output.lock().unwrap().clear();
             fault.lock().unwrap().arm(None);
             archive
-                .extract_to_with_options(options, |_| Ok(Box::new(SyncCapture(output.clone()))))
+                .extract_to(reading::writers(|_| {
+                    Ok(Box::new(SyncCapture(output.clone())))
+                }))
                 .unwrap();
             assert_eq!(*output.lock().unwrap(), expected);
         }
@@ -189,16 +193,14 @@ impl Write for FailingSink {
 fn sink_failures_preserve_io_identity_and_member_context() {
     for (version, encrypted, bytes) in images() {
         for streaming in [false, true] {
-            let mut options = ArchiveReadOptions::with_optional_password(
-                encrypted.then_some(b"secret".as_slice()),
-            );
+            let mut options = reading::password(encrypted.then_some(b"secret".as_slice()));
             if streaming {
-                options = options.with_max_rar50_buffered_member_bytes(0);
+                options = options.max_rar50_buffered_member_bytes(0);
             }
             let fault = Arc::new(Mutex::new(Fault::default()));
             let archive = parse(&bytes, &fault, options).unwrap();
             let error = archive
-                .extract_to_with_options(options, |_| Ok(Box::new(FailingSink)))
+                .extract_to(reading::writers(|_| Ok(Box::new(FailingSink))))
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Io, "{version:?}: {error}");
             assert_eq!(
@@ -245,27 +247,23 @@ fn split_and_parallel_sink_failures_keep_member_context() {
                     builder.clone().volume_size(Some(size)).build_volumes(None)
                 })
             };
-            let mut volumes: Vec<_> = built
-                .unwrap()
-                .into_iter()
-                .map(|b| ArchiveReader::read_owned(b).unwrap())
-                .collect();
+            let mut volumes = built.unwrap();
             assert!(volumes.len() > 1, "{version:?}, stored={stored}");
-            match &volumes[0] {
-                ParsedFile::Rar15To40(a) => {
-                    assert_eq!(a.files().next().unwrap().is_stored(), stored)
-                }
-                ParsedFile::Rar50Plus(a) => {
-                    assert_eq!(a.files().next().unwrap().is_stored(), stored)
-                }
-                _ => unreachable!(),
-            }
-            let error = rars::extract_volumes_to_with_options(
-                &volumes,
-                ArchiveReadOptions::default(),
-                |_| Ok(Box::new(FailingSink)),
-            )
-            .unwrap_err();
+            let archive = Archive::open(volumes.clone()).unwrap();
+            let is_stored = match archive.as_rar15_40() {
+                Some(native) => native.files().next().unwrap().is_stored(),
+                None => archive
+                    .as_rar50()
+                    .unwrap()
+                    .files()
+                    .next()
+                    .unwrap()
+                    .is_stored(),
+            };
+            assert_eq!(is_stored, stored);
+            let error = archive
+                .extract_to(reading::writers(|_| Ok(Box::new(FailingSink))))
+                .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Io, "{version:?}: {error}");
             assert_eq!(
                 error.entry_context().map(|(name, _)| name),
@@ -274,18 +272,20 @@ fn split_and_parallel_sink_failures_keep_member_context() {
             assert!(error.to_string().contains("injected sink failure"));
             // A separately corrupted final integrity record must still name
             // the logical split member after all fragments have been decoded.
-            if let ParsedFile::Rar15To40(last) = volumes.last_mut().unwrap() {
-                for block in &mut last.blocks {
-                    if let rars::rar15_40::Block::File(file) = block {
-                        file.file_crc ^= 1;
-                    }
+            if version != ArchiveVersion::Rar50 {
+                let last = volumes.last_mut().unwrap();
+                let parsed = rars::rar15_40::Archive::parse(last).unwrap();
+                for file in parsed.files() {
+                    let start = file.block.offset;
+                    last[start + 16] ^= 1;
+                    let end = start + usize::from(file.block.head_size);
+                    let crc = rars::crc32::crc32(&last[start + 2..end]) as u16;
+                    last[start..start + 2].copy_from_slice(&crc.to_le_bytes());
                 }
-                let error = rars::extract_volumes_to_with_options(
-                    &volumes,
-                    ArchiveReadOptions::default(),
-                    |_| Ok(Box::new(io::sink())),
-                )
-                .unwrap_err();
+                let error = Archive::open(volumes)
+                    .unwrap()
+                    .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
+                    .unwrap_err();
                 assert_eq!(error.kind(), ErrorKind::ChecksumMismatch);
                 assert_eq!(
                     error.entry_context().map(|(name, _)| name),
@@ -295,11 +295,11 @@ fn split_and_parallel_sink_failures_keep_member_context() {
         }
     }
     for (_, encrypted, bytes) in images() {
-        let options =
-            ArchiveReadOptions::with_optional_password(encrypted.then_some(b"secret".as_slice()));
-        let archive = ArchiveReader::read_owned_with_options(bytes, options).unwrap();
+        let options = reading::password(encrypted.then_some(b"secret".as_slice()));
+        let archive = Archive::open_with_options(bytes, options).unwrap();
         let error = archive
-            .extract_to_parallel_buffered_with_options(options, |_| Ok(Box::new(FailingSink)))
+            .with(|options| options.threads(4))
+            .extract_to(reading::writers(|_| Ok(Box::new(FailingSink))))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Io);
         assert_eq!(
@@ -320,13 +320,13 @@ fn encrypted_header_source_failures_remain_io_errors() {
             .add_bytes(b"payload".to_vec(), b"data".to_vec(), None, None)
             .unwrap();
         let bytes = builder.to_bytes().unwrap();
-        let options = ArchiveReadOptions::with_password(b"secret");
+        let options = ReadOptions::new().password(b"secret");
         let fault = Arc::new(Mutex::new(Fault::default()));
-        parse(&bytes, &fault, options).unwrap();
+        parse(&bytes, &fault, options.clone()).unwrap();
         let operations = fault.lock().unwrap().operations;
         for fail_at in 1..=operations {
             fault.lock().unwrap().arm(Some(fail_at));
-            let error = parse(&bytes, &fault, options).unwrap_err();
+            let error = parse(&bytes, &fault, options.clone()).unwrap_err();
             assert_eq!(
                 error.kind(),
                 ErrorKind::Io,
@@ -346,11 +346,11 @@ fn parallel_stored_source_failure_retains_member_context() {
             .unwrap();
         let bytes = builder.to_bytes().unwrap();
         let fault = Arc::new(Mutex::new(Fault::default()));
-        let options = ArchiveReadOptions::default();
-        let archive = parse(&bytes, &fault, options).unwrap();
+        let archive = parse(&bytes, &fault, ReadOptions::new()).unwrap();
         fault.lock().unwrap().arm(Some(1));
         let error = archive
-            .extract_to_parallel_buffered_with_options(options, |_| Ok(Box::new(io::sink())))
+            .with(|options| options.threads(4))
+            .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Io);
         assert_eq!(
@@ -376,16 +376,14 @@ fn removed_file_sources_report_io_with_member_context() {
                 std::process::id()
             ));
             std::fs::write(&path, &bytes).unwrap();
-            let mut options = ArchiveReadOptions::with_optional_password(
-                encrypted.then_some(b"secret".as_slice()),
-            );
+            let mut options = reading::password(encrypted.then_some(b"secret".as_slice()));
             if streaming {
-                options = options.with_max_rar50_buffered_member_bytes(0);
+                options = options.max_rar50_buffered_member_bytes(0);
             }
-            let archive = ArchiveReader::read_path_with_options(&path, options).unwrap();
+            let archive = Archive::open_with_options(&path, options).unwrap();
             std::fs::remove_file(&path).unwrap();
             let error = archive
-                .extract_to_with_options(options, |_| Ok(Box::new(io::sink())))
+                .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Io, "{version:?}: {error}");
             assert_eq!(
@@ -420,27 +418,16 @@ fn compressed_worker_and_regular_volume_source_failures_keep_context() {
             )
             .unwrap();
         let bytes = builder.to_bytes().unwrap();
-        let options = ArchiveReadOptions::default();
         let fault = Arc::new(Mutex::new(Fault::default()));
-        let archive = parse(&bytes, &fault, options).unwrap();
-        let ParsedFile::Rar15To40(native) = &archive else {
-            unreachable!()
-        };
+        let archive = parse(&bytes, &fault, ReadOptions::new()).unwrap();
+        let native = archive.as_rar15_40().unwrap();
         assert!(!native.files().next().unwrap().is_stored());
-        for parallel in [false, true] {
+        for threads in [1, 4] {
             fault.lock().unwrap().arm(Some(1));
-            let error = if parallel {
-                archive.extract_to_parallel_buffered_with_options(options, |_| {
-                    Ok(Box::new(io::sink()))
-                })
-            } else {
-                rars::extract_volumes_to_with_options(
-                    std::slice::from_ref(&archive),
-                    options,
-                    |_| Ok(Box::new(io::sink())),
-                )
-            }
-            .unwrap_err();
+            let error = archive
+                .with(|options| options.threads(threads))
+                .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
+                .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Io);
             assert_eq!(
                 error.entry_context().map(|(name, _)| name),
@@ -449,29 +436,43 @@ fn compressed_worker_and_regular_volume_source_failures_keep_context() {
         }
     }
 }
+
 #[test]
 fn invalid_stored_hash_records_keep_decode_context() {
-    let archive = ArchiveReader::read_owned(
-        include_bytes!("fixtures/rar50/crc32_wrong_beside_blake2sp.rar").to_vec(),
-    )
-    .unwrap();
-    let ParsedFile::Rar50Plus(native) = &archive else {
-        unreachable!()
-    };
-    let name = native.files().next().unwrap().name.clone();
-    let mut invalid = archive.clone();
-    let ParsedFile::Rar50Plus(native) = &mut invalid else {
-        unreachable!()
-    };
-    for block in &mut native.blocks {
-        if let rars::rar50::Block::File(file) = block {
-            let hash = file.hash.as_mut().unwrap();
-            assert_eq!(hash.hash_type, 0);
-            hash.data.pop();
+    let mut bytes = include_bytes!("fixtures/rar50/crc32_wrong_beside_blake2sp.rar").to_vec();
+    let archive = rars::rar50::Archive::parse(&bytes).unwrap();
+    for file in archive.files().collect::<Vec<_>>().into_iter().rev() {
+        let hash = file.hash.as_ref().unwrap();
+        assert_eq!(hash.hash_type, 0);
+        let start = file.block.offset;
+        let record = [34, 2, 0];
+        let at = bytes[start..].windows(3).position(|part| part == record);
+        let at = start + at.unwrap();
+        // The sizes of the header, its extra area and the record are one byte each.
+        for size in [start + 4, start + 7, at] {
+            bytes[size] -= 1;
         }
+        bytes.remove(at + 34);
+        let crc = rars::crc32::crc32(&bytes[start + 4..file.block.data_range.start - 1]);
+        bytes[start..start + 4].copy_from_slice(&crc.to_le_bytes());
     }
+    let invalid = Archive::open(bytes).unwrap();
+    let native = invalid.as_rar50().unwrap();
+    assert_eq!(
+        native
+            .files()
+            .next()
+            .unwrap()
+            .hash
+            .as_ref()
+            .unwrap()
+            .data
+            .len(),
+        31
+    );
+    let name = native.files().next().unwrap().name.clone();
     let error = invalid
-        .extract_to_with_options(ArchiveReadOptions::default(), |_| Ok(Box::new(io::sink())))
+        .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidArchive);
     assert_eq!(error.entry_context(), Some((name.as_slice(), "decoding")));
@@ -486,19 +487,16 @@ fn historical_aes_compressed_member_keeps_source_open_errors() {
         include_bytes!("fixtures/rar15_40/encrypted/per_file_rar300_password.rar"),
     )
     .unwrap();
-    let archive = ArchiveReader::read_path(&path).unwrap();
-    let ParsedFile::Rar15To40(native) = &archive else {
-        unreachable!()
-    };
+    let archive = Archive::open(&path).unwrap();
+    let native = archive.as_rar15_40().unwrap();
     let file = native.files().next().unwrap();
     assert_eq!(file.unp_ver, 29);
     assert!(file.is_encrypted() && !file.is_stored());
     let name = file.name.clone();
     std::fs::remove_file(&path).unwrap();
     let error = archive
-        .extract_to_with_options(ArchiveReadOptions::with_password(b"password"), |_| {
-            Ok(Box::new(io::sink()))
-        })
+        .with(|_| ReadOptions::new().password(b"password"))
+        .extract_to(reading::writers(|_| Ok(Box::new(io::sink()))))
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Io);
     assert_eq!(

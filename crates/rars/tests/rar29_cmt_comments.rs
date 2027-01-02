@@ -1,6 +1,7 @@
 #![cfg(all(feature = "write", feature = "encryption"))]
 
 use crate::data;
+use crate::reading;
 use crate::sinks;
 use data::half_noise;
 use sinks::Capture;
@@ -10,10 +11,9 @@ use crate::family_writers::rar15_40::{
     write_volumes_with_comment_to, FileEntry, StoredEntry, StreamingEntry, WriterOptions,
 };
 use rars::rar15_40::{
-    extract_volumes_to, Archive, Block, CollectedVolumes, EntrySource, MemberCoding, NewSubHeader,
-    NewSubKind,
+    Archive, Block, CollectedVolumes, EntrySource, MemberCoding, NewSubHeader, NewSubKind,
 };
-use rars::{ArchiveReadOptions, ArchiveVersion, FeatureSet, WriterResources};
+use rars::{ArchiveVersion, FeatureSet, WriterResources};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -109,13 +109,14 @@ fn comment_subblocks(archive: &Archive) -> usize {
         .count()
 }
 
-fn extract_only_member(archives: &[Archive], password: Option<&[u8]>) -> Vec<u8> {
+fn extract_only_member(volumes: Vec<Vec<u8>>, password: Option<&[u8]>) -> Vec<u8> {
     let data = Rc::new(RefCell::new(Vec::new()));
-    let options = ArchiveReadOptions::with_optional_password(password);
-    extract_volumes_to(archives, options, |_| {
-        Ok(Box::new(Capture(Rc::clone(&data))))
-    })
-    .unwrap();
+    rars::Archive::open_with_options(volumes, reading::password(password))
+        .unwrap()
+        .extract_to(reading::writers(|_| {
+            Ok(Box::new(Capture(Rc::clone(&data))))
+        }))
+        .unwrap();
     let out = data.borrow().clone();
     out
 }
@@ -134,7 +135,7 @@ fn rar29_comments_are_plain_cmt_blocks_without_header_encryption() {
             assert_eq!(archive.archive_comment().unwrap().as_deref(), Some(COMMENT));
             let member = archive.files().next().unwrap();
             assert_eq!(member.salt.is_some(), password.is_some());
-            assert_eq!(extract_only_member(&[archive], password), data);
+            assert_eq!(extract_only_member(vec![bytes], password), data);
         }
     }
 }
@@ -178,7 +179,7 @@ fn header_encrypted_comment_has_a_data_salt_of_its_own() {
                 .as_deref(),
             Some(COMMENT)
         );
-        assert_eq!(extract_only_member(&[archive], Some(PASSWORD)), data);
+        assert_eq!(extract_only_member(vec![bytes], Some(PASSWORD)), data);
     }
 }
 
@@ -229,7 +230,7 @@ fn legacy_cmt_comments_go_in_the_first_volume_only() {
                 Some(COMMENT),
                 "{label}"
             );
-            assert_eq!(extract_only_member(&archives, password), data, "{label}");
+            assert_eq!(extract_only_member(set, password), data, "{label}");
         }
     }
 }

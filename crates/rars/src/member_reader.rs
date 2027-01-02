@@ -78,51 +78,6 @@ impl Seek for MemberReader {
     }
 }
 
-type MemberItem = Result<(usize, Vec<u8>)>;
-
-/// An owned iterator of selected payloads in archive order in a single archive.
-///
-/// Each selected index is yielded once. Independent member failures are
-/// yielded as errors and traversal continues. A fatal error ends iteration
-/// after its error item. Each successful item is a fully decoded buffer.
-///
-/// On native targets drop the iterator to cancel and join its producer. On
-/// bare WebAssembly the selection is decoded into memory at construction and
-/// any extraction failure becomes the sole item. Supply neither a cancellation
-/// token nor a member error handler in [`ArchiveReadOptions`].
-pub struct MembersIter {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    inner: Option<native::Producer<MemberItem>>,
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    inner: std::vec::IntoIter<MemberItem>,
-}
-
-impl Iterator for MembersIter {
-    type Item = MemberItem;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            match self.inner.as_mut()?.receive() {
-                Ok(item) => item,
-                Err(error) => Some(Err(error)),
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        self.inner.next()
-    }
-}
-
-pub(crate) fn open_member(
-    archive: &ParsedFile,
-    index: usize,
-    options: ArchiveReadOptions<'_>,
-) -> Result<MemberReader> {
-    validate_options(options)?;
-    open_whole_member(archive, index, options)
-}
-
-/// [`open_member`], with the cancellation in `options` stopping the reader.
 pub(crate) fn open_whole_member(
     archive: &ParsedFile,
     index: usize,
@@ -200,39 +155,6 @@ pub(crate) fn open_walked_member(
         inner,
         cancellation: options.cancellation.cloned(),
     })
-}
-
-pub(crate) fn read_members_iter(
-    archive: &ParsedFile,
-    indices: &[usize],
-    options: ArchiveReadOptions<'_>,
-) -> Result<MembersIter> {
-    validate_options(options)?;
-    let mut indices = indices.to_vec();
-    indices.sort_unstable();
-    indices.dedup();
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    let inner = native::members(archive, indices, options)?;
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    let inner = match archive.read_members_at_with_options(&indices, options) {
-        Ok(buffers) => indices
-            .into_iter()
-            .zip(buffers)
-            .filter_map(|(index, bytes)| bytes.map(|bytes| Ok((index, bytes))))
-            .collect::<Vec<_>>(),
-        Err(error) => vec![Err(error)],
-    }
-    .into_iter();
-    Ok(MembersIter { inner })
-}
-
-fn validate_options(options: ArchiveReadOptions<'_>) -> Result<()> {
-    if options.cancellation.is_some() || options.member_errors.is_some() {
-        return Err(Error::InvalidArgument(
-            "drop the reader or iterator to cancel. Extraction errors come back from read or next",
-        ));
-    }
-    Ok(())
 }
 
 enum Checksum {
@@ -435,9 +357,9 @@ impl Seek for StoredReader {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod native {
-    use super::{seek_position, ArchiveReadOptions, Error, MemberItem, ParsedFile, Result};
+    use super::{seek_position, ArchiveReadOptions, Error, ParsedFile, Result};
     use crate::member_read::IndexSelector;
-    use crate::{ExtractionErrorAction, Rar50Scratch, ReadCancellation};
+    use crate::{Rar50Scratch, ReadCancellation};
     use std::cell::RefCell;
     use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
     use std::rc::Rc;
@@ -692,64 +614,6 @@ mod native {
                 ))
             }
         }
-    }
-
-    struct MemberWriter {
-        sender: SyncSender<Message<MemberItem>>,
-        index: usize,
-        bytes: Vec<u8>,
-    }
-
-    impl Write for MemberWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.bytes.write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            send(
-                &self.sender,
-                Ok((self.index, std::mem::take(&mut self.bytes))),
-            )
-        }
-    }
-
-    pub(super) fn members(
-        archive: &ParsedFile,
-        indices: Vec<usize>,
-        options: ArchiveReadOptions<'_>,
-    ) -> Result<Option<Producer<MemberItem>>> {
-        // Sorted and deduplicated by the caller.
-        let Some(mut selector) =
-            IndexSelector::new(archive, move |index| indices.binary_search(&index).is_ok())
-        else {
-            return Ok(None);
-        };
-        let archive = archive.clone();
-        Producer::spawn(
-            "rars-members-iterator",
-            1,
-            options,
-            move |sender, options| {
-                archive.extract_with_control_and_errors(
-                    options,
-                    |member| {
-                        Ok(selector.decide(member, |index| {
-                            Box::new(MemberWriter {
-                                sender: sender.clone(),
-                                index,
-                                bytes: Vec::new(),
-                            })
-                        }))
-                    },
-                    |_, error| {
-                        send(sender, Err(error.clone()))?;
-                        Ok(ExtractionErrorAction::Continue)
-                    },
-                )?;
-                Ok(())
-            },
-        )
-        .map(Some)
     }
 
     #[cfg(test)]

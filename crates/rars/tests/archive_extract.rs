@@ -169,17 +169,15 @@ fn encrypted_set(version: ArchiveVersion, passwords: &[&[u8]]) -> (Vec<Member>, 
 #[cfg(feature = "encryption")]
 type GonePast = (Vec<(usize, Error)>, Vec<Member>);
 
-// Extracts a set in one walk and, where it can be, in segments, going past what fails. The last
-// is by the function that Archive is to replace.
+// Extracts a set in one walk and, where it can be, in segments, going past what fails.
 #[cfg(feature = "encryption")]
-fn gone_past(volumes: &[Vec<u8>], out: &Path, threads: usize) -> [GonePast; 3] {
-    ["arriving", "given", "old"].map(|how| {
+fn gone_past(volumes: &[Vec<u8>], out: &Path, threads: usize) -> [GonePast; 2] {
+    ["arriving", "given"].map(|how| {
         let failed = Mutex::new(Vec::new());
         let handler = |member: &ArchiveMember, error: &Error| {
             let name = std::str::from_utf8(&member.meta.name[1..]).unwrap();
             let index = name.parse().unwrap();
-            // The old function doesn't say which of the set's members it is.
-            assert!(how == "old" || member.index() == index);
+            assert_eq!(member.index(), index);
             let error = error.root_cause().clone();
             failed.lock().unwrap().push((index, error));
             Ok(ExtractionErrorAction::Continue)
@@ -189,28 +187,16 @@ fn gone_past(volumes: &[Vec<u8>], out: &Path, threads: usize) -> [GonePast; 3] {
             .password(&b"mine"[..])
             .threads(threads)
             .on_member_error(&handler);
-        if how == "old" {
-            let volumes: Vec<_> = volumes
-                .iter()
-                .map(|volume| rars::ArchiveReader::read(volume).unwrap())
-                .collect();
-            let read = rars::ArchiveReadOptions::with_password(b"mine")
-                .with_threads(threads)
-                .with_member_error_handler(&handler);
-            let options = rars::ExtractDirOptions::new().with_read_options(read);
-            rars::extract_volumes_to_dir(&volumes, &out, &options).unwrap();
+        let given = if how == "given" {
+            volumes
         } else {
-            let given = if how == "given" {
-                volumes
-            } else {
-                &volumes[..1]
-            };
-            let mut archive = Archive::open_with_options(given.to_vec(), options).unwrap();
-            if how == "arriving" {
-                archive = archive.arriving(later(volumes));
-            }
-            archive.extract_all(&out).unwrap();
+            &volumes[..1]
+        };
+        let mut archive = Archive::open_with_options(given.to_vec(), options).unwrap();
+        if how == "arriving" {
+            archive = archive.arriving(later(volumes));
         }
+        archive.extract_all(&out).unwrap();
         (failed.into_inner().unwrap(), files(&out))
     })
 }
@@ -226,11 +212,11 @@ fn a_password_that_opened_one_volumes_member_is_known_in_the_next() {
         let place = Archive::open(volumes.clone()).unwrap();
         let place = place.members().unwrap()[damaged].volume_index();
         assert!(place > 0);
-        let volume = rars::ArchiveReader::read(&volumes[place]).unwrap();
+        let volume = rars::rar15_40::Archive::parse(&volumes[place]).unwrap();
         let member = volume
-            .member_refs()
-            .find(|member| member.name_bytes() == members[damaged].0);
-        let at = member.unwrap().packed_range().start as usize;
+            .files()
+            .find(|member| member.name == members[damaged].0);
+        let at = member.unwrap().packed_range.start;
         volumes[place][at] ^= 1;
         for threads in THREADS {
             let out = dir.join(format!("{version:?}"));
