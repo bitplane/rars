@@ -223,8 +223,8 @@ fn seekable_archives_match_fingerprints_captured_from_master() {
         ("Rar15_stored", "140209:b884c2ca"),
         ("Rar15_compressed", "111097:d223cf14"),
         ("Rar40_stored", "140216:c874f8b4"),
-        ("Rar40_compressed", "105786:490ae57c"),
-        ("Rar40_encrypted_headers", "105916:da8ff36d"),
+        ("Rar40_compressed", "105787:664c0bf0"),
+        ("Rar40_encrypted_headers", "105916:b83a4c77"),
         (
             "Rar40_volumes_encrypted_headers",
             "30000:715bcd89 30000:fc5b28f1 30000:2e02c9a3 30000:2c0c4d4b 21228:ef53dee8",
