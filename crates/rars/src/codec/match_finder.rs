@@ -742,7 +742,11 @@ impl CommittedMatch {
 /// threads search one tree at once, each owning a share of the hashes
 /// ([`shared`]). The links are atomics for that only: every access is
 /// relaxed, and no link is touched by two threads at once.
+///
+/// Those threads read `origin` and `slots` at every node, so nothing another
+/// thread writes may share their cache lines.
 #[derive(Debug)]
+#[repr(align(128))]
 pub(crate) struct TreeMatchFinder {
     head: Buffer<AtomicU32>,
     /// Two links per window slot: the child whose bytes compare lesser first,
