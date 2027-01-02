@@ -536,9 +536,9 @@ fn contained_target(
     // `./C:/x` loses its `./` below. Refused on every platform, as `C:/x` is: the
     // wasm build doesn't see a drive in it, wherever the link is then made.
     let on_a_drive = match steps.first() {
-        None => return Ok(None),
+        None if target.as_os_str().is_empty() => return Ok(None),
         Some(Step::Down(name)) => starts_with_drive(name.as_encoded_bytes()),
-        Some(Step::Up) => false,
+        None | Some(Step::Up) => false,
     };
     if on_a_drive {
         return Ok(None);
@@ -559,6 +559,10 @@ fn contained_target(
     };
     if !stays_inside(tree, root, start, &steps)? {
         return Ok(None);
+    }
+    // Nothing but `.` steps leads to the directory the link is in.
+    if steps.is_empty() {
+        return Ok(Some(PathBuf::from(".")));
     }
     Ok(Some(
         steps
@@ -957,8 +961,11 @@ mod tests {
         );
         // Dropping `.` must not hide a climb out of the root.
         assert_eq!(check(&root, "a/sym", b"./../.././outside"), None);
-        // Nothing left to point at.
-        assert_eq!(check(&root, "a/sym", b"./."), None);
+        for target in [b".".as_slice(), b"./", b"./."] {
+            assert_eq!(check(&root, "a/sym", target), Some(PathBuf::from(".")));
+            assert_eq!(check(&root, "../sym", target), None);
+        }
+        assert_eq!(check(&root, "a/sym", b""), None);
     }
 
     #[test]
