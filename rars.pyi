@@ -512,6 +512,12 @@ class RarFile:
         Otherwise reading a member it doesn't open raises it, since members can have
         different passwords; `check_password` tells beforehand whether a password fits.
 
+        With `ReadOptions(legacy_name_encoding="detect")`, one encoding is guessed from
+        the available legacy names. Detection also tries CP437, CP850, and CP852 when all
+        non-ASCII legacy names are from RAR 1.3/1.4 or from MS-DOS, OS/2, or Windows hosts
+        in RAR 1.5 through 4.x. Short DOS names can still be misread. Set the source code
+        page explicitly when known.
+
         `mode` may only be `"r"`, as `RarFile` only reads; `RarBuilder` writes."""
     @property
     def legacy_name_encoding(self) -> str | None:

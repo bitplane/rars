@@ -386,6 +386,12 @@ pub enum LegacyNameEncoding {
     Cp949,
     Cp950,
     /// Resolve using the archive's legacy names before decoding.
+    ///
+    /// Detection also considers CP437, CP850, and CP852 when all non-ASCII
+    /// legacy names are from RAR 1.3/1.4 or have MS-DOS, OS/2, or Windows hosts
+    /// in RAR 1.5 through 4.x. The result is inconclusive if equally plausible
+    /// DOS pages give different names. Short DOS names can still be misread.
+    /// Set the source code page explicitly when known.
     Detect,
 }
 
@@ -532,11 +538,11 @@ pub(crate) fn detect_legacy_name_encoding<'a>(
     use encoding_rs::*;
     use LegacyNameEncoding::*;
 
-    let mut names = archives
+    let members = archives
         .flat_map(crate::ParsedFile::member_refs)
-        .filter(|member| !member.name_is_unicode())
-        .map(crate::ArchiveMemberRef::name_bytes);
-    let mut non_ascii = names.clone().filter(|name| !name.is_ascii());
+        .filter(|member| !member.name_is_unicode() && !member.name_bytes().is_ascii());
+    let names = members.clone().map(crate::ArchiveMemberRef::name_bytes);
+    let mut non_ascii = names.clone();
     let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
     detector.feed(non_ascii.next()?, false);
     for name in non_ascii {
@@ -545,20 +551,157 @@ pub(crate) fn detect_legacy_name_encoding<'a>(
         detector.feed(name, false);
     }
     detector.feed(b"", true);
-    let encoding = match detector.guess(None, chardetng::Utf8Detection::Allow) {
-        e if e == SHIFT_JIS => Cp932,
-        e if e == GBK || e == GB18030 => Cp936,
-        e if e == EUC_KR => Cp949,
-        e if e == BIG5 => Cp950,
-        e if e == UTF_8 => Utf8,
-        e if e == WINDOWS_1251 => Windows1251,
-        e if e == WINDOWS_1252 => Windows1252,
-        e if e == IBM866 => Cp866,
-        _ => return None,
+    let guess = match detector.guess(None, chardetng::Utf8Detection::Allow) {
+        e if e == SHIFT_JIS => Some(Cp932),
+        e if e == GBK || e == GB18030 => Some(Cp936),
+        e if e == EUC_KR => Some(Cp949),
+        e if e == BIG5 => Some(Cp950),
+        e if e == UTF_8 => Some(Utf8),
+        e if e == WINDOWS_1251 => Some(Windows1251),
+        e if e == WINDOWS_1252 => Some(Windows1252),
+        e if e == IBM866 => Some(Cp866),
+        _ => None,
     };
-    names
-        .all(|name| encoding.decode(name).is_ok())
-        .then_some(encoding)
+    // RAR 1.3/1.4 have no host field. In 1.5–4.x, 0 through 2 stand for
+    // MS-DOS, OS/2, and Windows.
+    let dos_hosts = members.clone().all(|member| match member {
+        crate::ArchiveMemberRef::Rar13(_) => true,
+        crate::ArchiveMemberRef::Rar15To40(file) => matches!(file.host_os, 0..=2),
+        _ => false,
+    });
+    let guess = guess.filter(|&encoding| {
+        names.clone().all(|name| {
+            encoding
+                .decode(name)
+                .is_ok_and(|text| !dos_hosts || encoding == Utf8 || !has_misplaced_non_latin(&text))
+        })
+    });
+    if !dos_hosts || guess.is_some_and(|encoding| encoding != Windows1252) {
+        return guess;
+    }
+    dos_legacy_name_encoding(names, guess)
+}
+
+#[cfg(feature = "cjk-names")]
+fn dos_legacy_name_encoding<'a>(
+    names: impl Iterator<Item = &'a [u8]> + Clone,
+    windows_guess: Option<LegacyNameEncoding>,
+) -> Option<LegacyNameEncoding> {
+    use LegacyNameEncoding::*;
+
+    let mut used = [false; 128];
+    for byte in names
+        .clone()
+        .flatten()
+        .copied()
+        .filter(|byte| !byte.is_ascii())
+    {
+        used[usize::from(byte - 128)] = true;
+    }
+    // The Windows-1252 ligatures Œ and œ can also decode to DOS letters.
+    // Require evidence from another high byte to make a DOS guess.
+    if used
+        .iter()
+        .enumerate()
+        .all(|(i, &used)| !used || matches!(i + 128, 0x8c | 0x9c))
+    {
+        return windows_guess;
+    }
+
+    let candidates =
+        [(Cp437, &CP437), (Cp850, &CP850), (Cp852, &CP852)].map(|(encoding, table)| {
+            let (total, unusual) =
+                names
+                    .clone()
+                    .try_fold((0usize, 0usize), |(total, unusual), name| {
+                        let unusual_case = dos_name_has_unusual_case(name, table)?;
+                        Some((total + 1, unusual + usize::from(unusual_case)))
+                    })?;
+            // Mixed case is common in filenames. Count it against a page only
+            // when it appears in a majority of the non-ASCII names.
+            Some((encoding, table, unusual.saturating_sub(total / 2)))
+        });
+    let Some(best_penalty) = candidates
+        .iter()
+        .flatten()
+        .map(|&(_, _, penalty)| penalty)
+        .min()
+    else {
+        return windows_guess;
+    };
+    let mut best = candidates
+        .into_iter()
+        .flatten()
+        .filter(|&(_, _, penalty)| penalty == best_penalty);
+    let (encoding, first, _) = best.next()?;
+    if !best.all(|(_, table, _)| {
+        used.iter()
+            .enumerate()
+            .all(|(i, &used)| !used || first[i] == table[i])
+    }) {
+        return None;
+    }
+    if best_penalty != 0 {
+        return windows_guess.or(Some(encoding));
+    }
+    Some(encoding)
+}
+
+#[cfg(feature = "cjk-names")]
+fn is_latin_letter(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ('\u{00c0}'..='\u{024f}').contains(&ch) && ch.is_alphabetic()
+}
+
+#[cfg(feature = "cjk-names")]
+fn dos_name_has_unusual_case(name: &[u8], table: &[u16; 128]) -> Option<bool> {
+    let mut chars = name
+        .iter()
+        .map(|&byte| {
+            if byte.is_ascii() {
+                Some(char::from(byte))
+            } else {
+                char::from_u32(u32::from(table[usize::from(byte - 128)]))
+                    .filter(|&ch| is_latin_letter(ch))
+            }
+        })
+        .peekable();
+    let mut previous = '\0';
+    let mut unusual = false;
+    while let Some(ch) = chars.next() {
+        let ch = ch?;
+        if !ch.is_ascii() {
+            let next = chars.peek().copied().flatten().unwrap_or('\0');
+            // Letters within words provide more evidence than bare symbols
+            // that happen to map to letters on one page.
+            if !is_latin_letter(previous) && !is_latin_letter(next) {
+                return None;
+            }
+            unusual |= ch.is_uppercase() && previous.is_lowercase()
+                || ch.is_lowercase() && previous.is_uppercase() && next.is_uppercase();
+        }
+        previous = ch;
+    }
+    Some(unusual)
+}
+
+#[cfg(feature = "cjk-names")]
+fn has_misplaced_non_latin(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    let mut previous_latin = false;
+    while let Some(ch) = chars.next() {
+        let latin = is_latin_letter(ch);
+        if previous_latin
+            && !latin
+            && !ch.is_ascii()
+            && !ch.is_whitespace()
+            && !matches!(ch, '’' | '‐' | '‑' | '–' | '—')
+            && (matches!(ch, '‚' | '„') || chars.peek().copied().is_some_and(is_latin_letter))
+        {
+            return true;
+        }
+        previous_latin = latin;
+    }
+    false
 }
 
 // High-byte mappings from Python's standard-library IBM/Microsoft codec tables.
@@ -857,6 +1000,98 @@ mod tests {
         for name in ["a", "abcd", "abcde", "notes/🦀/é.txt"] {
             let encoded = encode_legacy_unicode(name.as_bytes()).unwrap();
             crate::rar15_40::validate_unicode_name(&encoded, name.as_bytes()).unwrap();
+        }
+    }
+
+    #[cfg(all(feature = "cjk-names", feature = "write"))]
+    fn legacy_archive_with_hosts(names: &[(u8, &[u8])]) -> crate::ParsedFile {
+        let mut builder = crate::Builder::new(crate::ArchiveVersion::Rar20).store(true);
+        for &(host, name) in names {
+            let mode = (host == 3).then_some(0o644);
+            builder
+                .add_bytes(name.to_vec(), vec![], None, mode)
+                .unwrap();
+            let id = builder.entry_id(name).unwrap();
+            builder.set_legacy_host_os_by_id(id, host).unwrap();
+        }
+        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        for (member, &(host, name)) in archive.member_refs().zip(names) {
+            assert!(
+                matches!(member, crate::ArchiveMemberRef::Rar15To40(file) if file.host_os == host)
+            );
+            assert_eq!(member.name_bytes(), name);
+            assert!(!member.name_is_unicode());
+        }
+        archive
+    }
+
+    #[cfg(all(feature = "cjk-names", feature = "write"))]
+    #[test]
+    fn detects_dos_legacy_filenames_without_choosing_between_readings() {
+        use LegacyNameEncoding::*;
+
+        for host in [0, 2] {
+            for (raw, result) in [
+                (b"M\x81ller.txt".as_slice(), Some((Cp437, "Müller.txt"))),
+                (b"caf\x82.txt", Some((Cp437, "café.txt"))),
+                (b"p\xfd\xa1loha.txt", Some((Cp852, "příloha.txt"))),
+                (b"\x9abersicht.txt", Some((Cp437, "Übersicht.txt"))),
+                (b"\x90coles \x85 Gen\x8ave.txt", None),
+                (b"\xb5lbum.txt", Some((Cp850, "Álbum.txt"))),
+            ] {
+                let archive = legacy_archive_with_hosts(&[(host, raw)]);
+                let encoding = archive.detect_legacy_name_encoding();
+                assert_eq!(
+                    encoding,
+                    result.map(|(encoding, _)| encoding),
+                    "{raw:?} on host {host}"
+                );
+                if let Some((_, text)) = result {
+                    let member = archive.member_refs().next().unwrap();
+                    assert_eq!(
+                        member.decoded_name(encoding).unwrap().as_ref(),
+                        text.as_bytes()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "cjk-names", feature = "write"))]
+    #[test]
+    fn dos_legacy_detection_keeps_other_hosts_and_supported_names() {
+        use LegacyNameEncoding::*;
+
+        let archive = legacy_archive_with_hosts(&[(3, b"caf\x82.txt"), (2, b"readme.txt")]);
+        assert_eq!(archive.detect_legacy_name_encoding(), Some(Windows1252));
+        let archive = legacy_archive_with_hosts(&[(2, b"caf\x82.txt"), (3, b"memoir\xe9.txt")]);
+        assert_eq!(archive.detect_legacy_name_encoding(), Some(Windows1252));
+
+        for (raw, expected, text) in [
+            ("café.txt".as_bytes(), Utf8, "café.txt"),
+            (b"C\x9cur.pdf", Windows1252, "Cœur.pdf"),
+            (b"r\xe9sum\xe9.txt", Windows1252, "résumé.txt"),
+            (b"Rock \x96 Live.mp3", Windows1252, "Rock – Live.mp3"),
+            (b"100\x80.txt", Windows1252, "100€.txt"),
+            (
+                b"\xcf\xf0\xe8\xea\xeb\xfe\xf7\xe5\xed\xe8\xff.txt",
+                Windows1251,
+                "Приключения.txt",
+            ),
+            (
+                b"\x8f\xe0\xa8\xaa\xab\xee\xe7\xa5\xad\xa8\xef.txt",
+                Cp866,
+                "Приключения.txt",
+            ),
+            (b"\x83\x65\x83\x58\x83\x67.txt", Cp932, "テスト.txt"),
+        ] {
+            let archive = legacy_archive_with_hosts(&[(2, raw)]);
+            assert_eq!(
+                archive.detect_legacy_name_encoding(),
+                Some(expected),
+                "{text}"
+            );
+            assert_eq!(expected.decode(raw).unwrap(), text);
         }
     }
 

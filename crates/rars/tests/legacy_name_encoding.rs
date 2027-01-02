@@ -383,6 +383,159 @@ fn unresolved_detection_cannot_decode_names() {
 }
 
 #[cfg(feature = "cjk-names")]
+fn open_legacy_names(
+    format: ArchiveVersion,
+    host: Option<u8>,
+    names: &[&[u8]],
+) -> rars::Archive<'static> {
+    let mut builder = Builder::new(format).store(true);
+    for &name in names {
+        builder
+            .add_bytes(name.to_vec(), b"data".to_vec(), None, None)
+            .unwrap();
+    }
+    let mut bytes = builder.to_bytes().unwrap();
+    if let Some(host) = host {
+        for name in names {
+            crate::family_writers::rar15_40::set_host(&mut bytes, name, host, 0x20);
+        }
+    }
+    let options = rars::ReadOptions::new().legacy_name_encoding(LegacyNameEncoding::Detect);
+    let archive = rars::Archive::open_with_options(bytes, options).unwrap();
+    let members = archive.members().unwrap();
+    assert_eq!(members.len(), names.len());
+    for (member, &raw) in members.iter().zip(names) {
+        assert!(!member.name_is_unicode());
+        assert_eq!(member.meta.name_bytes(), raw);
+        assert_eq!(member.meta.host_os, host.map(u64::from));
+    }
+    archive
+}
+
+#[cfg(feature = "cjk-names")]
+fn detected_names(archive: &rars::Archive<'_>) -> Vec<String> {
+    let encoding = archive.detect_legacy_name_encoding();
+    archive
+        .members()
+        .unwrap()
+        .iter()
+        .map(|member| String::from_utf8_lossy(&member.decoded_name(encoding).unwrap()).into_owned())
+        .collect()
+}
+
+#[cfg(feature = "cjk-names")]
+#[test]
+fn dos_detection_reads_short_western_names() {
+    let listed: Vec<_> = [
+        b"K\x94ln.txt".as_slice(),
+        b"ni\xa4o.txt",
+        b"K\x84se.txt",
+        b"caf\x82.txt",
+    ]
+    .into_iter()
+    .flat_map(|name| detected_names(&open_legacy_names(ArchiveVersion::Rar29, Some(2), &[name])))
+    .collect();
+    assert_eq!(listed, ["Köln.txt", "niño.txt", "Käse.txt", "café.txt"]);
+}
+
+#[cfg(feature = "cjk-names")]
+#[test]
+fn dos_detection_leaves_conflicting_readings_unresolved() {
+    let archive = open_legacy_names(
+        ArchiveVersion::Rar29,
+        Some(2),
+        &[b"caf\x82.txt", b"\x82l\x8ave.txt"],
+    );
+    assert_eq!(archive.detect_legacy_name_encoding(), None);
+}
+
+#[cfg(feature = "cjk-names")]
+#[test]
+fn dos_detection_leaves_a_windows_1252_ligature_unresolved() {
+    let archive = open_legacy_names(ArchiveVersion::Rar29, Some(2), &[b"\x8cuvre.txt"]);
+    assert_eq!(archive.detect_legacy_name_encoding(), None);
+}
+
+#[cfg(feature = "cjk-names")]
+#[test]
+fn dos_detection_reads_names_when_the_pages_agree() {
+    let muller = b"M\x81ller.txt";
+    let listed = detected_names(&open_legacy_names(
+        ArchiveVersion::Rar29,
+        Some(2),
+        &[muller],
+    ));
+    assert_eq!(listed, ["Müller.txt"]);
+}
+
+#[cfg(feature = "cjk-names")]
+#[test]
+fn dos_detection_extracts_multiple_names_when_the_pages_agree() {
+    let archive = open_legacy_names(
+        ArchiveVersion::Rar29,
+        Some(2),
+        &[
+            b"M\x81ller.txt",
+            b"\x9abersicht.txt",
+            b"Pr\x84sentation.txt",
+        ],
+    );
+    let names = ["Müller.txt", "Übersicht.txt", "Präsentation.txt"];
+    assert_eq!(detected_names(&archive), names);
+    let dir = crate::scratch::case("detected-dos-names");
+    let extracted = archive.extract_all(&*dir).unwrap();
+    assert_eq!(extracted.paths, names.map(|name| dir.join(name)));
+    for name in names {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"data");
+    }
+}
+
+#[cfg(feature = "cjk-names")]
+#[test]
+fn dos_detection_reads_rar_13_and_14_names() {
+    let listed = [ArchiveVersion::Rar13, ArchiveVersion::Rar14].map(|format| {
+        let archive = open_legacy_names(format, None, &[b"K\x94ln.txt"]);
+        detected_names(&archive)
+    });
+    assert_eq!(listed, [["Köln.txt"], ["Köln.txt"]]);
+}
+
+#[cfg(feature = "cjk-names")]
+#[test]
+fn dos_detection_reads_os2_names() {
+    let archive = open_legacy_names(ArchiveVersion::Rar29, Some(1), &[b"K\x94ln.txt"]);
+    assert_eq!(detected_names(&archive), ["Köln.txt"]);
+}
+
+#[cfg(feature = "cjk-names")]
+#[test]
+fn dos_detection_preserves_utf8_cyrillic_and_cjk_guesses() {
+    use LegacyNameEncoding::*;
+
+    for (expected, codec, name) in [
+        (Utf8, encoding_rs::UTF_8, "café.txt"),
+        (Cp866, encoding_rs::IBM866, "Приключения.txt"),
+        (Windows1251, encoding_rs::WINDOWS_1251, "Приключения.txt"),
+        (Cp932, encoding_rs::SHIFT_JIS, "テスト.txt"),
+        (Cp936, encoding_rs::GBK, "简体中文.txt"),
+        (Cp949, encoding_rs::EUC_KR, "한글문서.txt"),
+        (Cp950, encoding_rs::BIG5, "繁體中文.txt"),
+    ] {
+        let (raw, _, errors) = codec.encode(name);
+        assert!(!errors, "{name}");
+        for host in [0, 2] {
+            let archive = open_legacy_names(ArchiveVersion::Rar29, Some(host), &[&raw]);
+            assert_eq!(
+                archive.detect_legacy_name_encoding(),
+                Some(expected),
+                "{name} on host {host}"
+            );
+            assert_eq!(detected_names(&archive), [name]);
+        }
+    }
+}
+
+#[cfg(feature = "cjk-names")]
 #[test]
 fn detects_legacy_page_names_in_archives_and_volume_sets() {
     use encoding_rs::{BIG5, EUC_KR, GBK, SHIFT_JIS, WINDOWS_1251};
